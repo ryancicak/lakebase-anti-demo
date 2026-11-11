@@ -6470,6 +6470,108 @@ def test_an_install_raises_a_lakebase_refusal_at_once_and_a_transient_one_in_the
     assert len(asked) == lifecycle.LAKEBASE_ENSURE_ATTEMPTS
 
 
+def _endpoint_updates(endpoint: str, limits: str) -> list[list[str]]:
+    """The two `update-endpoint` calls `_configure_lakebase` sends for one endpoint, byte for byte:
+    its autoscaling limits as `limits`, then its 60-second suspend timeout."""
+
+    tail = ["--timeout", "10m", "-p", "anti-demo-test", "-o", "json"]
+    return [
+        ["databricks", "postgres", "update-endpoint", endpoint,
+         "spec.autoscaling_limit_min_cu,spec.autoscaling_limit_max_cu", "--json", limits, *tail],
+        ["databricks", "postgres", "update-endpoint", endpoint, "spec.suspension", "--json",
+         '{"spec": {"suspend_timeout_duration": "60s"}}', *tail],
+    ]
+
+
+def _recorded_lakebase_updates(monkeypatch) -> list[list[str]]:
+    """Every command `_configure_lakebase` runs, with the project it re-reads afterwards found."""
+
+    sent: list[list[str]] = []
+
+    def run(arguments, **kwargs):
+        assert kwargs == {"capture": True, "timeout": 700}
+        sent.append(list(arguments))
+
+    monkeypatch.setattr("server.lifecycle._run", run)
+    monkeypatch.setattr(
+        "server.lifecycle._get_lakebase_project_or_none",
+        lambda manifest, *, project_id=None, profile=None: {"project_id": project_id})
+    monkeypatch.setattr(
+        "server.lifecycle._validate_lakebase_project",
+        lambda manifest, project, *, project_id=None: None)
+    return sent
+
+
+def _lakebase_endpoint(project_id: str) -> str:
+    return f"projects/{project_id}/branches/production/endpoints/primary"
+
+
+def test_configuring_an_endpoint_sends_lakebases_floor_unless_the_caller_names_another(
+    monkeypatch,
+) -> None:
+    # Google's Round 5 endpoint is fixed at its ceiling (gcp_round5_setup.fix_lakebase_size,
+    # FINDINGS 69 of the GCP edition); every other caller names no floor and sends the bytes it
+    # always sent.
+    sent = _recorded_lakebase_updates(monkeypatch)
+    manifest = SimpleNamespace(databricks=SimpleNamespace(profile="anti-demo-test"))
+    round2 = _lakebase_endpoint("anti-demo-x-r2")
+
+    lifecycle._configure_lakebase(
+        manifest, project_id="anti-demo-x-r2", endpoint_name=round2, max_cu=2)
+    assert sent == _endpoint_updates(
+        round2, '{"spec": {"autoscaling_limit_min_cu": 0.5, "autoscaling_limit_max_cu": 2}}')
+
+    sent.clear()
+    round5 = _lakebase_endpoint("anti-demo-x-r5")
+    lifecycle._configure_lakebase(
+        manifest, project_id="anti-demo-x-r5", endpoint_name=round5, max_cu=2.0, min_cu=2.0)
+    assert sent == _endpoint_updates(
+        round5, '{"spec": {"autoscaling_limit_min_cu": 2.0, "autoscaling_limit_max_cu": 2.0}}')
+
+
+def test_aws_and_azure_configure_all_seven_lakebase_endpoints_exactly_as_before(
+    monkeypatch,
+) -> None:
+    # Both installers seal Lakebase through `_ensure_v7_lakebase_projects` (AWS's
+    # `_prepare_v7_round_environments`, Azure's `seal_lakebase`), which names no floor: every
+    # round's endpoint keeps Lakebase's 0.5 CU floor under its 2 CU ceiling, and coordination's
+    # under its 1 CU, byte for byte as before `_configure_lakebase` could take another floor.
+    from server.models import RoundId
+
+    sent = _recorded_lakebase_updates(monkeypatch)
+    monkeypatch.setattr(
+        "server.lifecycle._seal_lakebase_environment",
+        lambda manifest, binding: binding.endpoint_name)
+    numbers = {round_id: number for number, round_id in enumerate(RoundId, start=1)}
+    manifest = SimpleNamespace(
+        databricks=SimpleNamespace(profile="anti-demo-test"),
+        round_environments=object(),
+        round_lakebase=lambda round_id: SimpleNamespace(
+            project_id=f"anti-demo-x-r{numbers[round_id]}",
+            endpoint_name=_lakebase_endpoint(f"anti-demo-x-r{numbers[round_id]}")),
+        coordination_lakebase=SimpleNamespace(
+            project_id=_COORDINATION_BINDING.project_id,
+            endpoint_name=_COORDINATION_BINDING.endpoint_name),
+        run_id="ad-test")
+
+    rounds, coordination = lifecycle._ensure_v7_lakebase_projects(manifest)
+
+    assert rounds == {
+        round_id: _lakebase_endpoint(f"anti-demo-x-r{number}")
+        for round_id, number in numbers.items()}
+    assert coordination == _COORDINATION_BINDING.endpoint_name
+    ceiling = '{"spec": {"autoscaling_limit_min_cu": 0.5, "autoscaling_limit_max_cu": 2}}'
+    expected = [
+        update
+        for number in range(1, 7)
+        for update in _endpoint_updates(_lakebase_endpoint(f"anti-demo-x-r{number}"), ceiling)
+    ]
+    expected += _endpoint_updates(
+        _COORDINATION_BINDING.endpoint_name,
+        '{"spec": {"autoscaling_limit_min_cu": 0.5, "autoscaling_limit_max_cu": 1}}')
+    assert sent == expected
+
+
 def test_a_pipeline_that_outlived_its_synced_table_is_deleted_not_assumed_gone(
     monkeypatch,
 ) -> None:

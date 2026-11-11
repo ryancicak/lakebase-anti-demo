@@ -7,6 +7,7 @@ don't change: every default below is compared with the catalog as it was.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -106,7 +107,8 @@ def test_rounds_four_five_and_six_describe_googles_movers() -> None:
     # primary, with the gate on the lane's runner because the pool is private-only.
     five = by_id[RoundId.SURVIVE_CONNECTION_SPIKE]
     assert any("1 timed instance update" in claim for claim in five.non_claims)
-    assert any("16 GiB, twice Lakebase's memory" in claim for claim in five.non_claims)
+    # Four times, not Azure's twice: Lakebase at 2 CU has about 4 GB (the capacity lane's figure).
+    assert any("16 GiB, four times Lakebase's memory" in claim for claim in five.non_claims)
     assert any("run from the lane's runner" in claim for claim in five.non_claims)
     # Decision 3, disclosed on the card: AlloyDB's direct TLS encrypts without authenticating.
     [tls] = [claim for claim in five.non_claims
@@ -119,6 +121,37 @@ def test_rounds_four_five_and_six_describe_googles_movers() -> None:
         "lane's clients send it.")
     assert any("c3-highcpu-8" in claim
                for claim in by_id[RoundId.SURVIVE_CONNECTION_SPIKE].non_claims)
+
+
+def test_round_five_says_once_why_its_lakebase_endpoint_is_fixed_at_2_cu() -> None:
+    # FINDINGS 69: on Google a login that lands while the r5 endpoint's compute is resizing can be
+    # refused (XX000), so the installer fixes the endpoint at 2 CU. The card and the guide each say
+    # so once, with why; the AWS and Azure editions' cards say nothing of it.
+    five = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud="gcp")
+    fixed = [claim for claim in five.non_claims if "2 CU" in claim]
+    assert fixed == [
+        "Lakebase's endpoint for this round is fixed at 2 CU on Google Cloud rather than scaling "
+        "up from 0.5 CU, because a login that lands while its compute is resizing can be refused. "
+        "It still scales to zero when idle."]
+    # Beside the managed pool's and TLS's disclosures, before the bout's own rules.
+    [tls] = [index for index, claim in enumerate(five.non_claims)
+             if "encrypts without authenticating the server" in claim]
+    assert five.non_claims[tls + 1] == fixed[0]
+    assert five.non_claims[tls + 2].startswith("Each independent lane opens exactly 10,000")
+    others = [*ROUNDS, *AZURE_ROUNDS,
+              *(item for item in GCP_ROUNDS if item.id is not RoundId.SURVIVE_CONNECTION_SPIKE)]
+    assert len(others) == 17
+    for item in others:
+        assert not any(" CU" in claim for claim in item.non_claims), item.id
+
+    guide = (Path(__file__).resolve().parents[1] / "docs" / "GCP.md").read_text(encoding="utf-8")
+    start = guide.index("- **Round 5: Lakebase's endpoint is held awake from the arm.**")
+    bullet = " ".join(guide[start:guide.index("\n- **", start)].split())
+    assert bullet.endswith(
+        "The installer also fixes the endpoint at 2 CU, its minimum equal to its maximum, rather "
+        "than letting it scale up from 0.5 CU, because a login that lands while the compute is "
+        "resizing can be refused. It still scales to zero when idle.")
+    assert guide.count("2 CU") == 1
 
 
 def test_round_four_says_the_batch_reaches_alloydb_by_its_public_address() -> None:

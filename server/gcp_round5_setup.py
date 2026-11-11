@@ -19,7 +19,10 @@ their order:
    (``validateOnly``, FINDINGS 60).
 6. The seal (`Round5GcpResources`); then each lane's control DSN goes into Secret Manager
    (`publish_resident_logins`, through `lifecycle.ensure_coordination`).
-7. The App's own Lakebase login on the r5 branch (`ensure_app_wake_login`), which the arm wakes
+7. The r5 Lakebase endpoint at its one fixed size, read on every run (`ensure_lakebase_size`): the
+   installer fixes it at its ceiling when it seals Lakebase (`fix_lakebase_size`), and an
+   installation sealed before that takes it here.
+8. The App's own Lakebase login on the r5 branch (`ensure_app_wake_login`), which the arm wakes
    the endpoint with before the bell (`gcp_round5_pool.LakebaseWake`).
 
 AWS's ``reassert_rds_credentials`` has no counterpart: the pool authenticates clients against the
@@ -46,6 +49,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from . import lifecycle
+from .capacity import GCP_ROUND5_LAKEBASE_MIN_CU, LAKEBASE_MAX_CU
 from .connection_spike import ConnectionSpikeContract
 from .connection_spike_live import TRUST_BUNDLE_PATH, runner_harness_sha256
 from .gcp_api import GcpClient, GcpError
@@ -449,8 +453,51 @@ def install_round5(setup: Any, manifest: DemoManifest, outputs: Mapping[str, Any
     # Each lane's control DSN into Secret Manager (`publish_resident_logins`, through the shared
     # coordination step), as the Azure installer does after its seal.
     lifecycle.ensure_coordination(manifest)
+    ensure_lakebase_size(manifest, echo)
     ensure_app_wake_login(manifest, echo)
     return manifest
+
+
+#: What the installer prints when it fixes the r5 Lakebase endpoint's size.
+LAKEBASE_SIZE_LINE = (
+    f"Round 5's Lakebase endpoint fixed at {GCP_ROUND5_LAKEBASE_MIN_CU:g} CU while awake")
+
+
+def fix_lakebase_size(manifest: DemoManifest) -> None:
+    """The r5 Lakebase endpoint at one size while awake: its floor set to its ceiling.
+
+    A login that lands while the endpoint's compute is in transition can be answered XX000 by the
+    pooled endpoint, and the sealed harness counts one such login as terminal for the bout: inside
+    a wake (bout 2, FINDINGS 54) and mid-ramp as the compute scaled from 0.5 toward 2 CU (bout 8,
+    FINDINGS 69). The arm's wake (`gcp_round5_pool.LakebaseWake`) takes the wake out of the bout;
+    this takes out the scale-up. Pinned at 2 CU, bouts 5 and 9 held all 10,000. The suspend timeout
+    goes with the limits, as for every endpoint (`lifecycle._configure_lakebase`), so the endpoint
+    still scales to zero after its last query.
+    """
+
+    binding = lifecycle._round_lakebase_binding(manifest, 5)
+    lifecycle._configure_lakebase(
+        manifest, project_id=binding.project_id, endpoint_name=binding.endpoint_name,
+        max_cu=LAKEBASE_MAX_CU, min_cu=GCP_ROUND5_LAKEBASE_MIN_CU)
+
+
+def ensure_lakebase_size(manifest: DemoManifest, echo: Callable[[str], None] = print) -> None:
+    """`fix_lakebase_size` for an installation sealed before it, checked on every run.
+
+    One read of the endpoint's limits. Any reading but the fixed size (Lakebase's own range, as an
+    installation sealed before the fix reads, or no limits reported at all) is set again, with one
+    line saying what it read; an endpoint already at the fixed size is left alone, silently.
+    """
+
+    binding = lifecycle._round_lakebase_binding(manifest, 5)
+    maximum, minimum = lifecycle._endpoint_capacity(manifest.databricks.profile,
+                                                    binding.endpoint_name)
+    if minimum == GCP_ROUND5_LAKEBASE_MIN_CU and maximum == LAKEBASE_MAX_CU:
+        return
+    fix_lakebase_size(manifest)
+    read = ("its limits were not reported" if minimum is None or maximum is None
+            else f"it read {minimum:g} to {maximum:g} CU")
+    echo(f"R5    {LAKEBASE_SIZE_LINE} ({read})")
 
 
 def ensure_app_wake_login(manifest: DemoManifest, echo: Callable[[str], None] = print, *,
@@ -478,9 +525,12 @@ def ensure_app_wake_login(manifest: DemoManifest, echo: Callable[[str], None] = 
 
 __all__ = [
     "DIRECT_PORT",
+    "LAKEBASE_SIZE_LINE",
     "SETUP_PROTOCOL",
     "ensure_app_wake_login",
+    "ensure_lakebase_size",
     "ensure_round5",
+    "fix_lakebase_size",
     "install_round5",
     "plain_outputs",
     "master_secret_id",

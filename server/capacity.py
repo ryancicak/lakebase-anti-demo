@@ -76,6 +76,15 @@ ALLOYDB_PRIMARY_2_VCPU = ("2 vCPU / 16 GiB basic primary", 16.0, 1000)
 #: Round 5's runner VM on GCP, one per lane (infra/gcp's default): 8 vCPU and 16 GiB, the shape the
 #: harness's model sizes as c7i.2xlarge. us-west1-a had none on 2026-11-09 and us-west1-b did.
 GCP_ROUND5_RUNNER_SIZE = "c3-highcpu-8"
+#: Round 5's Lakebase endpoint on GCP holds one size while it is awake: the installer sets its floor
+#: to its ceiling (`gcp_round5_setup.fix_lakebase_size`), where every other round's endpoint, and
+#: AWS's and Azure's Round 5 endpoint, scale up from `LAKEBASE_MIN_CU`. A login that lands while
+#: the compute is in transition can be answered XX000 (an internal error) by the pooled endpoint,
+#: and the sealed harness counts one such login as terminal for the bout: three of 900 inside a
+#: wake (bout 2, FINDINGS 54) and one of about 8,400 mid-ramp as the compute scaled from 0.5 toward
+#: 2 CU (bout 8, FINDINGS 69). Pinned at 2 CU, bouts 5 and 9 held all 10,000. Only the size while
+#: awake changes: the endpoint still suspends `LAKEBASE_SUSPEND_SECONDS` after its last query.
+GCP_ROUND5_LAKEBASE_MIN_CU = LAKEBASE_MAX_CU
 
 # Engine versions applied by infra/aws/aurora.tf and infra/aws/rds.tf. Lakebase
 # reports a major version only, so the two sides can be proved equal on the
@@ -403,12 +412,16 @@ class ObservedCapacity:
 def _lakebase_lane(
     round_id: RoundId,
     observed: ObservedCapacity | None,
+    *,
+    configured_min_cu: float = LAKEBASE_MIN_CU,
 ) -> tuple[CapacityLaneDisclosure, float, float]:
+    # `configured_min_cu` is the floor the installer set, shown when no control plane reported one:
+    # Lakebase's own everywhere but GCP's Round 5 (`_gcp_round5_lakebase_lane`).
     min_cu = observed.lakebase_min_cu if observed else None
     max_cu = observed.lakebase_max_cu if observed else None
     basis: str = "observed"
     if min_cu is None or max_cu is None:
-        min_cu, max_cu = LAKEBASE_MIN_CU, LAKEBASE_MAX_CU
+        min_cu, max_cu = configured_min_cu, LAKEBASE_MAX_CU
         basis = "configured"
     idle_policy = (
         "Suspension disabled so the change feed stays live"
@@ -600,12 +613,41 @@ def _alloydb_lane(round_id: RoundId) -> tuple[CapacityLaneDisclosure, float]:
     return lane, memory
 
 
+def _gcp_round5_lakebase_lane(
+    observed: ObservedCapacity | None,
+) -> tuple[CapacityLaneDisclosure, float, float]:
+    """Round 5's Lakebase lane on GCP, whose endpoint the installer fixes at its ceiling.
+
+    Configured, its floor is `GCP_ROUND5_LAKEBASE_MIN_CU`, and a floor that is the ceiling reads as
+    one size, "2 CU, fixed", where AWS's and Azure's lanes read their range. A reading of any other
+    range (an installation the installer has not run on since the size was fixed) reads as read.
+    """
+
+    lane, min_cu, max_cu = _lakebase_lane(
+        RoundId.SURVIVE_CONNECTION_SPIKE, observed, configured_min_cu=GCP_ROUND5_LAKEBASE_MIN_CU
+    )
+    if min_cu != max_cu:
+        return lane, min_cu, max_cu
+    fixed = lane.model_copy(
+        update={
+            "configured": f"{_number(max_cu)} CU, fixed",
+            "memory": f"~{_number(lakebase_memory_gb(max_cu))} GB",
+        }
+    )
+    return fixed, min_cu, max_cu
+
+
 def _gcp_capacity_disclosure(
     round_id: RoundId, observed: ObservedCapacity | None
 ) -> CapacityDisclosure:
-    """The GCP edition's disclosure: the round's AlloyDB primary against Lakebase's ceiling."""
+    """The GCP edition's disclosure: the round's AlloyDB primary against Lakebase's ceiling, with
+    Round 5's Lakebase lane at its one fixed size (`_gcp_round5_lakebase_lane`)."""
 
-    lakebase, _min_cu, max_cu = _lakebase_lane(round_id, observed)
+    lakebase, _min_cu, max_cu = (
+        _gcp_round5_lakebase_lane(observed)
+        if round_id is RoundId.SURVIVE_CONNECTION_SPIKE
+        else _lakebase_lane(round_id, observed)
+    )
     if not round_has_aws_lane(round_id):
         mover = (
             "a Serverless for Apache Spark batch writes into"

@@ -724,7 +724,15 @@ def new_manifest(
 
 
 def seal_lakebase(manifest: DemoManifest) -> None:
-    """Lakebase's seven projects, sealed as on AWS, with no AWS database beside any of them."""
+    """Lakebase's seven projects, sealed as on AWS, with no AWS database beside any of them; then
+    Round 5's endpoint fixed at its ceiling while awake (`gcp_round5_setup.fix_lakebase_size`).
+
+    The step all three editions share sets every endpoint to Lakebase's own range and takes no
+    per-round floor, so Round 5's endpoint is set once more here, its floor at its ceiling, and the
+    AWS and Azure installers send what they always sent.
+    """
+
+    from . import gcp_round5_setup
 
     rounds, coordination = lifecycle._ensure_v7_lakebase_projects(manifest)
     manifest.round_environments = {
@@ -733,6 +741,8 @@ def seal_lakebase(manifest: DemoManifest) -> None:
     manifest.coordination_environment = coordination
     manifest.databricks.coordination_endpoint_name = coordination.endpoint_name
     DemoManifest.model_validate(manifest.model_dump())
+    gcp_round5_setup.fix_lakebase_size(manifest)
+    print(f"SIZE  {gcp_round5_setup.LAKEBASE_SIZE_LINE}", flush=True)
 
 
 # --- The seeds -----------------------------------------------------------------------------------

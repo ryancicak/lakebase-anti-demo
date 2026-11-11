@@ -8,7 +8,7 @@ import type {
   RoundId,
 } from './api/types'
 import { personaPortraits } from './assets'
-import { byCompetitor, scalesToZero } from './competitor-kind'
+import { byCompetitor, competitorCloud, scalesToZero, type CompetitorCloud } from './competitor-kind'
 import { ROUND_FIVE_BELL_PROTOCOL, ROUND_FIVE_DISPLAY_TITLE, ROUND_FIVE_MAX_RETRIES } from './round5'
 
 export interface LocalRecommendation {
@@ -206,17 +206,36 @@ export const FALLBACK_CATALOG: CatalogResponse = {
   ],
 }
 
+/**
+ * Whether the bundled Round 5 scorecard and non-claims describe a round raced against a
+ * competitor in this cloud. They are the AWS edition's words: its new RDS Proxy, the 3 timed
+ * Proxy mutations and CreateDBProxy. Azure's and Google Cloud's catalogs carry their own
+ * (server/catalog.py's Round 5 for each cloud: Azure's built-in PgBouncer, AlloyDB's managed
+ * connection pool), and the bundle's in their place gave an Azure or an AlloyDB Round 5, picked
+ * for Cost or Simplicity alone, AWS's Proxy line as its metric.
+ */
+const BUNDLED_ROUND_FIVE_WORDS_FIT: Record<CompetitorCloud, boolean> = { AWS: true, Azure: false, GCP: false }
+
+/**
+ * The server's Round 5 under the bundled title, which is every edition's. The bundled scorecard
+ * and non-claims replace the server's only where every competitor the round lists is AWS's, so
+ * an AWS Round 5 reads as it always has, and so does one that lists no competitor at all.
+ */
+function withBundledRoundFive(round: RoundDefinition): RoundDefinition {
+  const titled = { ...round, title: connectionSpikeRound.title }
+  if (!round.competitors.every((id) => BUNDLED_ROUND_FIVE_WORDS_FIT[competitorCloud(id)])) return titled
+  return {
+    ...titled,
+    scorecard_by_corner: connectionSpikeRound.scorecard_by_corner,
+    non_claims: connectionSpikeRound.non_claims,
+  }
+}
+
+/** The server's catalog with the bundled persona portraits, and its Round 5 as `withBundledRoundFive` gives it. */
 export function withBundledPortraits(catalog: CatalogResponse): CatalogResponse {
   return {
     ...catalog,
-    rounds: catalog.rounds.map((round) => round.id === connectionSpikeRound.id
-      ? {
-          ...round,
-          title: connectionSpikeRound.title,
-          scorecard_by_corner: connectionSpikeRound.scorecard_by_corner,
-          non_claims: connectionSpikeRound.non_claims,
-        }
-      : round),
+    rounds: catalog.rounds.map((round) => round.id === connectionSpikeRound.id ? withBundledRoundFive(round) : round),
     personas: catalog.personas.map((persona) => ({
       ...persona,
       portrait: personaPortraits[persona.id] ?? persona.portrait,

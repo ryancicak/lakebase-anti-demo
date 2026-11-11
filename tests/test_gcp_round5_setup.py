@@ -187,6 +187,8 @@ def test_terraforms_output_envelopes_are_unwrapped_once_and_bare_values_pass_thr
     steps: list[str] = []
     monkeypatch.setattr(gcp_round5_setup.lifecycle, "ensure_coordination",
                         lambda manifest: steps.append("coordination") or manifest)
+    monkeypatch.setattr(gcp_round5_setup, "ensure_lakebase_size",
+                        lambda manifest, echo: steps.append("lakebase size"))
     monkeypatch.setattr(gcp_round5_setup, "ensure_app_wake_login",
                         lambda manifest, echo: steps.append("wake login"))
     lines: list[str] = []
@@ -194,9 +196,9 @@ def test_terraforms_output_envelopes_are_unwrapped_once_and_bare_values_pass_thr
     setup = SimpleNamespace()
     assert install_round5(setup, manifest, enveloped, echo=lines.append) is manifest  # type: ignore[arg-type]
     assert lines == ["R5    Round 5 is sealed and its runners are current"]
-    # A current seal still passes through the logins: the runners' control DSNs, then the App's
-    # own Lakebase login for the arm's wake.
-    assert steps == ["coordination", "wake login"]
+    # A current seal still passes through the logins: the runners' control DSNs, the r5 Lakebase
+    # endpoint's fixed size, then the App's own Lakebase login for the arm's wake.
+    assert steps == ["coordination", "lakebase size", "wake login"]
     with pytest.raises(Exception, match="two runner VMs"):
         install_round5(setup, manifest, {"round5_runners": {"value": {}}},  # type: ignore[arg-type]
                        echo=lines.append)
@@ -229,6 +231,111 @@ def test_the_setup_makes_the_apps_own_lakebase_login_on_the_r5_branch_for_the_ar
     assert lines == ["R5    the App's own Lakebase login on the r5 branch, for the arm's wake"]
     with pytest.raises(RunnerInstallError, match="identity is not sealed yet"):
         ensure_app_wake_login(SimpleNamespace(round4=None), lines.append)  # type: ignore[arg-type]
+
+
+R5_ENDPOINT = "projects/anti-demo-test-r5/branches/production/endpoints/primary"
+
+
+def _r5_manifest(**fields: Any) -> SimpleNamespace:
+    """A sealed installation's r5 Lakebase binding, read by `lifecycle._round_lakebase_binding`."""
+
+    asked: list[Any] = []
+
+    def round_lakebase(round_id: Any) -> SimpleNamespace:
+        asked.append(round_id)
+        return SimpleNamespace(project_id="anti-demo-test-r5", endpoint_name=R5_ENDPOINT)
+
+    return SimpleNamespace(databricks=SimpleNamespace(profile="anti-demo-gcp-test"),
+                           round_environments=object(), round_lakebase=round_lakebase,
+                           asked=asked, **fields)
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["sealed", "runners-reinstalled"])
+@pytest.mark.parametrize(("minimum", "maximum"), [(0.5, 2.0), (2.0, 2.0)],
+                         ids=["lakebase-range", "fixed"])
+def test_every_rerun_reads_the_r5_lakebase_endpoints_size_once_and_fixes_it_only_if_needed(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, stale: bool, minimum: float,
+        maximum: float) -> None:
+    # FINDINGS 69: an installation sealed before Round 5's Lakebase endpoint was fixed at 2 CU reads
+    # 0.5 to 2 CU. Its next installer run sets 2 to 2 and says so, whether it keeps the runners or
+    # reinstalls them; the run after that reads 2 to 2 and changes nothing, silently.
+    from server import gcp_lifecycle, gcp_round5_setup, lifecycle
+    from server.gcp_round5_setup import install_round5
+
+    steps: list[str] = []
+    configured: list[dict[str, Any]] = []
+
+    def endpoint_capacity(profile: str, endpoint_name: str) -> tuple[float, float]:
+        steps.append(f"read {profile} {endpoint_name}")
+        return maximum, minimum
+
+    monkeypatch.setattr(lifecycle, "_endpoint_capacity", endpoint_capacity)
+    monkeypatch.setattr(lifecycle, "_configure_lakebase",
+                        lambda manifest, **kwargs: configured.append(kwargs))
+    monkeypatch.setattr(lifecycle, "ensure_coordination",
+                        lambda manifest: steps.append("coordination") or manifest)
+    monkeypatch.setattr(gcp_round5_setup, "ensure_app_wake_login",
+                        lambda manifest, echo: steps.append("wake login"))
+    monkeypatch.setattr(gcp_round5_setup, "round5_stale", lambda _manifest: stale)
+    monkeypatch.setattr(gcp_lifecycle, "gcp_client", lambda inputs: "api")
+    monkeypatch.setattr(gcp_round5_setup, "RunnerChannel", lambda api, *, zone: "channel")
+    monkeypatch.setattr(gcp_round5_setup, "ensure_round5", lambda manifest, **kwargs: "sealed")
+    monkeypatch.setattr(gcp_round5_setup, "save_manifest", lambda manifest, path: path)
+    (tmp_path / "admin-password").write_text("Sw0rdfish-Aa1\n", encoding="utf-8")
+    setup = SimpleNamespace(inputs=object(), generation=SimpleNamespace(
+        admin_password=tmp_path / "admin-password", manifest=tmp_path / "manifest.json"))
+    manifest = _r5_manifest(round5_gcp=None, gcp=SimpleNamespace(zone="us-west1-b"))
+    lines: list[str] = []
+
+    install_round5(setup, manifest, {"round5_runners": {"runner-0": {"id": "a"},  # type: ignore[arg-type]
+                                                        "runner-1": {"id": "b"}}},
+                   echo=lines.append)
+
+    # One read on every run, after the control logins and before the App's own wake login.
+    assert steps == ["coordination", f"read anti-demo-gcp-test {R5_ENDPOINT}", "wake login"]
+    assert manifest.asked and set(manifest.asked) == {5}
+    kept = ("SEAL  Round 5: both runners set up, the managed pool proved off" if stale
+            else "R5    Round 5 is sealed and its runners are current")
+    if minimum == maximum:
+        assert configured == [] and lines == [kept]
+    else:
+        assert configured == [{"project_id": "anti-demo-test-r5", "endpoint_name": R5_ENDPOINT,
+                               "max_cu": 2.0, "min_cu": 2.0}]
+        assert lines == [kept, "R5    Round 5's Lakebase endpoint fixed at 2 CU while awake "
+                               "(it read 0.5 to 2 CU)"]
+
+
+@pytest.mark.parametrize(("minimum", "maximum", "read"), [
+    (None, None, "its limits were not reported"),
+    (2.0, None, "its limits were not reported"),
+    (2.0, 4.0, "it read 2 to 4 CU"),
+    (1.0, 1.0, "it read 1 to 1 CU"),
+], ids=["unreported", "ceiling-unreported", "another-ceiling", "another-fixed-size"])
+def test_any_size_but_the_fixed_one_is_set_again_and_named_as_read(
+        monkeypatch: pytest.MonkeyPatch, minimum: float | None, maximum: float | None,
+        read: str) -> None:
+    # The card says "2 CU, fixed", so the check holds both limits to it, not the floor alone: a
+    # reading with no limits, or with another ceiling or size, is set again and named as read.
+    from server import lifecycle
+    from server.gcp_round5_setup import LAKEBASE_SIZE_LINE, ensure_lakebase_size
+
+    reads: list[tuple[str, str]] = []
+    configured: list[tuple[Any, dict[str, Any]]] = []
+    monkeypatch.setattr(lifecycle, "_endpoint_capacity",
+                        lambda profile, name: reads.append((profile, name)) or (maximum, minimum))
+    monkeypatch.setattr(lifecycle, "_configure_lakebase",
+                        lambda manifest, **kwargs: configured.append((manifest, kwargs)))
+    manifest = _r5_manifest()
+    lines: list[str] = []
+
+    ensure_lakebase_size(manifest, lines.append)  # type: ignore[arg-type]
+
+    assert reads == [("anti-demo-gcp-test", R5_ENDPOINT)]
+    assert configured == [(manifest, {"project_id": "anti-demo-test-r5",
+                                      "endpoint_name": R5_ENDPOINT, "max_cu": 2.0,
+                                      "min_cu": 2.0})]
+    assert lines == [f"R5    {LAKEBASE_SIZE_LINE} ({read})"]
+    assert LAKEBASE_SIZE_LINE == "Round 5's Lakebase endpoint fixed at 2 CU while awake"
 
 
 def test_round_five_seeds_the_installations_database_on_r5_before_anything_connects(

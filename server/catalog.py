@@ -4,7 +4,12 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from .capacity import AZURE_ROUND5_RUNNER_SIZE, GCP_ROUND5_RUNNER_SIZE
+from .capacity import (
+    AZURE_ROUND5_RUNNER_SIZE,
+    GCP_ROUND5_LAKEBASE_MIN_CU,
+    GCP_ROUND5_RUNNER_SIZE,
+    LAKEBASE_MIN_CU,
+)
 from .connection_fanin import MAX_RETRIES
 from .home_cloud import by_cloud
 from .models import (
@@ -702,7 +707,7 @@ GCP_ROUNDS = [
             (
                 "AlloyDB's managed pool answers on the instance's private address only, so its "
                 "lane's pooled-path gate and bout clients run from the lane's runner. AlloyDB's "
-                "smallest production primary has 16 GiB, twice Lakebase's memory. Direct "
+                "smallest production primary has 16 GiB, four times Lakebase's memory. Direct "
                 "connections, a self-managed PgBouncer, the AlloyDB Auth Proxy and application "
                 "pooling were not compared."
             ),
@@ -712,6 +717,12 @@ GCP_ROUNDS = [
                 "TLS and verify no certificate. Lakebase's lane verifies its endpoint's "
                 "certificate against the public roots. AlloyDB's managed pool asks each client "
                 "for its password inside that TLS channel, and the AlloyDB lane's clients send it."
+            ),
+            (
+                f"Lakebase's endpoint for this round is fixed at {GCP_ROUND5_LAKEBASE_MIN_CU:g} CU "
+                f"on Google Cloud rather than scaling up from {LAKEBASE_MIN_CU:g} CU, because a "
+                "login that lands while its compute is resizing can be refused. It still scales "
+                "to zero when idle."
             ),
             (
                 "Each independent lane opens exactly 10,000 authenticated retained clients, "

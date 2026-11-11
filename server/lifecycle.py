@@ -4503,7 +4503,11 @@ def _configure_lakebase(
     project_id: str | None = None,
     endpoint_name: str | None = None,
     max_cu: float = LAKEBASE_MAX_CU,
+    min_cu: float = LAKEBASE_MIN_CU,
 ) -> None:
+    # `min_cu` is Lakebase's own floor for every caller but one: the GCP edition fixes Round 5's
+    # endpoint at its ceiling (`capacity.GCP_ROUND5_LAKEBASE_MIN_CU`). Every other caller names no
+    # floor and sends what it always sent.
     profile = manifest.databricks.profile
     project_id = project_id or manifest.databricks.project_id
     endpoint = endpoint_name or manifest.databricks.endpoint_name
@@ -4518,7 +4522,7 @@ def _configure_lakebase(
             json.dumps(
                 {
                     "spec": {
-                        "autoscaling_limit_min_cu": LAKEBASE_MIN_CU,
+                        "autoscaling_limit_min_cu": min_cu,
                         "autoscaling_limit_max_cu": max_cu,
                     }
                 }

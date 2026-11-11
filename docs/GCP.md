@@ -239,7 +239,7 @@ take no labels, and removal finds them by name.
   committed through the pool) runs on the competitor lane's runner, and its round trip rides inside
   AlloyDB's clock; that lane's 10,000 clients dial the same private address from its runner. Each
   lane owns a distinct `c3-highcpu-8` runner. AlloyDB's smallest production primary has
-  16 GiB, twice Lakebase's memory. Direct connections, a self-managed PgBouncer, the AlloyDB Auth
+  16 GiB, four times Lakebase's memory. Direct connections, a self-managed PgBouncer, the AlloyDB Auth
   Proxy and application pooling were not compared.
 - **Round 5: Lakebase's endpoint is held awake from the arm.** Round 5's Lakebase endpoint scales to
   zero 60 seconds after its last query. On Google, pooled clients and queries through its pooled
@@ -247,7 +247,9 @@ take no labels, and removal finds them by name.
   endpoint could suspend mid-ramp and cut every pooled client the lane held. So the arm wakes it,
   untimed, and keeps one connection open to its direct host, with a `SELECT 1` every 15 seconds,
   until the bout's cleanup lets it go or 30 minutes pass. The lanes' clocks time only connections
-  through the pooled host and the pool.
+  through the pooled host and the pool. The installer also fixes the endpoint at 2 CU, its minimum
+  equal to its maximum, rather than letting it scale up from 0.5 CU, because a login that lands
+  while the compute is resizing can be refused. It still scales to zero when idle.
 - **Round 6: Datastream plus a Spark merge, both cold at the bell.** Google has log-based change
   capture for PostgreSQL, so the AlloyDB lane uses it: Datastream reads the round's cluster's
   logical replication slot through a publication, both owned by a replication role because

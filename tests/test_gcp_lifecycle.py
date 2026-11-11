@@ -56,6 +56,7 @@ from server.gcp_lifecycle import (
     repair_round4_source,
     round4_source_location,
     seal_clusters,
+    seal_lakebase,
     terraform_vars,
     uc_names,
     verify_readyz,
@@ -391,6 +392,66 @@ def test_a_sealed_installations_settings_are_read_back_from_its_manifest(tmp_pat
     assert values.project_id == manifest.gcp.project_id and values.zone == "us-west1-b"
     assert values.operator_cidr == manifest.gcp.operator_cidr
     assert values.databricks_profile == "anti-demo-gcp-test" and values.app_name == "my-app"
+
+
+def _endpoint_updates(endpoint: str, limits: str) -> list[list[str]]:
+    """`lifecycle._configure_lakebase`'s two commands for one endpoint: its limits, its suspend."""
+
+    tail = ["--timeout", "10m", "-p", "anti-demo-gcp-test", "-o", "json"]
+    return [
+        ["databricks", "postgres", "update-endpoint", endpoint,
+         "spec.autoscaling_limit_min_cu,spec.autoscaling_limit_max_cu", "--json", limits, *tail],
+        ["databricks", "postgres", "update-endpoint", endpoint, "spec.suspension", "--json",
+         '{"spec": {"suspend_timeout_duration": "60s"}}', *tail],
+    ]
+
+
+def test_the_installer_fixes_round_5s_lakebase_endpoint_at_2_cu_and_the_others_as_before(
+        monkeypatch, capsys) -> None:
+    # FINDINGS 54 and 69: a login that lands while the r5 endpoint's compute is in transition can be
+    # answered XX000, which the sealed harness counts as terminal; pinned at 2 CU, bouts 5 and 9
+    # held all 10,000. The shared step configures the seven endpoints as on AWS and Azure, then
+    # Round 5's is set once more with its floor at its ceiling.
+    from test_manifest_v9 import _gcp_lakebase
+
+    from server.models import RoundId
+
+    manifest = new_manifest(record(), inputs(), OUTPUTS)
+    stem = f"anti-demo-{INSTALLATION.replace('-', '')}"
+    sealed = {f"{stem}-r{number}": _gcp_lakebase(f"{stem}-r{number}", number)
+              for number in range(1, 7)}
+    sealed[f"{stem}-coord"] = _gcp_lakebase(f"{stem}-coord", 7)
+    sent: list[list[str]] = []
+
+    def run(arguments: list[str], **kwargs: Any) -> None:
+        sent.append(list(arguments))
+
+    monkeypatch.setattr(lifecycle, "_run", run)
+    monkeypatch.setattr(
+        lifecycle, "_get_lakebase_project_or_none",
+        lambda manifest, *, project_id=None, profile=None: {"project_id": project_id})
+    monkeypatch.setattr(lifecycle, "_validate_lakebase_project",
+                        lambda manifest, project, *, project_id=None: None)
+    monkeypatch.setattr(lifecycle, "_seal_lakebase_environment",
+                        lambda manifest, binding: sealed[binding.project_id])
+
+    seal_lakebase(manifest)
+
+    ranged = '{"spec": {"autoscaling_limit_min_cu": 0.5, "autoscaling_limit_max_cu": 2}}'
+    expected = [update for number in range(1, 7)
+                for update in _endpoint_updates(sealed[f"{stem}-r{number}"].endpoint_name, ranged)]
+    expected += _endpoint_updates(
+        sealed[f"{stem}-coord"].endpoint_name,
+        '{"spec": {"autoscaling_limit_min_cu": 0.5, "autoscaling_limit_max_cu": 1}}')
+    expected += _endpoint_updates(
+        sealed[f"{stem}-r5"].endpoint_name,
+        '{"spec": {"autoscaling_limit_min_cu": 2.0, "autoscaling_limit_max_cu": 2.0}}')
+    assert sent == expected
+    assert manifest.round_lakebase(RoundId.SURVIVE_CONNECTION_SPIKE) == sealed[f"{stem}-r5"]
+    assert manifest.coordination_lakebase == sealed[f"{stem}-coord"]
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == "SIZE  Round 5's Lakebase endpoint fixed at 2 CU while awake"
+    assert [line for line in lines if "2 CU" in line] == [lines[-1]]
 
 
 # --- Unity Catalog -------------------------------------------------------------------------------
