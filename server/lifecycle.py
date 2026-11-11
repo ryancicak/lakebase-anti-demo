@@ -1230,6 +1230,20 @@ async def operator_ingress_drift_async(
     return await asyncio.to_thread(operator_ingress_drift, manifest=manifest)
 
 
+def last_operator_ingress_drift() -> OperatorIngressDrift | None:
+    """The last operator-ingress verdict this process reached, whatever its age. Never probes,
+    never blocks.
+
+    For a caller that cannot wait for a refresh: `/readyz` answers with this when the probe it
+    started has not answered in time (`server.readiness_reads`). It is the cached verdict alone.
+    `operator_ingress_drift` goes on to report the sealed egress snapshot's age when this is None,
+    which can read the manifest, and a caller that would not wait for the read is not handed a
+    finding the read did not make. None before the first probe has answered, and None claims no
+    drift, which is what a probe that could not tell answers too.
+    """
+    return _OPERATOR_INGRESS_VERDICT[1]
+
+
 def _operator_cidr_check(manifest: DemoManifest) -> Check:
     """Doctor's own line, which probes directly rather than through the cache.
 
@@ -1470,6 +1484,20 @@ def cached_installation_report() -> ReconciliationReport | None:
     renders as not-read rather than as agreement.
     """
     return _INSTALLATION_PRESENCE[2]
+
+
+def last_installation_presence() -> InstallationPresence | None:
+    """The last verdict the sweep produced in this process, whatever its age, or None. Never
+    probes, never blocks.
+
+    The same refusal to refresh as `cached_installation_report`, for a caller that cannot wait for
+    a sweep: `/readyz` answers with this when the sweep it started has not answered in time
+    (`server.readiness_reads`). An expired verdict is still the last thing this process knew, and
+    a sweep in flight replaces it only when it lands. None before the first sweep has answered
+    (or after a reset), which `/readyz` already renders as never checked -- nobody has looked --
+    and which does not degrade it.
+    """
+    return _INSTALLATION_PRESENCE[1]
 
 
 def installation_presence_check(manifest: DemoManifest | None = None) -> Check:

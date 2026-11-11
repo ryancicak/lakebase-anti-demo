@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from server import readiness_reads
 from server.api import caller_email, router
 from server.aws_auth import AwsAuthConfigurationError, validate_app_aws_environment
 from server.aws_credential_probe import (
@@ -48,6 +49,8 @@ from server.lifecycle import (
     OperatorIngressDrift,
     cached_installation_report,
     installation_presence_async,
+    last_installation_presence,
+    last_operator_ingress_drift,
     operator_ingress_drift_async,
 )
 from server.manager import (
@@ -97,6 +100,7 @@ from server.receipts import (
 )
 from server.reconcile import (
     PRESENCE_MISSING,
+    PRESENCE_NEVER_CHECKED,
     PRESENCE_UNVERIFIED,
     InstallationPresence,
     presence_from_report,
@@ -3497,6 +3501,58 @@ async def liveness() -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
+async def _read_round5_cleanup_overlay() -> Mapping[str, object] | None:
+    """Round 5's durable cleanup read, from whichever run manager this process holds now.
+
+    Looked up when the read starts rather than bound once, as `/readyz` always did: tests replace
+    `app.state.run_manager`, and a process before its lifespan has none, which is no overlay.
+    """
+    run_manager = getattr(app.state, "run_manager", None)
+    read_cleanup = getattr(run_manager, "round5_durable_cleanup_overlay", None)
+    if not callable(read_cleanup):
+        return None
+    return await read_cleanup()
+
+
+def _last_known_presence() -> InstallationPresence:
+    """The sweep's last verdict, or never checked in this installation's own cloud's words.
+
+    Before the bound the handler always waited for a real verdict, so the never-checked words were
+    only ever rendered with their default cloud where no sweep had been asked for; now a slow first
+    sweep reaches them, and an Azure or Google Cloud installation must not be told its AWS
+    infrastructure has not been checked.
+    """
+    last = last_installation_presence()
+    if last is not None:
+        return last
+    # The cloud as `/api/installation` reads it (`server.api._installation_cloud`).
+    cloud = getattr(getattr(app.state, "run_manager", None), "cloud", "aws")
+    return InstallationPresence(PRESENCE_NEVER_CHECKED, cloud=cloud)
+
+
+# The three reads `/readyz` waits on, each bounded and single-flight (`server.readiness_reads`).
+# Module-level, because one read in flight is shared by every request that arrives while it runs.
+# The two lifecycle reads go through lambdas so that each name is looked up when its read starts:
+# tests replace them on this module, as they did before the bound existed.
+_READYZ_INGRESS_PROBE = readiness_reads.BoundedRead(
+    "operator ingress probe",
+    lambda: operator_ingress_drift_async(),
+    last_operator_ingress_drift,
+)
+_READYZ_INSTALLATION_SWEEP = readiness_reads.BoundedRead(
+    "installation sweep",
+    lambda: installation_presence_async(),
+    _last_known_presence,
+)
+_READYZ_ROUND5_CLEANUP_READ = readiness_reads.BoundedRead(
+    "Round 5 cleanup read",
+    _read_round5_cleanup_overlay,
+    # Unknown, not blocked: the answer the manager gives for its own failed read, and one that
+    # does not withdraw Round 5's READY over a read that is merely slow.
+    lambda: None,
+)
+
+
 @app.get("/readyz", include_in_schema=False)
 @app.get("/api/ready", include_in_schema=False)
 async def readiness() -> JSONResponse:
@@ -3507,14 +3563,23 @@ async def readiness() -> JSONResponse:
     # they are independent and a monitor should not pay for them in series.
     # `/healthz` is deliberately left alone: liveness must not depend on reaching
     # an external service.
-    run_manager = getattr(app.state, "run_manager", None)
-    read_cleanup = getattr(run_manager, "round5_durable_cleanup_overlay", None)
+    #
+    # Cached is not bounded, though: a refresh runs inside the request that finds
+    # its cache expired, and on the live GCP installation three `/readyz`
+    # requests in a row went unanswered for 60 s each while every other route
+    # answered (FINDINGS 71). So each of the three reads, the Round 5 cleanup read
+    # included, is waited on for at most `READINESS_READ_WAIT_SECONDS` per
+    # request, with one of each in flight at a time and none ever cancelled. This
+    # endpoint therefore answers within that wait whatever a read does. A read
+    # that answers in time is reported exactly as before; one that has not is
+    # reported as this process last knew it -- the last presence verdict, the
+    # last ingress verdict, no cleanup overlay -- while it finishes into its own
+    # cache, and the log names it and, when it lands, how long it took.
+    wait = readiness_reads.READINESS_READ_WAIT_SECONDS
 
     async def cleanup_overlay() -> Mapping[str, object] | None:
-        if not callable(read_cleanup):
-            return None
         try:
-            return await read_cleanup()
+            return await _READYZ_ROUND5_CLEANUP_READ.answer(within=wait)
         except Exception:
             # The manager returns a fail-closed overlay on read failure; this is
             # a final guard for test doubles or a manager replacement.
@@ -3527,8 +3592,8 @@ async def readiness() -> JSONResponse:
             }
 
     ingress_drift, presence, round5_overlay = await asyncio.gather(
-        operator_ingress_drift_async(),
-        installation_presence_async(),
+        _READYZ_INGRESS_PROBE.answer(within=wait),
+        _READYZ_INSTALLATION_SWEEP.answer(within=wait),
         cleanup_overlay(),
     )
     return _readiness_response(ingress_drift, presence, round5_overlay)
