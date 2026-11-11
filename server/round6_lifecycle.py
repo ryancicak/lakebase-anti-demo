@@ -363,12 +363,14 @@ def _validate_catalog(
 
 
 def _installation_catalog(manifest: DemoManifest, catalog: str) -> bool:
-    """Whether `catalog` is the Azure installation's own, sealed in its Unity Catalog seal."""
+    """Whether `catalog` is the Azure or GCP installation's own, sealed in its Unity Catalog
+    seal."""
 
     sealed = by_cloud(
         installation_cloud(manifest),
         aws=None,  # the AWS edition reads an existing catalog and seals none of its own
         azure=getattr(getattr(manifest, "azure", None), "unity_catalog", None),
+        gcp=getattr(getattr(manifest, "gcp", None), "unity_catalog", None),
     )
     return sealed is not None and sealed.catalog == catalog
 
@@ -746,10 +748,11 @@ def prepare_round6(
 ) -> Round6Resources:
     """Provision and validate Round 6, but leave manifest persistence to lifecycle."""
 
-    # On AWS, Round 6 is sealed after Round 5's baseline. The Azure edition's Round 6 is its own
-    # server and data flow, so it needs Round 4's identities (the setup and App principals) alone.
-    azure = by_cloud(installation_cloud(manifest), aws=False, azure=True)
-    if manifest.round4 is None or not (manifest.round5_ready or azure):
+    # On AWS, Round 6 is sealed after Round 5's baseline. The Azure and GCP editions' Round 6 is
+    # its own server and mover, so it needs Round 4's identities (the setup and App principals)
+    # alone.
+    own_lane = by_cloud(installation_cloud(manifest), aws=False, azure=True, gcp=True)
+    if manifest.round4 is None or not (manifest.round5_ready or own_lane):
         raise RuntimeError("Round 6 requires the complete manifest v5 baseline")
     names = round6_names(manifest)
     catalog = os.environ.get("DATABRICKS_CDF_CATALOG", "main").strip()

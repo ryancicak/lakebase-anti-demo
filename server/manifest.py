@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .aws_auth import AwsAuthMode
 from .azure_manifest import AzureManifest
 from .capacity import rds_lane_is_scored
+from .gcp_manifest import AlloyDbEnvironmentSeal, GcpManifest, Round5GcpResources
 from .home_cloud import by_cloud
 from .models import InstallationCloud, RoundId
 from .round6_contract import round6_contract_sha256
@@ -332,10 +333,13 @@ class RoundEnvironmentSeal(BaseModel):
     lakebase: LakebaseEnvironmentSeal
     aurora: AuroraEnvironmentSeal | None = None
     rds: RdsEnvironmentSeal | None = None
+    #: The GCP edition's competitor for the round (GCP design section 9). Absent from an AWS or
+    #: Azure manifest's file, as `aurora` and `rds` are from an Azure one.
+    gcp: AlloyDbEnvironmentSeal | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Round3AnchorLane(BaseModel):
-    provider: Literal["lakebase", "aurora", "rds"]
+    provider: Literal["lakebase", "aurora", "rds", "alloydb"]
     source_id: str
     recovery_at: datetime
 
@@ -351,6 +355,9 @@ class Round3Anchor(BaseModel):
     lakebase: Round3AnchorLane
     aurora: Round3AnchorLane
     rds: Round3AnchorLane
+    #: The GCP edition's anchor lane (GCP design section 9). The anchor's AWS identity fields
+    #: stay required: a GCP anchor is the installer track's to shape (Phase 2 wave 2).
+    gcp: Round3AnchorLane | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Round4Resources(BaseModel):
@@ -1264,11 +1271,19 @@ AWS_ONLY_FIELDS = (
     "round6_aws",
     "round6_aws_unsupported",
 )
+#: The Azure edition's own fields, which no other cloud's manifest carries; `GCP_ONLY_FIELDS` the
+#: GCP edition's. Each cloud's validator refuses the other two clouds' fields by name.
+AZURE_ONLY_FIELDS = ("azure", "round5_azure")
+GCP_ONLY_FIELDS = ("gcp", "round5_gcp")
+#: The manifest version each edition writes for life. 1-7 are the AWS edition's.
+AZURE_MANIFEST_VERSION = 8
+GCP_MANIFEST_VERSION = 9
 
 
 class DemoManifest(BaseModel):
-    #: 1-7 are the AWS edition's, and 8 the Azure edition's (design section 9).
-    manifest_version: Literal[1, 2, 3, 4, 5, 6, 7, 8] = 1
+    #: 1-7 are the AWS edition's, 8 the Azure edition's and 9 the GCP edition's (design section 9).
+    #: A v7 or v8 file reads as it did: the schema grew a cloud, not a migration.
+    manifest_version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9] = 1
     installation_id: str | None = Field(
         default=None,
         frozen=True,
@@ -1285,9 +1300,10 @@ class DemoManifest(BaseModel):
     created_at: datetime
     expires_at: datetime
     status: Literal["provisioning", "seeding", "waiting_for_zero", "ready", "cleanup_failed"]
-    #: Required on AWS and absent on Azure (`azure` is the reverse).
+    #: Exactly one of these three is present: the installation's own cloud's section.
     aws: AwsManifest | None = Field(default=None, exclude_if=lambda value: value is None)
     azure: AzureManifest | None = Field(default=None, exclude_if=lambda value: value is None)
+    gcp: GcpManifest | None = Field(default=None, exclude_if=lambda value: value is None)
     databricks: DatabricksManifest
     prior_databricks: list[DatabricksManifest] = Field(default_factory=list)
     schema_sha256: str = ""
@@ -1312,6 +1328,9 @@ class DemoManifest(BaseModel):
     #: The Azure edition's Round 5 seal (`round5` is AWS's). Absent from an AWS manifest's file.
     round5_azure: Round5AzureResources | None = Field(
         default=None, exclude_if=lambda value: value is None)
+    #: The GCP edition's Round 5 seal, the Azure variant's shape over Google's services.
+    round5_gcp: Round5GcpResources | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     round6: Round6Resources | None = None
     #: The external ID of Round 6's Unity Catalog storage credential, recorded once the
     #: installer has created the credential and before the lane's own Terraform apply, and kept
@@ -1333,16 +1352,27 @@ class DemoManifest(BaseModel):
     @model_validator(mode="after")
     def require_versioned_resources(self) -> DemoManifest:
         # Exhaustive by cloud: a new edition decides which validation it gets before it exists.
-        if by_cloud(self.cloud, aws=False, azure=True):
-            self._validate_azure_installation()
-            self._validate_environment_seals()
-            return self
+        by_cloud(
+            self.cloud,
+            aws=self._validate_aws_installation,
+            azure=self._validate_azure_installation,
+            gcp=self._validate_gcp_installation,
+        )()
+        self._validate_environment_seals()
+        return self
+
+    def _validate_aws_installation(self) -> None:
         if self.aws is None:
             raise ValueError("an AWS installation requires its aws section")
         if self.azure is not None:
             raise ValueError("an AWS installation carries no azure section")
-        if self.manifest_version == 8:
+        if self.gcp is not None:
+            raise ValueError("an AWS installation carries no gcp section")
+        self._refuse_other_clouds_fields("an AWS installation", AZURE_ONLY_FIELDS + GCP_ONLY_FIELDS)
+        if self.manifest_version == AZURE_MANIFEST_VERSION:
             raise ValueError("manifest_version 8 is the Azure edition's")
+        if self.manifest_version == GCP_MANIFEST_VERSION:
+            raise ValueError("manifest_version 9 is the GCP edition's")
         if self.manifest_version in (2, 3, 4, 5, 6, 7) and self.round4 is None:
             raise ValueError(
                 f"manifest_version {self.manifest_version} requires sealed Round 4 resources"
@@ -1372,10 +1402,18 @@ class DemoManifest(BaseModel):
             )
         if self.manifest_version < 6 and self.round6 is not None:
             raise ValueError("sealed Round 6 resources require manifest_version 6")
+        for round_id, sealed in (self.round_environments or {}).items():
+            if sealed.gcp is not None:
+                raise ValueError(
+                    f"{round_id.value} seals an AlloyDB cluster on an AWS installation"
+                )
         self._validate_round4_aws()
         self._validate_round6_aws()
-        self._validate_environment_seals()
-        return self
+
+    def _refuse_other_clouds_fields(self, edition: str, fields: tuple[str, ...]) -> None:
+        carried = [name for name in fields if getattr(self, name) is not None]
+        if carried:
+            raise ValueError(f"{edition} carries no {', '.join(carried)}")
 
     def _validate_azure_installation(self) -> None:
         """An Azure installation's own rules (design section 9): its section, and nothing AWS's.
@@ -1384,7 +1422,7 @@ class DemoManifest(BaseModel):
         nothing here asks for a round's seal. A round without one isn't offered.
         """
 
-        if self.manifest_version != 8:
+        if self.manifest_version != AZURE_MANIFEST_VERSION:
             raise ValueError("an Azure installation requires manifest_version 8")
         if self.azure is None:
             raise ValueError("an Azure installation requires its azure section")
@@ -1393,11 +1431,34 @@ class DemoManifest(BaseModel):
             raise ValueError(
                 f"an Azure installation carries no AWS field; got {', '.join(carried)}"
             )
+        self._refuse_other_clouds_fields("an Azure installation", GCP_ONLY_FIELDS)
         if self.installation_id is None:
             raise ValueError("an Azure installation requires a full installation_id")
         for round_id, sealed in (self.round_environments or {}).items():
             if sealed.aurora is not None or sealed.rds is not None:
                 raise ValueError(f"{round_id.value} seals an AWS database on an Azure installation")
+            if sealed.gcp is not None:
+                raise ValueError(
+                    f"{round_id.value} seals an AlloyDB cluster on an Azure installation"
+                )
+
+    def _validate_gcp_installation(self) -> None:
+        """A GCP installation's own rules (GCP design section 9): its section, and nothing AWS's
+        or Azure's. Rounds are sealed one at a time after ``ready``, as on the other clouds."""
+
+        if self.manifest_version != GCP_MANIFEST_VERSION:
+            raise ValueError("a GCP installation requires manifest_version 9")
+        if self.gcp is None:
+            raise ValueError("a GCP installation requires its gcp section")
+        carried = [name for name in AWS_ONLY_FIELDS if getattr(self, name) is not None]
+        if carried:
+            raise ValueError(f"a GCP installation carries no AWS field; got {', '.join(carried)}")
+        self._refuse_other_clouds_fields("a GCP installation", AZURE_ONLY_FIELDS)
+        if self.installation_id is None:
+            raise ValueError("a GCP installation requires a full installation_id")
+        for round_id, sealed in (self.round_environments or {}).items():
+            if sealed.aurora is not None or sealed.rds is not None:
+                raise ValueError(f"{round_id.value} seals an AWS database on a GCP installation")
 
     def _validate_round6_aws(self) -> None:
         if self.round6_aws_uc_external_id is not None and self.installation_id is None:
@@ -1511,7 +1572,7 @@ class DemoManifest(BaseModel):
 
         expected = set(_ROUND_IDS)
         actual = set(environments)
-        if self.manifest_version in (7, 8) and actual != expected:
+        if self.manifest_version in (7, 8, 9) and actual != expected:
             missing = sorted(round_id.value for round_id in expected - actual)
             extra = sorted(str(round_id) for round_id in actual - expected)
             raise ValueError(
@@ -1524,8 +1585,10 @@ class DemoManifest(BaseModel):
                 raise ValueError("manifest_version 7 requires a full installation_id")
             if self.coordination_environment is None:
                 raise ValueError("manifest_version 7 requires a coordination environment")
-        if self.manifest_version == 8 and self.coordination_environment is None:
-            raise ValueError("manifest_version 8 requires a coordination environment")
+        if self.manifest_version in (8, 9) and self.coordination_environment is None:
+            raise ValueError(
+                f"manifest_version {self.manifest_version} requires a coordination environment"
+            )
 
         if self.manifest_version == 7:
             aws_rounds = {
@@ -1610,7 +1673,7 @@ class DemoManifest(BaseModel):
         if self.manifest_version == 7:
             self._require_round1_legacy_mirror(environments[RoundId.WAKE_IDLE_APP])
             self._require_adapter_seal_matches(environments)
-        if self.manifest_version == 8:
+        if self.manifest_version in (8, 9):
             # Lakebase's half of each round seal, which is the AWS edition's. Each is checked once
             # setup has sealed it.
             if self.round4 is not None:
@@ -1755,7 +1818,12 @@ class DemoManifest(BaseModel):
         throughout; the App's own Round 5 wiring and readiness gate ask this.
         """
 
-        return by_cloud(self.cloud, aws=self.round5_ready, azure=self.round5_azure is not None)
+        return by_cloud(
+            self.cloud,
+            aws=self.round5_ready,
+            azure=self.round5_azure is not None,
+            gcp=self.round5_gcp is not None,
+        )
 
     def require_azure_round5_resources(self) -> Round5AzureResources:
         """The Azure edition's Round 5 seal (`round5_ready` does not answer for it yet)."""
@@ -1764,13 +1832,21 @@ class DemoManifest(BaseModel):
             raise RuntimeError("Round 5 on Azure requires its sealed runners and server")
         return self.round5_azure
 
+    def require_gcp_round5_resources(self) -> Round5GcpResources:
+        """The GCP edition's Round 5 seal."""
+
+        if self.cloud != "gcp" or self.round5_gcp is None:
+            raise RuntimeError("Round 5 on GCP requires its sealed runners and cluster")
+        return self.round5_gcp
+
     @property
     def round6_ready(self) -> bool:
         return by_cloud(
             self.cloud,
             aws=self.manifest_version in (6, 7) and self.round5_ready and self.round6 is not None,
-            # Azure's Round 6 needs no Round 5 seal: its lane is its own server and data flow.
+            # Azure's and GCP's Round 6 need no Round 5 seal: each lane is its own server and mover.
             azure=self.round6 is not None,
+            gcp=self.round6 is not None,
         )
 
     # There is deliberately no `assert_not_expired` here, and re-adding one would
@@ -1861,7 +1937,7 @@ def save_manifest(manifest: DemoManifest, path: Path | None = None) -> Path:
     return target
 
 
-#: What an AWS manifest exports that an Azure one must not inherit from the shell that ran it.
+#: What an AWS manifest exports that another cloud's must not inherit from the shell that ran it.
 _AWS_ENVIRONMENT = (
     "AWS_AUTH_MODE",
     "AWS_REGION",
@@ -1877,15 +1953,24 @@ _AWS_ENVIRONMENT = (
     "RDS_SECRET_ARN",
     "RDS_DATABASE",
 )
+#: What an Azure manifest exports, and a GCP one; each cloud's export scrubs the other two's.
+_AZURE_ENVIRONMENT = ("AZURE_TENANT_ID", "AZURE_SUBSCRIPTION_ID")
+_GCP_ENVIRONMENT = ("GCP_PROJECT", "GCP_REGION", "GCP_ZONE")
 
 
 def apply_manifest_environment(manifest: DemoManifest) -> None:
     coordination_endpoint = manifest.databricks.coordination_endpoint_name or (
         f"projects/{manifest.databricks.project_id}/branches/coordination/endpoints/primary"
     )
-    if by_cloud(manifest.cloud, aws=False, azure=True):
-        _apply_azure_manifest_environment(manifest, coordination_endpoint)
-        return
+    by_cloud(
+        manifest.cloud,
+        aws=_apply_aws_manifest_environment,
+        azure=_apply_azure_manifest_environment,
+        gcp=_apply_gcp_manifest_environment,
+    )(manifest, coordination_endpoint)
+
+
+def _apply_aws_manifest_environment(manifest: DemoManifest, coordination_endpoint: str) -> None:
     assert manifest.aws is not None
     values = {
         "AWS_AUTH_MODE": manifest.aws.auth_mode,
@@ -1936,6 +2021,30 @@ def _apply_azure_manifest_environment(manifest: DemoManifest, coordination_endpo
         "ANTI_DEMO_COORDINATION_USER": manifest.databricks.user,
         "AZURE_TENANT_ID": manifest.azure.tenant_id,
         "AZURE_SUBSCRIPTION_ID": manifest.azure.subscription_id,
+        "EXPECTED_POSTGRES_MAJOR": "17",
+    }
+    _export(manifest, values)
+
+
+def _apply_gcp_manifest_environment(manifest: DemoManifest, coordination_endpoint: str) -> None:
+    """The GCP edition's half: Lakebase's bindings as on AWS, and nothing AWS's or Azure's."""
+
+    assert getattr(manifest, "gcp", None) is not None
+    for name in _AWS_ENVIRONMENT + _AZURE_ENVIRONMENT:
+        os.environ.pop(name, None)
+    values = {
+        "DATABRICKS_PROFILE": manifest.databricks.profile,
+        "LAKEBASE_ENDPOINT_NAME": manifest.databricks.endpoint_name,
+        "LAKEBASE_DATABASE": manifest.databricks.database,
+        "LAKEBASE_USER": manifest.databricks.user,
+        # Lakebase runs in the installation's own region, named as Google names it.
+        "LAKEBASE_EXPECTED_REGION": manifest.gcp.region,
+        "ANTI_DEMO_COORDINATION_ENDPOINT_NAME": coordination_endpoint,
+        "ANTI_DEMO_COORDINATION_DATABASE": manifest.databricks.database,
+        "ANTI_DEMO_COORDINATION_USER": manifest.databricks.user,
+        "GCP_PROJECT": manifest.gcp.project_id,
+        "GCP_REGION": manifest.gcp.region,
+        "GCP_ZONE": manifest.gcp.zone,
         "EXPECTED_POSTGRES_MAJOR": "17",
     }
     _export(manifest, values)

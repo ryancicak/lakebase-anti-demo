@@ -6,7 +6,7 @@ from decimal import Decimal
 from math import isfinite
 from typing import Literal
 
-from .capacity import AZURE_ROUND5_RUNNER_SIZE, RDS_INSTANCE_CLASS
+from .capacity import AZURE_ROUND5_RUNNER_SIZE, GCP_ROUND5_RUNNER_SIZE, RDS_INSTANCE_CLASS
 from .home_cloud import by_cloud
 from .models import (
     CompetitorId,
@@ -806,6 +806,131 @@ def _azure_cost_receipt(round_id: RoundId) -> CostReceiptSnapshot:
     })
 
 
+#: The GCP edition's list rates (Google Cloud's `us-central1` on-demand list, the same in
+#: us-west1, read for the GCP design on 2026-11-09). AlloyDB's compute rates were confirmed against
+#: the pricing page; storage, Serverless Spark and Datastream are the design's readings, which its
+#: billing sample (S-G9) checks against a real bill, so their lines carry medium confidence.
+#: Lakebase's own rate on Databricks on Google Cloud is the workspace's
+#: `system.billing.list_prices`, which this receipt hasn't read, so its Lakebase lines say so rather
+#: than borrow the AWS rate.
+GCP_PRICES_AS_OF = datetime(2026, 11, 9, tzinfo=UTC)
+GCP_PRICES = "Google Cloud pricing pages · us-west1 · on-demand list"
+GCP_LAKEBASE_PRICES = (
+    "system.billing.list_prices on this Databricks on Google Cloud workspace (not read)"
+)
+ALLOYDB_VCPU_HOUR_USD = 0.06608
+ALLOYDB_GIB_HOUR_USD = 0.0112
+#: Every round's primary: AlloyDB's smallest production shape, a basic 2 vCPU / 16 GiB.
+ALLOYDB_PRIMARY_VCPUS = 2
+ALLOYDB_PRIMARY_GIB = 16
+ALLOYDB_PRIMARY_HOUR_USD = round(
+    ALLOYDB_PRIMARY_VCPUS * ALLOYDB_VCPU_HOUR_USD + ALLOYDB_PRIMARY_GIB * ALLOYDB_GIB_HOUR_USD, 5
+)
+ALLOYDB_STORAGE_GIB_MONTH_USD = 0.30
+ALLOYDB_CLUSTER_STORAGE_GIB = 10.0
+SPARK_DCU_HOUR_USD = 0.060
+DATASTREAM_GIB_USD = 2.00
+#: Round 5's runner overhead on GCP. The two runners (`capacity.GCP_ROUND5_RUNNER_SIZE`, infra/gcp's
+#: `runner_machine_type`) and each one's boot disk, 20 GiB of `pd-balanced` (infra/gcp's
+#: round5_runners.tf), are priced at on-demand list rates read off Google's own pricing pages on
+#: 2026-11-11, the same in us-west1, where the runners stand, and in us-central1: c3-highcpu-8 at
+#: $0.340208 an hour, its "Default" consumption model on Compute Engine's general-purpose machine
+#: page, and balanced provisioned space at $0.10 a GiB-month on its disk pricing page. Their
+#: Ubuntu LTS image carries no license charge (the page charges for Ubuntu Pro only). The Cloud
+#: NAT they leave by and its one static address are the design's readings, at medium confidence.
+GCP_ROUND5_PRICES_AS_OF = datetime(2026, 11, 11, tzinfo=UTC)
+GCP_ROUND5_RUNNER_PRICES = (
+    "Google Cloud Compute Engine pricing · us-west1 · on-demand list · "
+    "https://cloud.google.com/products/compute/pricing/general-purpose"
+)
+GCP_ROUND5_DISK_PRICES = (
+    "Google Cloud disk pricing · us-west1 · on-demand list · "
+    "https://cloud.google.com/compute/disks-image-pricing"
+)
+GCP_ROUND5_RUNNERS = 2
+GCP_ROUND5_RUNNER_HOUR_USD = 0.340208
+GCP_BALANCED_DISK_GIB_MONTH_USD = 0.10
+GCP_ROUND5_RUNNER_BOOT_DISK_GIB = 20.0
+GCP_NAT_VM_HOUR_USD = 0.0014
+GCP_STATIC_IP_HOUR_USD = 0.005
+
+
+def _gcp_cost_receipt(round_id: RoundId) -> CostReceiptSnapshot:
+    """The GCP edition's receipt: its own cluster, copies and movers at Google's list rates."""
+
+    lines = [
+        _line("lakebase", "Lakebase compute", "DBU", None, GCP_LAKEBASE_PRICES, GCP_PRICES_AS_OF),
+        _line("lakebase", "Lakebase database, PITR, and snapshot storage", "DSU", None,
+              GCP_LAKEBASE_PRICES, GCP_PRICES_AS_OF, scope="required_monthly_carrying_cost"),
+    ]
+    if round_id != RoundId.WAKE_IDLE_APP:  # Round 1 stands no AlloyDB cluster up (design 6.1)
+        lines.append(_line(
+            "competitor",
+            f"AlloyDB for PostgreSQL primary ({ALLOYDB_PRIMARY_VCPUS} vCPU / "
+            f"{ALLOYDB_PRIMARY_GIB} GiB basic) compute",
+            "instance-hour", ALLOYDB_PRIMARY_HOUR_USD, GCP_PRICES, GCP_PRICES_AS_OF,
+            cadence="hour", status="estimate", scope="required_monthly_carrying_cost",
+            confidence="high", quantity_method="selected_configuration"))
+        storage = ALLOYDB_CLUSTER_STORAGE_GIB * ALLOYDB_STORAGE_GIB_MONTH_USD
+        lines.append(_line(
+            "competitor", "AlloyDB for PostgreSQL storage", "GiB-month",
+            ALLOYDB_STORAGE_GIB_MONTH_USD, GCP_PRICES, GCP_PRICES_AS_OF,
+            quantity=ALLOYDB_CLUSTER_STORAGE_GIB, subtotal=round(storage, 6), cadence="month",
+            status="estimate", scope="required_monthly_carrying_cost", confidence="medium",
+            quantity_method="selected_configuration"))
+    if round_id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}:
+        purpose = ("isolated copy" if round_id == RoundId.MAKE_SCHEMA_CHANGE_SAFELY
+                   else "point-in-time restore")
+        lines.append(_line(
+            "competitor",
+            f"AlloyDB temporary {purpose} ({ALLOYDB_PRIMARY_VCPUS} vCPU / "
+            f"{ALLOYDB_PRIMARY_GIB} GiB basic)",
+            "instance-hour", ALLOYDB_PRIMARY_HOUR_USD, GCP_PRICES, GCP_PRICES_AS_OF,
+            cadence="hour"))
+    if round_id in {RoundId.PUT_MODEL_SCORE_IN_APP, RoundId.ANALYZE_LIVE_ORDERS}:
+        lines.append(_line(
+            "competitor", "Serverless for Apache Spark batch", "DCU-hour", SPARK_DCU_HOUR_USD,
+            GCP_PRICES, GCP_PRICES_AS_OF, confidence="medium"))
+    if round_id == RoundId.ANALYZE_LIVE_ORDERS:
+        lines.append(_line(
+            "competitor", "Datastream change data processed", "GiB", DATASTREAM_GIB_USD,
+            GCP_PRICES, GCP_PRICES_AS_OF, confidence="medium"))
+    if round_id == RoundId.SURVIVE_CONNECTION_SPIKE:
+        # The two resident runners, one per lane, and what they stand on, as AWS's and Azure's
+        # receipts list their own: installation overhead, never part of a bout's estimate. The
+        # runners' line carries their rate with its hours pending, as those receipts' do; their
+        # boot disks are their configured size.
+        boot_disk_gib = GCP_ROUND5_RUNNER_BOOT_DISK_GIB * GCP_ROUND5_RUNNERS
+        lines.extend([
+            _line("shared", f"Two isolated {GCP_ROUND5_RUNNER_SIZE} runners", "instance-hour",
+                  GCP_ROUND5_RUNNER_HOUR_USD, GCP_ROUND5_RUNNER_PRICES, GCP_ROUND5_PRICES_AS_OF,
+                  cadence="month", scope="installation_overhead", confidence="high"),
+            _line("shared", "Two isolated runner pd-balanced boot disks", "GiB-month",
+                  GCP_BALANCED_DISK_GIB_MONTH_USD, GCP_ROUND5_DISK_PRICES, GCP_ROUND5_PRICES_AS_OF,
+                  quantity=boot_disk_gib,
+                  subtotal=round(GCP_BALANCED_DISK_GIB_MONTH_USD * boot_disk_gib, 12),
+                  cadence="month", status="estimate", scope="installation_overhead",
+                  confidence="high", quantity_method="selected_configuration"),
+            _line("shared", "Runner Cloud NAT gateway", "VM-hour", GCP_NAT_VM_HOUR_USD,
+                  GCP_PRICES, GCP_PRICES_AS_OF, quantity=float(GCP_ROUND5_RUNNERS),
+                  cadence="month", scope="installation_overhead", confidence="medium"),
+            _line("shared", "Runner NAT static IPv4 address", "address-hour",
+                  GCP_STATIC_IP_HOUR_USD, GCP_PRICES, GCP_PRICES_AS_OF, cadence="month",
+                  scope="installation_overhead", confidence="medium"),
+        ])
+    receipt = _receipt(lines)
+    return receipt.model_copy(update={
+        "region": "us-west1",
+        "note": (
+            "Immediate estimate, not an invoice. Google Cloud's rates are its published list "
+            "prices; Lakebase's rate on Databricks on Google Cloud is this workspace's own list "
+            "price, not read here, so its lines are pending rather than priced at another "
+            "cloud's rate. Null quantity means pending evidence, not zero cost. Required monthly "
+            "carrying cost is shown separately and never added to the bout estimate."
+        ),
+    })
+
+
 def build_cost_receipt(
     round_id: RoundId,
     competitor_id: CompetitorId,
@@ -824,8 +949,14 @@ def build_cost_receipt(
     CDC-to-Delta stack a customer would still have to select.
     """
 
-    if by_cloud(competitor_cloud(competitor_id), aws=False, azure=True):
-        return _azure_cost_receipt(round_id)
+    other = by_cloud(
+        competitor_cloud(competitor_id),
+        aws=None,
+        azure=_azure_cost_receipt,
+        gcp=_gcp_cost_receipt,
+    )
+    if other is not None:
+        return other(round_id)
     lines = _lakebase_database_lines()
     round_four_races_aws = round_id == RoundId.PUT_MODEL_SCORE_IN_APP and round4_aws_lane
     round_six_races_aws = round_id == RoundId.ANALYZE_LIVE_ORDERS and round6_aws_lane

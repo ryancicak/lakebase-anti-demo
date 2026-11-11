@@ -1146,6 +1146,11 @@ def build_recovery_engine(
     cleanup_only: bool = False,
 ) -> RecoveryEngine:
     owned = manifest or load_manifest()
+    if getattr(owned, "gcp", None) is not None:
+        # The GCP edition's adapter is the installer track's (Phase 2 wave 2); named, not AWS's.
+        from .gcp_runtime import build_gcp_recovery_engine
+
+        return build_gcp_recovery_engine(owned, cleanup_only=cleanup_only)
     if getattr(owned, "azure", None) is not None:
         from .azure_runtime import build_azure_recovery_engine
 

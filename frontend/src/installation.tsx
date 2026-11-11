@@ -60,6 +60,13 @@ const CLOUD_WORDS: Record<InstallationCloudName, CloudWords> = {
     refresh: 'Refresh this installation’s Azure sign-in; with the Azure CLI that is:\n\n    az login\n',
     principals: 'its identities',
   },
+  gcp: {
+    account: 'Google Cloud project',
+    gone: 'THE SEALED GOOGLE CLOUD INFRASTRUCTURE IS GONE',
+    engines: 'AlloyDB',
+    refresh: 'Refresh this installation’s Google sign-in; with the Google Cloud CLI that is:\n\n    gcloud auth login\n',
+    principals: 'its service accounts',
+  },
 }
 
 function cloudWords(status: InstallationStatus): CloudWords {

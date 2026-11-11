@@ -68,6 +68,14 @@ AZURE_SERVER_D2DS_V5 = ("Flexible Server D2ds_v5", 8.0, 859)
 #: the shape the harness's model sizes as c7i.2xlarge. westus2 zone 1 refused D8ls_v6 with
 #: ZonalAllocationFailed twice on 2026-10-20, and created this v7 at once.
 AZURE_ROUND5_RUNNER_SIZE = "Standard_D8ls_v7"
+ALLOYDB_PRODUCT_LABEL = "AlloyDB"
+#: The GCP edition's primary for each round (infra/gcp): AlloyDB's smallest production shape, a
+#: basic (zonal) 2 vCPU / 16 GiB primary, every round (GCP design decision 5). `max_connections`
+#: is AlloyDB's documented default for a 16 GiB instance.
+ALLOYDB_PRIMARY_2_VCPU = ("2 vCPU / 16 GiB basic primary", 16.0, 1000)
+#: Round 5's runner VM on GCP, one per lane (infra/gcp's default): 8 vCPU and 16 GiB, the shape the
+#: harness's model sizes as c7i.2xlarge. us-west1-a had none on 2026-11-09 and us-west1-b did.
+GCP_ROUND5_RUNNER_SIZE = "c3-highcpu-8"
 
 # Engine versions applied by infra/aws/aurora.tf and infra/aws/rds.tf. Lakebase
 # reports a major version only, so the two sides can be proved equal on the
@@ -573,6 +581,82 @@ def _azure_capacity_disclosure(
     )
 
 
+def _alloydb_lane(round_id: RoundId) -> tuple[CapacityLaneDisclosure, float]:
+    """The round's AlloyDB primary, as Terraform sized it. Round 1 stands none up (design 6.1)."""
+
+    del round_id  # one shape for every round that stands a cluster
+    size, memory, max_connections = ALLOYDB_PRIMARY_2_VCPU
+    lane = CapacityLaneDisclosure(
+        lane_id="competitor",
+        product=ALLOYDB_PRODUCT_LABEL,
+        configured=size,
+        memory=f"{_number(memory)} GiB",
+        engine_version="PostgreSQL 17 (major only)",  # infra/gcp's alloydb_database_version
+        idle_policy="No automatic idle pause exists for AlloyDB; its activation policy is an "
+                    "operator's command",
+        basis="configured",
+        max_connections=max_connections,
+    )
+    return lane, memory
+
+
+def _gcp_capacity_disclosure(
+    round_id: RoundId, observed: ObservedCapacity | None
+) -> CapacityDisclosure:
+    """The GCP edition's disclosure: the round's AlloyDB primary against Lakebase's ceiling."""
+
+    lakebase, _min_cu, max_cu = _lakebase_lane(round_id, observed)
+    if not round_has_aws_lane(round_id):
+        mover = (
+            "a Serverless for Apache Spark batch writes into"
+            if round_id is RoundId.PUT_MODEL_SCORE_IN_APP
+            else "a Datastream stream and a Spark batch read from"
+        )
+        return CapacityDisclosure(
+            lanes=[lakebase],
+            matched=True,
+            summary=f"{lakebase.product} {lakebase.configured} ({lakebase.memory})",
+            note=(
+                f"Round {4 if round_id is RoundId.PUT_MODEL_SCORE_IN_APP else 6} times data "
+                f"movement, not database capacity: {mover} this round's own AlloyDB for "
+                "PostgreSQL cluster. No compute comparison is made here and no capacity margin "
+                "is claimed."
+            ),
+        )
+    if round_id is RoundId.WAKE_IDLE_APP:
+        return CapacityDisclosure(
+            lanes=[lakebase],
+            matched=True,
+            summary=f"{lakebase.product} {lakebase.configured} ({lakebase.memory})",
+            note=(
+                "Round 1 times Lakebase alone: AlloyDB for PostgreSQL has no automatic "
+                "scale-to-zero, so its lane is checked before the bell and no cluster stands for "
+                "it. No compute comparison is made and no capacity margin is claimed."
+            ),
+        )
+    competitor, memory = _alloydb_lane(round_id)
+    matched = memory == lakebase_memory_gb(max_cu)
+    note = (
+        f"Both ceilings are hand-set to the same memory: Lakebase {_number(max_cu)} CU against "
+        f"AlloyDB's {competitor.configured}, {competitor.memory} each."
+        if matched
+        else (
+            f"AlloyDB's lane has {_number(memory / lakebase_memory_gb(max_cu))}x Lakebase's "
+            f"memory: AlloyDB's smallest production primary, {competitor.configured}, has "
+            f"{competitor.memory}. The difference favors AlloyDB."
+        )
+    )
+    return CapacityDisclosure(
+        lanes=[lakebase, competitor],
+        matched=matched,
+        summary=(
+            f"{lakebase.product} {lakebase.configured} ({lakebase.memory}) · "
+            f"{competitor.product} {competitor.configured} ({competitor.memory})"
+        ),
+        note=note,
+    )
+
+
 def build_capacity_disclosure(
     round_id: RoundId,
     competitor_id: CompetitorId,
@@ -588,8 +672,14 @@ def build_capacity_disclosure(
     told, and Round 6's AWS lane does not race yet.
     """
 
-    if by_cloud(competitor_cloud(competitor_id), aws=False, azure=True):
-        return _azure_capacity_disclosure(round_id, observed)
+    other = by_cloud(
+        competitor_cloud(competitor_id),
+        aws=None,
+        azure=_azure_capacity_disclosure,
+        gcp=_gcp_capacity_disclosure,
+    )
+    if other is not None:
+        return other(round_id, observed)
     lakebase, lakebase_min_cu, lakebase_max_cu = _lakebase_lane(round_id, observed)
     if not round_has_aws_lane(round_id):
         note = (

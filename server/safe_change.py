@@ -79,6 +79,9 @@ class SafeChangeProvider(StrEnum):
     # (`adsc-<run>-<provider>`, `adrc-<run>-<provider>`) and Azure server names allow lowercase
     # letters, digits and hyphens only: "azure_postgres" would be refused at the restore.
     AZURE_POSTGRES = "azure"
+    # AlloyDB cluster IDs have the same grammar, so the same rule: "alloydb_postgres" would be
+    # refused at the restore.
+    ALLOYDB_POSTGRES = "alloydb"
 
 
 class SafeChangePhase(StrEnum):
@@ -160,6 +163,10 @@ _AZURE_SUBSCRIPTION_ID = re.compile(
 )
 #: Azure's programmatic region names: lowercase letters and digits, e.g. westus2.
 _AZURE_REGION = re.compile(r"^[a-z]+[0-9]?$")
+#: Google project IDs: 6-30 lowercase letters, digits and hyphens, starting with a letter.
+_GCP_PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+#: Google region names, e.g. us-west1.
+_GCP_REGION = re.compile(r"^[a-z]+-[a-z]+[0-9]$")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SAFE_CHANGE_MIGRATION_PATH = PROJECT_ROOT / "sql" / "003_add_delivery_instructions.sql"
 
@@ -185,8 +192,9 @@ class SafeChangeOwnershipScope:
     """Exact ownership boundary inherited from the secret-free run manifest.
 
     An installation lives in one cloud for life (Azure design, section 1). On ``aws`` the
-    account and region are AWS's and the Azure fields stay empty; on ``azure`` it is the reverse,
-    so an artifact can never be proved owned by the wrong cloud's identity.
+    account and region are AWS's and the other clouds' fields stay empty; on ``azure`` the
+    subscription and region are Azure's, on ``gcp`` the project and region are Google's, and the
+    rest stay empty, so an artifact can never be proved owned by the wrong cloud's identity.
     """
 
     run_id: str
@@ -197,6 +205,8 @@ class SafeChangeOwnershipScope:
     cloud: str = "aws"
     azure_subscription_id: str = ""
     azure_region: str = ""
+    gcp_project_id: str = ""
+    gcp_region: str = ""
 
     def __post_init__(self) -> None:
         if _RUN_ID.fullmatch(self.run_id) is None or "--" in self.run_id:
@@ -215,20 +225,39 @@ class SafeChangeOwnershipScope:
             raise ValueError("expires_at must use canonical RFC 3339 UTC form")
         clouds = get_args(InstallationCloud)
         if self.cloud not in clouds:
-            raise ValueError(f"cloud must be {' or '.join(clouds)}")
-        by_cloud(self.cloud, aws=self._validate_aws_identity, azure=self._validate_azure_identity)()
+            raise ValueError(f"cloud must be {', '.join(clouds[:-1])} or {clouds[-1]}")
+        by_cloud(
+            self.cloud,
+            aws=self._validate_aws_identity,
+            azure=self._validate_azure_identity,
+            gcp=self._validate_gcp_identity,
+        )()
 
     def _validate_azure_identity(self) -> None:
         if self.aws_account_id or self.aws_region:
             raise ValueError("an Azure ownership scope carries no AWS account or region")
+        if self.gcp_project_id or self.gcp_region:
+            raise ValueError("an Azure ownership scope carries no GCP project or region")
         if _AZURE_SUBSCRIPTION_ID.fullmatch(self.azure_subscription_id) is None:
             raise ValueError("azure_subscription_id must be a lowercase GUID")
         if _AZURE_REGION.fullmatch(self.azure_region) is None:
             raise ValueError("azure_region is invalid")
 
+    def _validate_gcp_identity(self) -> None:
+        if self.aws_account_id or self.aws_region:
+            raise ValueError("a GCP ownership scope carries no AWS account or region")
+        if self.azure_subscription_id or self.azure_region:
+            raise ValueError("a GCP ownership scope carries no Azure subscription or region")
+        if _GCP_PROJECT_ID.fullmatch(self.gcp_project_id) is None:
+            raise ValueError("gcp_project_id must be a Google project ID")
+        if _GCP_REGION.fullmatch(self.gcp_region) is None:
+            raise ValueError("gcp_region is invalid")
+
     def _validate_aws_identity(self) -> None:
         if self.azure_subscription_id or self.azure_region:
             raise ValueError("an AWS ownership scope carries no Azure subscription or region")
+        if self.gcp_project_id or self.gcp_region:
+            raise ValueError("an AWS ownership scope carries no GCP project or region")
         if _AWS_ACCOUNT_ID.fullmatch(self.aws_account_id) is None:
             raise ValueError("aws_account_id must be exactly 12 digits")
         if _AWS_REGION.fullmatch(self.aws_region) is None:
@@ -264,6 +293,8 @@ class ArtifactInspection:
     metadata: Mapping[str, object] = field(default_factory=dict)
     azure_subscription_id: str | None = None
     azure_region: str | None = None
+    gcp_project_id: str | None = None
+    gcp_region: str | None = None
 
 
 @dataclass(frozen=True)
@@ -687,6 +718,7 @@ class SafeChangeEngine:
             # The Azure edition's competitor (design section 12). A string key, because
             # CompetitorId gains the member in Phase 2, and a StrEnum member finds its string.
             "azure_postgres": SafeChangeProvider.AZURE_POSTGRES,
+            CompetitorId.ALLOYDB_POSTGRES: SafeChangeProvider.ALLOYDB_POSTGRES,
         }
         for competitor, adapter in competitors.items():
             if competitor not in expected:
@@ -1346,6 +1378,10 @@ class SafeChangeEngine:
                     ("Azure subscription", artifact.azure_subscription_id,
                      plan.scope.azure_subscription_id),
                     ("Azure region", artifact.azure_region, plan.scope.azure_region),
+                ),
+                gcp=(
+                    ("GCP project", artifact.gcp_project_id, plan.scope.gcp_project_id),
+                    ("GCP region", artifact.gcp_region, plan.scope.gcp_region),
                 ),
             )
             failures.extend(name for name, found, expected in identity if found != expected)

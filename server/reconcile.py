@@ -403,6 +403,19 @@ class ReconciliationReport:
 #: The command that re-creates a swept installation.
 INSTALLATION_REPAIR_COMMAND = "./antidemo setup"
 
+
+def installation_repair_command(cloud: str) -> str:
+    """`INSTALLATION_REPAIR_COMMAND` in the installation's own edition: each cloud's installer
+    re-applies its Terraform and reseeds."""
+
+    return by_cloud(
+        cloud,
+        aws=INSTALLATION_REPAIR_COMMAND,
+        azure="./antidemo azure-setup",
+        gcp="./antidemo gcp-setup",
+    )
+
+
 PRESENCE_PRESENT = "verified_present"
 PRESENCE_MISSING = "verified_missing"
 PRESENCE_UNVERIFIED = "unverified"
@@ -436,18 +449,20 @@ class InstallationPresence:
     absent: int = 0
     #: Why the account could not be read. Empty unless `state` is `unverified`.
     reason: str = ""
-    #: The installation's cloud, which names what was swept: AWS's account, or Azure's group.
+    #: The installation's cloud, which names what was swept: AWS's account, Azure's group, or
+    #: GCP's project.
     cloud: str = "aws"
 
     def _words(self) -> tuple[str, str, str, str]:
         """(cloud, its databases, where they live, the repair command), in the cloud's names."""
 
-        return by_cloud(
+        cloud, databases, where = by_cloud(
             self.cloud,
-            aws=("AWS", "Aurora or RDS", "account", INSTALLATION_REPAIR_COMMAND),
-            azure=("Azure", "Azure Database for PostgreSQL", "resource group",
-                   "./antidemo azure-setup"),
+            aws=("AWS", "Aurora or RDS", "account"),
+            azure=("Azure", "Azure Database for PostgreSQL", "resource group"),
+            gcp=("GCP", "AlloyDB for PostgreSQL", "project"),
         )
+        return cloud, databases, where, installation_repair_command(self.cloud)
 
     @property
     def verified_missing(self) -> bool:

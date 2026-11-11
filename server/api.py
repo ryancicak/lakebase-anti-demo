@@ -812,7 +812,7 @@ class InstallationView(BaseModel):
     #: fields above contain, so a client cannot render operator advice to a
     #: viewer even by ignoring this: `_for_viewer` has already emptied them.
     audience: str = selfheal.AUDIENCE_OPERATOR
-    #: "aws" or "azure": the installation's cloud, which the banner's words follow.
+    #: "aws", "azure" or "gcp": the installation's cloud, which the banner's words follow.
     #: Defaults to the AWS edition, the shape this view had before the field existed.
     cloud: str = "aws"
 
@@ -935,6 +935,15 @@ def _for_viewer(view: InstallationView) -> InstallationView:
     )
 
 
+def _installation_cloud(request: Request) -> str:
+    """The installation's cloud, as the run manager was built for it.
+
+    A test app or a process that has no run manager yet reads as the AWS edition, the
+    pre-field shape; the frontend treats an absent or "aws" cloud the same way.
+    """
+    return getattr(getattr(request.app.state, "run_manager", None), "cloud", "aws")
+
+
 @router.get("/installation", response_model=InstallationView)
 async def get_installation(request: Request, recheck: bool = False) -> InstallationView:
     """Whether the sealed AWS infrastructure is still there, and what may be done.
@@ -954,11 +963,8 @@ async def get_installation(request: Request, recheck: bool = False) -> Installat
     state = selfheal.manifest_state()
     held, holder = selfheal.mutation_in_progress()
     offer = selfheal.build_offer(presence, state)
-    # A test app or a process that has no run manager yet reads as the AWS edition, the
-    # pre-field shape; the frontend treats an absent or "aws" cloud the same way.
-    cloud = getattr(getattr(request.app.state, "run_manager", None), "cloud", "aws")
     view = InstallationView(
-        cloud=cloud,
+        cloud=_installation_cloud(request),
         state=presence.state,
         detail=presence.detail,
         sealed_resources=presence.sealed,
@@ -1024,7 +1030,8 @@ async def recover_installation(
     """
     if selfheal.deployed():
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail=selfheal.deployed_refusal()
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=selfheal.deployed_refusal(_installation_cloud(request)),
         )
     denial = selfheal.authorisation_refusal(
         getattr(request.client, "host", "") or "",
@@ -1038,7 +1045,8 @@ async def recover_installation(
         # No manifest path means no lock, no journal and no Terraform state.
         # Physically the deployed case, so it gets the deployed words.
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail=selfheal.deployed_refusal()
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=selfheal.deployed_refusal(_installation_cloud(request)),
         ) from exc
 
     # The live read. Condition 2 of D9a: never a cached or inferred verdict.

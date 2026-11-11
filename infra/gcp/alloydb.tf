@@ -1,0 +1,159 @@
+# AlloyDB for PostgreSQL: one cluster per round in var.rounds, each with one ZONAL primary (basic, one
+# node) of var.alloydb_cpu_count vCPUs, a public address with the sealed authorized networks, TLS
+# required, and the password complexity flag every public-IP instance must carry (Phase 0,
+# FINDINGS 9). Continuous backup is on with a 14-day window, and automated backups are on with a daily
+# start hour, because continuous backup's first restorable point exists only after an automated backup
+# has run (FINDINGS 20).
+#
+# Round 6's instance alone carries alloydb.logical_decoding=on (Datastream's prerequisite; changing it
+# later restarts the instance). Round 5's alone states its pool off at rest: the bout turns it on and
+# raises its limit, both timed, and cleanup turns it off again (the Azure root's
+# pgbouncer.enabled = false, one for one).
+#
+# The postgres password reaches Google through a write-only argument (Terraform 1.11 or later), sent
+# at create and never recorded in plan or state; the same value lands in Secret Manager (secrets.tf).
+
+locals {
+  # Known-at-plan entries first and distinct; the NAT address, known only at apply, last. distinct()
+  # over an unknown value would make the whole list unknown, which a dynamic block refuses.
+  alloydb_authorized_networks = {
+    for round in local.v7_round_keys : round => concat(
+      distinct(concat(var.databricks_egress_cidrs, [var.operator_cidr], round == "r6" ? var.datastream_cidrs : [])),
+      ["${google_compute_address.nat.address}/32"],
+    )
+  }
+
+  alloydb_database_flags = {
+    for round in local.v7_round_keys : round => merge(
+      { "password.enforce_complexity" = "on" },
+      round == "r6" ? { "alloydb.logical_decoding" = "on" } : {},
+    )
+  }
+}
+
+resource "google_alloydb_cluster" "by_round" {
+  for_each = local.v7_round_keys
+
+  cluster_id          = local.v7_round_resource_names[each.key]
+  location            = var.region
+  database_version    = var.alloydb_database_version
+  cluster_type        = "PRIMARY"
+  subscription_type   = "STANDARD"
+  deletion_protection = false
+
+  network_config {
+    network            = google_compute_network.installation.id
+    allocated_ip_range = google_compute_global_address.psa.name
+  }
+
+  # Write-only: sent at create, never stored. Bump alloydb_password_version to rotate; the provider
+  # then updates the cluster's initial user and secrets.tf writes a new secret version.
+  initial_user {
+    user                = "postgres"
+    password_wo         = var.alloydb_password
+    password_wo_version = tostring(var.alloydb_password_version)
+  }
+
+  continuous_backup_config {
+    enabled              = true
+    recovery_window_days = 14
+  }
+
+  automated_backup_policy {
+    enabled  = true
+    location = var.region
+
+    weekly_schedule {
+      days_of_week = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
+
+      # AlloyDB accepts an exact hour only: minutes must be 0.
+      start_times {
+        hours   = var.automated_backup_start_hour_utc
+        minutes = 0
+        seconds = 0
+        nanos   = 0
+      }
+    }
+
+    time_based_retention {
+      retention_period = "1209600s" # 14 days, the continuous backup window
+    }
+
+    # On the backups themselves, so the inventory finds them too.
+    labels = local.required_labels
+  }
+
+  labels = merge(local.required_labels_with_lease, {
+    "anti-demo-round" = each.key
+  })
+
+  lifecycle {
+    # The app moves the lease labels while in use; a moved lease is not drift.
+    ignore_changes = [labels]
+  }
+
+  depends_on = [google_service_networking_connection.psa]
+}
+
+resource "google_alloydb_instance" "primary" {
+  for_each = local.v7_round_keys
+
+  cluster           = google_alloydb_cluster.by_round[each.key].name
+  instance_id       = "${local.v7_round_resource_names[each.key]}-primary"
+  instance_type     = "PRIMARY"
+  availability_type = "ZONAL" # basic: one node, the card's shape; REGIONAL would bill a standby too
+  gce_zone          = var.zone
+  activation_policy = "ALWAYS"
+
+  machine_config {
+    cpu_count = var.alloydb_cpu_count # N2: 2 vCPU is 16 GiB, AlloyDB's smallest production shape
+  }
+
+  database_flags = local.alloydb_database_flags[each.key]
+
+  network_config {
+    enable_public_ip          = true
+    enable_outbound_public_ip = false
+
+    dynamic "authorized_external_networks" {
+      for_each = local.alloydb_authorized_networks[each.key]
+      content {
+        cidr_range = authorized_external_networks.value
+      }
+    }
+  }
+
+  client_connection_config {
+    require_connectors = false # direct connections, sslmode=require (design decision 3)
+    ssl_config {
+      ssl_mode = "ENCRYPTED_ONLY"
+    }
+  }
+
+  # Round 5's pool is OFF at rest, proved before every bout. The bout's one update turns it on and
+  # sets max_client_connections (about 2 min 20 s, no restart, FINDINGS 26); cleanup resets the flags
+  # and turns it off. A re-apply after a crashed bout restores this baseline.
+  dynamic "connection_pool_config" {
+    for_each = each.key == "r5" ? ["r5"] : []
+    content {
+      enabled = false
+    }
+  }
+
+  # The lease lives on the cluster: an instance label update is a two-minute operation that holds it.
+  labels = merge(local.required_labels, {
+    "anti-demo-round" = each.key
+  })
+
+  # Phase 0 measured a primary at about 5.6 minutes and a restored copy's at 318 s; the defaults
+  # would do, but a slow region shouldn't fail an install.
+  timeouts {
+    create = "40m"
+    update = "40m"
+    delete = "30m"
+  }
+
+  lifecycle {
+    ignore_changes = [labels]
+  }
+}

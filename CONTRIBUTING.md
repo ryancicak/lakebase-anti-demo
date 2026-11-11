@@ -6,8 +6,13 @@ people hours, and both are described below under [Conventions that bite](#conven
 ## What this project is
 
 **Lakebase: The Anti-Demo** is a persona-aware competitive proof engine. It runs
-one fair, live PostgreSQL task against Lakebase and one real AWS competitor —
-Aurora Serverless v2 or RDS PostgreSQL — and produces a single verified number.
+one fair, live PostgreSQL task against Lakebase and one real competitor on the
+installation's own cloud — Aurora Serverless v2 or RDS PostgreSQL on AWS, Azure
+Database for PostgreSQL on Azure, AlloyDB for PostgreSQL on Google Cloud — and
+produces a single verified number. Each cloud is an edition: an installation is
+AWS, Azure or Google Cloud for life, and the installer tells them apart by the
+workspace host. [docs/AZURE.md](docs/AZURE.md) and [docs/GCP.md](docs/GCP.md)
+cover the Azure and Google Cloud editions from inputs to removal.
 
 The argument it makes is narrow and deliberate: *the same task, the same data,
 the same client, the same transaction, and the same verifier, run against both
@@ -25,6 +30,9 @@ That framing constrains contributions more than it might look:
   nothing on the AWS side was timed.
 - **Fairness is mechanical, not rhetorical.** One monotonic start barrier,
   recorded launch skew, identical TLS posture, fresh connections, same region.
+  Where a cloud cannot give its lane the same posture, the round says so: TLS to
+  AlloyDB is `sslmode=require`, which encrypts without authenticating the server
+  ([docs/GCP.md](docs/GCP.md#what-each-rounds-alloydb-lane-discloses)).
 
 `README.md` is the operator guide, and its
 [What has been proven and what has not](README.md#what-has-been-proven-and-what-has-not)
@@ -39,9 +47,13 @@ opening a pull request you are offering your change under the MIT licence.
 
 ## Rounds cost real money
 
-**Running a round provisions real, billable cloud infrastructure in a real AWS
+**Running a round provisions real, billable cloud infrastructure in a real cloud
 account and a real Databricks workspace.** This is not a sandbox simulation and
 there is no dry-run mode for the rounds themselves.
+
+This section prices the AWS edition. The Azure and Google Cloud editions state
+their own standing costs in [docs/AZURE.md](docs/AZURE.md#what-it-costs) and
+[docs/GCP.md](docs/GCP.md#what-it-costs).
 
 What a checkout costs you for merely existing is the AWS half — about
 **$29.50/day**, from `--apply` until `cleanup`. Deploy the App as well and it is
@@ -236,6 +248,10 @@ Consequences worth internalising before you run anything:
   ./antidemo cleanup --yes
   ```
 
+  The Azure and Google Cloud editions remove with their own command,
+  `./antidemo azure-cleanup` or `./antidemo gcp-cleanup`: with no flag it lists
+  what is there, and with `--yes` it removes it and proves ALL GONE.
+
 - **Cleanup is ownership-scoped**, so it only removes manifest-owned resources.
   That is a safety property, and it also means a resource created outside the
   manifest is *your* problem to find.
@@ -253,7 +269,7 @@ exist and be costing money. Check before you provision another.
 
 For contributing to code, tests and UI — none of which touch the cloud:
 
-- Python 3.12 or newer (`requires-python = ">=3.12"`), with [`uv`](https://docs.astral.sh/uv/)
+- Python 3.12, 3.13 or 3.14 (`requires-python = ">=3.12, <3.15"`), with [`uv`](https://docs.astral.sh/uv/)
 - Node.js with `npm`
 
 To run live rounds you additionally need every binary `bootstrap.sh` and
@@ -268,6 +284,12 @@ To run live rounds you additionally need every binary `bootstrap.sh` and
 `README.md` has the account-side prerequisites — a Lakebase-enabled workspace, a
 service principal with OAuth M2M credentials, a SQL warehouse, a Unity Catalog
 for Round 4, and an AWS principal carrying the policies in `docs/iam/`.
+
+That list and those prerequisites are the AWS edition's. The Azure and Google
+Cloud editions need the Azure CLI (`az`) or the Google Cloud CLI (`gcloud`)
+where AWS needs its own, and Terraform 1.12 or newer; each one's tools and
+account-side prerequisites are in [What you need](docs/AZURE.md#what-you-need)
+and [What you need](docs/GCP.md#what-you-need).
 
 ### Install and build
 
@@ -336,6 +358,13 @@ bill and not about your disk. It does not write `bootstrap.json`, and
 cp docs/bootstrap.env.example .env.bootstrap   # fill in, never commit
 ./bootstrap.sh                                 # validates; provisions nothing
 ```
+
+That is the AWS edition's. An Azure or Google Cloud installation starts from
+`docs/bootstrap.azure.env.example` or `docs/bootstrap.gcp.env.example`, whose
+values are not secrets, and its `./bootstrap.sh` runs only with `--apply`, as
+`./bootstrap.sh --apply --deploy-app --yes`. Those two editions refuse every other
+mode, so the drift check, `--print-env` and `--deploy-only` described here and
+below are the AWS edition's.
 
 `./bootstrap.sh` with no flags is also how you check whether a **deployed**
 Databricks App is still serving a current seal, and you should assume it is not.
@@ -502,6 +531,10 @@ disposable build output:
   Each holds that generation's `manifest.json` **and its `terraform.tfstate`**, so
   this is the manifest and the local Terraform state in one stroke, along with
   every sealed receipt on disk.
+- `.anti-demo-azure/` and `.anti-demo-gcp/`, and the `.removed-<time>` archives
+  their removal leaves — the Azure and Google Cloud editions' generations. Each
+  holds the manifest, Terraform's state and variables, and the servers' or
+  clusters' admin password, and is what that edition's removal reads.
 - `.env.bootstrap` — the five credential and region values, which nothing else
   stores.
 - `infra/aws/.terraform/` and any `infra/aws/*.tfstate*`.
@@ -653,6 +686,28 @@ judged against:
 Read both before changing user-facing strings. The copy guard enforces only the
 banned variants; the rest of the contract is enforced by review.
 
+The editions add three rules of their own, each held by a test or by the bar
+rather than by review alone:
+
+- **Every choice between clouds is a record over all three.** On the server it
+  goes through `server/home_cloud.by_cloud(cloud, aws=..., azure=..., gcp=...)`,
+  never an "azure, else AWS" test, so a new cloud is a keyword every call site
+  has to decide for, and an unknown one is a refusal; `tests/test_cloud_choice.py`
+  holds its keywords to `InstallationCloud`. In the frontend the same choice goes
+  through `byCompetitor` in `frontend/src/competitor-kind.ts`, a `Record` over
+  the four competitor kinds, so `npm run typecheck` fails at every site a new
+  kind has not decided.
+- **Round 5's runner harness is the same bytes on every edition.** The Azure and
+  Google Cloud runners run AWS's harness byte for byte beside files of their own,
+  and each edition's seal records its digest (`runner_harness_sha256` over
+  `RUNNER_ASSETS` in `server/connection_spike_live.py`). A change to one of
+  those files changes Round 5 on all three: AWS refuses to deploy until
+  `./antidemo runner refresh` has run, and the other two reinstall their runners
+  on the next run of their one command.
+- **A change to shared code is a change to every edition.** A release is every
+  edition's cycle on the same commit ([docs/RELEASING.md](docs/RELEASING.md)), so
+  whatever a change was made for, every edition's bar exercises it.
+
 ## Conventions
 
 - **Style is enforced, not debated.** Ruff (line length 100, target py312) and
@@ -666,8 +721,8 @@ banned variants; the rest of the contract is enforced by review.
   excluded.
 - **Keep live state out of git.** Manifests, Terraform state and plans, receipts,
   server logs, and PID files are per-environment artifacts. They are ignored, and
-  they carry the AWS account ID, resource identifiers, endpoint hostnames, and
-  operator identity.
+  they carry the AWS account ID, the Azure subscription or the Google Cloud
+  project, resource identifiers, endpoint hostnames, and operator identity.
 - **No hand-made `.bak` files.** Before this repository had history, contributors
   saved timestamped copies like `App.tsx.bak.20260820-172941` as a safety net.
   Git is that safety net now. `*.bak` and `.backups/` are ignored; commit a

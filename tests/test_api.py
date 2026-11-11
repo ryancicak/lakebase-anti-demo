@@ -27,6 +27,7 @@ from server.coordination import (
     INMEMORY_COORDINATION_LOSSES,
     ROUND5_RING_KEY,
     InMemoryBoutLeaseStore,
+    ReusedConnections,
     round_ring_key,
 )
 from server.manager import (
@@ -589,6 +590,425 @@ async def test_only_the_azure_editions_deployed_start_goes_on_without_a_ready_ro
         await app_module._open_runtime(app, deployed=True)
     assert given["round5_factory"] is None
     assert given["round5_cleanup_delegated"] is False
+
+
+@pytest.mark.parametrize("cloud", ["azure", "gcp"])
+async def test_the_azure_and_gcp_apps_start_round_5s_warm_coordinator_over_their_own_seal(
+    monkeypatch,
+    cloud: str,
+) -> None:
+    """Each edition's App builds, hands over and starts its own Round 5 warm coordinator.
+
+    The GCP App built its Round 5 factory and no warm coordinator, so nothing ever warmed the
+    launch context an arm binds: every arm failed before any run with "Round 5 automatic warm
+    launch context is unavailable" (2026-11-10, the GCP edition's first App). Both editions now
+    take the same branch, each with its own provider and its own seal's control channel. Azure's
+    warm contract is pinned to the inputs and order it always had, so a READY slot an Azure App
+    left behind is still the one its next process claims.
+    """
+
+    from server.azure_round5_engine import AzureRound5WarmProvider
+    from server.connection_fanin import (
+        capacity_model_sha256,
+        fanin_config_sha256,
+        fanin_generator_sha256,
+    )
+    from server.gcp_round5 import GcpRound5WarmProvider
+    from server.round5_control import ROUND5_CONTROL_PROTOCOL
+    from server.round5_warm import (
+        ROUND5_WARM_PROTOCOL,
+        Round5WarmCoordinator,
+        stable_round5_id,
+    )
+
+    seals = {
+        "azure": SimpleNamespace(
+            baseline_sha256="b" * 64,
+            config_sha256="c" * 64,
+            lakebase_control_queue="sb://sb-test-r5.servicebus.windows.net/queue-r5-runner-0",
+            competitor_control_queue="sb://sb-test-r5.servicebus.windows.net/queue-r5-runner-1",
+            lakebase_control_secret=(
+                "arn:aws:secretsmanager:westus2:000000000000:secret:round5-lakebase-control"
+            ),
+            competitor_control_secret=(
+                "arn:aws:secretsmanager:westus2:000000000000:secret:round5-competitor-control"
+            ),
+        ),
+        "gcp": SimpleNamespace(
+            baseline_sha256="b" * 64,
+            config_sha256="c" * 64,
+            lakebase_control_topic="lad-test-r5-runner-0",
+            competitor_control_topic="lad-test-r5-runner-1",
+            lakebase_control_subscription="lad-test-r5-runner-0-pull",
+            competitor_control_subscription="lad-test-r5-runner-1-pull",
+            lakebase_control_secret="lad-test-r5-runner-0-control",
+            competitor_control_secret="lad-test-r5-runner-1-control",
+        ),
+    }
+    sealed = seals[cloud]
+    manifest = deployed_manifest()
+    manifest.cloud = cloud
+    manifest.manifest_version = {"azure": 8, "gcp": 9}[cloud]
+    manifest.installation_id = "018f6f50-7d3a-7cc1-9d5d-4d9ac8d107a1"
+    manifest.run_id = f"{cloud}-app-001"
+    manifest.round5_available = True
+
+    def other_edition() -> None:
+        raise AssertionError("an edition's warm coordinator read another edition's seal")
+
+    manifest.require_round5_resources = other_edition
+    manifest.require_azure_round5_resources = (
+        (lambda: sealed) if cloud == "azure" else other_edition
+    )
+    manifest.require_gcp_round5_resources = (lambda: sealed) if cloud == "gcp" else other_edition
+    # The runtime binds by the manifest's cloud; this stub carries no cloud section, so the
+    # binding itself is not under test here.
+    monkeypatch.setattr(app_module, "_bind_azure_runtime", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_bind_gcp_runtime", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("ANTI_DEMO_ENV", "databricks-app")
+    monkeypatch.setenv("DATABRICKS_CLIENT_ID", APP_CLIENT_ID)
+    monkeypatch.setattr(app_module, "load_manifest", lambda: manifest)
+    monkeypatch.setattr(
+        app_module,
+        "WorkspaceClient",
+        lambda: SimpleNamespace(
+            current_user=SimpleNamespace(me=lambda: SimpleNamespace(user_name=APP_CLIENT_ID))
+        ),
+    )
+    monkeypatch.setattr(app_module, "validate_app_aws_environment", lambda _env: None)
+
+    class FakeStore:
+        mode = "lakebase"
+
+        def __init__(self, ring_key: str = "main") -> None:
+            self.ring_key = ring_key
+            if ring_key != "main":
+                # The warm store runs its SQL through the Round 5 ring's runner; this start
+                # never reaches a query.
+                self._run = self.run
+
+        async def run(self, _work):
+            raise AssertionError("the warm store ran SQL during startup")
+
+        async def initialize(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        app_module,
+        "build_lease_store",
+        lambda *, ring_key="main", reuse=None: FakeStore(ring_key),
+    )
+    monkeypatch.setattr(app_module, "build_cost_ledger_store", FakeStore)
+    gate_given: dict[str, object] = {}
+
+    class FakeReadinessGate:
+        status = SimpleNamespace(
+            ring_ready=True, maintenance_state="ready", maintenance_detail=None
+        )
+        round5_status = status
+
+        def __init__(self, *_args, **kwargs) -> None:
+            gate_given.update(kwargs)
+
+        def require_ready(self) -> None:
+            return None
+
+        def require_round5_ready(self) -> None:
+            return None
+
+        async def round5_prearm_guard(self, _session_id: str, _fencing_token: int) -> None:
+            return None
+
+        async def run(self) -> None:
+            return None
+
+    monkeypatch.setattr(app_module, "ShowtimeReadinessGate", FakeReadinessGate)
+    handlers: list[object] = []
+    closed: list[str] = []
+
+    def factory(_competitor):
+        raise AssertionError("startup built a Round 5 engine; only the coordinator's warm does")
+
+    def set_resident_delivery_failure_handler(handler) -> None:
+        handlers.append(handler)
+
+    async def close_resident_transport() -> None:
+        closed.append("resident transport")
+
+    factory.set_resident_delivery_failure_handler = set_resident_delivery_failure_handler
+    factory.close_resident_transport = close_resident_transport
+    monkeypatch.setattr(
+        app_module,
+        "connection_spike_factory_from_manifest",
+        lambda _manifest, *, lease_store=None: factory,
+    )
+
+    class StartedTheWarm(Exception):
+        pass
+
+    started: list[Round5WarmCoordinator] = []
+
+    async def start(coordinator: Round5WarmCoordinator):
+        started.append(coordinator)
+        raise StartedTheWarm
+
+    monkeypatch.setattr(Round5WarmCoordinator, "start", start)
+    # What this start writes onto the shared App's state goes back once the test ends.
+    for name in (
+        "readiness_gate",
+        "readiness_verified",
+        "round5_lease_store",
+        "posted_usage_cache",
+        "round5_warm_coordinator",
+        "run_manager",
+        "round4_stop_recovery",
+        "coordination_mode",
+        "startup_reap",
+        "lease_keeper",
+        "round4_warm_keeper",
+    ):
+        monkeypatch.setattr(app.state, name, getattr(app.state, name, None), raising=False)
+
+    with pytest.raises(StartedTheWarm):
+        await app_module._open_runtime(app, deployed=True)
+    await app.state.run_manager.close()
+
+    (coordinator,) = started
+    assert app.state.round5_warm_coordinator is coordinator
+    assert app.state.run_manager._round5_warm_coordinator is coordinator
+    assert app.state.run_manager._connection_spike_factory is factory
+    provider = coordinator.provider
+    assert type(provider) is {
+        "azure": AzureRound5WarmProvider,
+        "gcp": GcpRound5WarmProvider,
+    }[cloud]
+    assert provider._manifest is manifest and provider._engine_factory is factory
+    assert coordinator.installation_id == manifest.installation_id
+    if cloud == "azure":
+        channel = (
+            sealed.lakebase_control_queue,
+            sealed.competitor_control_queue,
+            sealed.lakebase_control_secret,
+            sealed.competitor_control_secret,
+        )
+    else:
+        channel = (
+            sealed.lakebase_control_topic,
+            sealed.competitor_control_topic,
+            sealed.lakebase_control_subscription,
+            sealed.competitor_control_subscription,
+            sealed.lakebase_control_secret,
+            sealed.competitor_control_secret,
+        )
+    assert coordinator.warm_contract_sha256 == stable_round5_id(
+        ROUND5_WARM_PROTOCOL,
+        sealed.baseline_sha256,
+        sealed.config_sha256,
+        fanin_config_sha256(),
+        fanin_generator_sha256(),
+        capacity_model_sha256(),
+        ROUND5_CONTROL_PROTOCOL,
+        *channel,
+    )
+    # A persistent control-delivery failure withdraws the coordinator's READY, as on Azure.
+    assert handlers == [coordinator.invalidate_readiness]
+    # Its cleanup is the coordinator's, never the readiness gate's.
+    assert gate_given["round5_cleanup_delegated"] is True
+    assert gate_given["round5_factory"] is None
+    # The failed start gave the resident transport back.
+    assert closed == ["resident transport"]
+
+
+def _deployed_start_on(monkeypatch, cloud: str, events: list[str]):
+    """A deployed start of `cloud`'s edition whose ring stores and shared connections log closes."""
+
+    manifest = deployed_manifest()
+    manifest.cloud = cloud
+    manifest.manifest_version = {"aws": 7, "azure": 8, "gcp": 9}[cloud]
+    manifest.installation_id = "018f6f50-7d3a-7cc1-9d5d-4d9ac8d107a1"
+    manifest.round5_available = False
+    # The runtime binds by the manifest's cloud; this stub carries no Azure or GCP section, so
+    # the binding itself is not under test here.
+    monkeypatch.setattr(app_module, "_bind_azure_runtime", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_bind_gcp_runtime", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("ANTI_DEMO_ENV", "databricks-app")
+    monkeypatch.setenv("DATABRICKS_CLIENT_ID", APP_CLIENT_ID)
+    monkeypatch.setattr(app_module, "load_manifest", lambda: manifest)
+    monkeypatch.setattr(
+        app_module,
+        "WorkspaceClient",
+        lambda: SimpleNamespace(
+            current_user=SimpleNamespace(me=lambda: SimpleNamespace(user_name=APP_CLIENT_ID))
+        ),
+    )
+    monkeypatch.setattr(app_module, "validate_app_aws_environment", lambda _env: None)
+    real_close = ReusedConnections.close
+
+    async def logged_close(connections: ReusedConnections) -> None:
+        events.append("connections closed")
+        await real_close(connections)
+
+    monkeypatch.setattr(ReusedConnections, "close", logged_close)
+    return manifest
+
+
+@pytest.mark.parametrize("cloud", ["aws", "azure", "gcp"])
+async def test_only_the_deployed_gcp_apps_ring_stores_share_open_connections(
+    monkeypatch,
+    cloud: str,
+) -> None:
+    """The GCP App's ring stores borrow from one set of open connections; AWS's and Azure's don't.
+
+    On Google Cloud a new connection to a Lakebase endpoint stalls for seconds every few minutes
+    while an open one stays fast (2026-11-11), and the App opened one per coordination operation,
+    so its fight cards froze. Both of the GCP App's ring stores now get the same
+    `ReusedConnections`, and a start that fails closes it after them. The other editions'
+    builders are called exactly as before: they are never handed the keyword at all.
+    """
+
+    events: list[str] = []
+    manifest = _deployed_start_on(monkeypatch, cloud, events)
+    built: list[dict[str, object]] = []
+
+    class FakeStore:
+        mode = "lakebase"
+
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def initialize(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            events.append(f"{self.name} closed")
+
+    def build_lease_store(**kwargs):
+        built.append(kwargs)
+        return FakeStore(str(kwargs.get("ring_key", "main")))
+
+    def build_cost_ledger_store(**kwargs):
+        built.append({"cost ledger": True, **kwargs})
+        return FakeStore("cost ledger")
+
+    class ReachedTheGate(Exception):
+        pass
+
+    def gate(*_args, **_kwargs):
+        raise ReachedTheGate
+
+    monkeypatch.setattr(app_module, "build_lease_store", build_lease_store)
+    monkeypatch.setattr(app_module, "build_cost_ledger_store", build_cost_ledger_store)
+    monkeypatch.setattr(app_module, "ShowtimeReadinessGate", gate)
+
+    with pytest.raises(ReachedTheGate):
+        await app_module._open_runtime(app, deployed=True)
+
+    round5_key = round_ring_key(
+        manifest.installation_id, RoundId.SURVIVE_CONNECTION_SPIKE.value, cleanup=True
+    )
+    if cloud != "gcp":
+        # Only AWS's manifest v7 has a cost ledger; neither edition shares a connection.
+        assert built == [{}, {"ring_key": round5_key}] + (
+            [{"cost ledger": True}] if cloud == "aws" else []
+        )
+        assert "connections closed" not in events
+        return
+    main, round5 = built
+    shared = main["reuse"]
+    assert isinstance(shared, ReusedConnections)
+    assert shared.size == app_module.GCP_COORDINATION_CONNECTIONS
+    assert round5 == {"ring_key": round5_key, "reuse": shared}
+    # The failed start gave them back, once, after both stores that borrow them.
+    assert shared.closed
+    assert events == [f"{round5_key} closed", "main closed", "connections closed"]
+
+
+async def test_a_gcp_start_refused_while_opening_its_stores_gives_the_connections_back(
+    monkeypatch,
+) -> None:
+    """A refusal inside the store-opening loop closes that attempt's connections, after its stores.
+
+    The first ring store's initialize can already have left a connection held, so the loop's own
+    cleanup, not only the one after it, has to give them back.
+    """
+
+    events: list[str] = []
+    manifest = _deployed_start_on(monkeypatch, "gcp", events)
+    shared: list[object] = []
+
+    class FakeStore:
+        mode = "lakebase"
+
+        def __init__(self, ring_key: str) -> None:
+            self.ring_key = ring_key
+
+        async def initialize(self) -> None:
+            if self.ring_key != "main":
+                raise InvalidStateError("the Round 5 ring could not be initialized")
+
+        async def close(self) -> None:
+            events.append(f"{self.ring_key} closed")
+
+    def build_lease_store(*, ring_key: str = "main", reuse: object = None):
+        shared.append(reuse)
+        return FakeStore(ring_key)
+
+    monkeypatch.setattr(app_module, "build_lease_store", build_lease_store)
+
+    with pytest.raises(InvalidStateError, match="could not be initialized"):
+        await app_module._open_runtime(app, deployed=True)
+
+    round5_key = round_ring_key(
+        manifest.installation_id, RoundId.SURVIVE_CONNECTION_SPIKE.value, cleanup=True
+    )
+    (connections, again) = shared
+    assert isinstance(connections, ReusedConnections) and again is connections
+    assert connections.closed
+    assert events == [f"{round5_key} closed", "main closed", "connections closed"]
+
+
+async def test_shutdown_gives_the_shared_coordination_connections_back_after_every_store(
+    monkeypatch,
+) -> None:
+    """The runtime's shared connections close once, last, after every store that borrows them."""
+
+    events: list[str] = []
+
+    class Store:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def close(self) -> None:
+            events.append(f"{self.name} closed")
+
+    class Connections:
+        async def close(self) -> None:
+            events.append("connections closed")
+
+    class Manager:
+        async def close(self) -> None:
+            events.append("manager closed")
+
+    posted_usage = asyncio.create_task(asyncio.Event().wait())
+    monkeypatch.setattr(app_module, "unregister_serving_process", lambda _record: None)
+    monkeypatch.setattr(app.state, "run_manager", Manager(), raising=False)
+    runtime = app_module._Runtime(
+        lease_store=Store("lease"),
+        round5_lease_store=Store("round5"),
+        cost_ledger_store=None,
+        readiness_task=None,
+        posted_usage_task=posted_usage,
+        process_record=None,
+        coordination_connections=Connections(),
+    )
+
+    await app_module._close_runtime(app, runtime)
+
+    assert posted_usage.cancelled()
+    assert events == ["manager closed", "round5 closed", "lease closed", "connections closed"]
 
 
 async def test_catalog_and_session_creation_do_not_touch_databases(monkeypatch) -> None:

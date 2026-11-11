@@ -22,6 +22,8 @@ from databricks.sdk.service.sql import (
 )
 
 from . import pipeline_power
+from .gcp_synced_table import legacy_view
+from .home_cloud import by_cloud, installation_cloud
 from .manifest import DemoManifest
 from .model_score import (
     WARM_PROOF_REUSE_SECONDS,
@@ -402,6 +404,9 @@ class ModelScoreLiveConfig:
     expected_runtime_principal: str = ""
     port: int = 5432
     connect_timeout_seconds: float = 30.0
+    #: The installation's cloud: it chooses how the synced table's legacy view is read. A GCP
+    #: workspace has retired the `/api/2.0/database` API, so there the Postgres read is translated.
+    cloud: str = "aws"
 
     def __post_init__(self) -> None:
         required = {
@@ -565,9 +570,7 @@ class LiveModelScoreAdapter(ModelScoreAdapter):
             self._get_json(
                 f"/api/2.0/postgres/{quote(self.config.synced_table_resource_name, safe='/')}"
             ),
-            self._get_json(
-                f"/api/2.0/database/synced_tables/{quote(self.config.synced_table_id, safe='')}"
-            ),
+            self._database_synced_table_read(),
             self._get_json(f"/api/2.0/postgres/{quote(self.config.project_name, safe='/')}"),
             self._get_json(f"/api/2.0/postgres/{quote(self.config.branch, safe='/')}"),
             self._get_json(f"/api/2.0/pipelines/{quote(self.config.pipeline_id, safe='')}"),
@@ -738,12 +741,18 @@ class LiveModelScoreAdapter(ModelScoreAdapter):
             or table.get("schema_name") != parts[1]
             or table.get("name") != parts[2]
             or table.get("owner") != self.config.setup_principal
-            or _enum_value(table.get("table_type")) != "MANAGED"
+            # MANAGED on AWS and Azure. EXTERNAL on GCP: that metastore makes a new MANAGED table
+            # catalog-managed, which the Spark lane's open-source Delta reader can't read
+            # (`gcp_lifecycle.prepare_round4_source`).
+            or _enum_value(table.get("table_type"))
+            != by_cloud(self.config.cloud, aws="MANAGED", azure="MANAGED", gcp="EXTERNAL")
             or _enum_value(table.get("data_source_format")) != "DELTA"
             or actual_columns != expected_columns
             or not str(table.get("table_id") or "")
-            # In the installation's own cloud storage: S3 on AWS, ADLS (abfss) on Azure.
-            or not str(table.get("storage_location") or "").startswith(("s3://", "abfss://"))
+            # In the installation's own cloud storage: S3 on AWS, ADLS (abfss) on Azure, Cloud
+            # Storage (gs) on GCP.
+            or not str(table.get("storage_location") or "").startswith(
+                ("s3://", "abfss://", "gs://"))
         ):
             raise ModelScoreLiveConfigurationError(
                 "Round 4 source table identity, ownership, schema, or Delta format changed"
@@ -858,6 +867,30 @@ class LiveModelScoreAdapter(ModelScoreAdapter):
                     "The sealed Round 4 source repair job exceeded its 120s bound"
                 )
             await asyncio.sleep(1.0)
+
+    async def _database_synced_table_read(self) -> Mapping[str, Any]:
+        """Round 4's synced table in the legacy `/database` shape `_validate_database_synced_table`
+        reads. AWS and Azure read that API; a GCP workspace has retired it, so there the Postgres
+        read is translated with the sealed project and branch UIDs (`gcp_synced_table`)."""
+
+        async def legacy() -> Mapping[str, Any]:
+            return await self._get_json(
+                f"/api/2.0/database/synced_tables/{quote(self.config.synced_table_id, safe='')}"
+            )
+
+        async def gcp() -> Mapping[str, Any]:
+            payload = await self._get_json(
+                f"/api/2.0/postgres/{quote(self.config.synced_table_resource_name, safe='/')}"
+            )
+            return legacy_view(
+                payload,
+                {"synced_table_id": self.config.synced_table_id},
+                project_uid=self.config.project_uid,
+                branch_uid=self.config.branch_uid,
+            )
+
+        read = by_cloud(self.config.cloud, aws=legacy, azure=legacy, gcp=gcp)
+        return await read()
 
     async def _get_json(self, path: str) -> Mapping[str, Any]:
         payload = await asyncio.to_thread(
@@ -2132,14 +2165,31 @@ async def read_pipeline_signals(
         )
     # Two independent reads, so the synced-table one, the slow one (measured live
     # on 2026-09-28), no longer waits for the pipeline's. Every arm makes this read.
-    pipeline, synced = await asyncio.gather(
-        asyncio.to_thread(api, manifest.databricks.profile, "get", pipeline_path),
-        asyncio.to_thread(
-            api,
+    def legacy_read() -> dict[str, Any]:
+        return api(
             manifest.databricks.profile,
             "get",
             f"/api/2.0/database/synced_tables/{quote(synced_table_id, safe='')}",
-        ),
+        )
+
+    def gcp_read() -> dict[str, Any]:
+        # A GCP workspace has retired the `/database` API; the Postgres read carries the same
+        # status, translated into the legacy shape (only its status is read here).
+        resource_name = str(
+            getattr(sealed, "synced_table_resource_name", "") or f"synced_tables/{synced_table_id}"
+        )
+        payload = api(
+            manifest.databricks.profile,
+            "get",
+            f"/api/2.0/postgres/{quote(resource_name, safe='/')}",
+        )
+        return legacy_view(payload, {"synced_table_id": synced_table_id})
+
+    synced_read = by_cloud(installation_cloud(manifest), aws=legacy_read, azure=legacy_read,
+                           gcp=gcp_read)
+    pipeline, synced = await asyncio.gather(
+        asyncio.to_thread(api, manifest.databricks.profile, "get", pipeline_path),
+        asyncio.to_thread(synced_read),
     )
     status = _mapping(synced.get("data_synchronization_status"))
     return PipelineSignals(
@@ -2423,10 +2473,11 @@ def build_model_score_engine(manifest: DemoManifest) -> ModelScoreEngine:
     """Build the sealed live engine without performing any network operation."""
 
     resources = manifest.round4
-    # v8 is the Azure edition's, whose Round 4 Lakebase seal is the AWS edition's own.
-    if manifest.manifest_version not in (2, 3, 4, 5, 6, 7, 8) or resources is None:
+    # v8 is the Azure edition's and v9 the GCP edition's; each Round 4 Lakebase seal is the AWS
+    # edition's own.
+    if manifest.manifest_version not in (2, 3, 4, 5, 6, 7, 8, 9) or resources is None:
         raise ModelScoreLiveConfigurationError(
-            "A sealed manifest v2-v8 Round 4 contract is required"
+            "A sealed manifest v2-v9 Round 4 contract is required"
         )
     contract = ModelScoreContract(
         pipeline_id=resources.pipeline_id,
@@ -2471,6 +2522,7 @@ def build_model_score_engine(manifest: DemoManifest) -> ModelScoreEngine:
         expected_runtime_principal=(
             resources.app_service_principal_client_id or "" if is_databricks_app else ""
         ),
+        cloud=installation_cloud(manifest),
     )
     adapter = LiveModelScoreAdapter(config)
     # A live inspection fans out across the sealed control-plane resources and

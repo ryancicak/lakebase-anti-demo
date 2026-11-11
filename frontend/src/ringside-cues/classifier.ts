@@ -530,6 +530,10 @@ function proofValues(
             'switching on its built-in PgBouncer and raising its client limit',
             'switch on its built-in PgBouncer and raise its client limit',
           ],
+          alloydb: [
+            'switching on its managed connection pool and raising its client limit',
+            'switch on its managed connection pool and raise its client limit',
+          ],
         })
         return {
           COMPETITOR_NAME: competitorName,

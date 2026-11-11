@@ -816,4 +816,11 @@ def build_round4_race_engine(
 
         return build_azure_round4_race_engine(manifest, competitor)
 
-    return by_cloud(installation_cloud(manifest), aws=aws_engine, azure=azure_engine)()
+    def gcp_engine() -> Round4RaceEngine:
+        from .gcp_runtime import build_gcp_round4_race_engine
+
+        return build_gcp_round4_race_engine(manifest, competitor)
+
+    return by_cloud(
+        installation_cloud(manifest), aws=aws_engine, azure=azure_engine, gcp=gcp_engine
+    )()

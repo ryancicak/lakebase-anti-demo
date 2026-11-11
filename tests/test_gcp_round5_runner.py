@@ -1,0 +1,655 @@
+"""server/gcp_round5_runner.py: the Run Command stand-in over metadata and guest attributes, and
+the runner install it drives.
+
+Both ends of the channel are exercised as they run: the watcher's side is the runner's own
+`gcp_io` (its writer, its keys), the App's side is `RunnerChannel`, and the startup script is run
+under ``sh``. A guest attribute is exactly NAMESPACE/KEY; a key with a slash is refused with 400,
+which is how run 9 of the first install (2026-11-10) lost every answer.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from server import gcp_round5_runner as installer
+from server.connection_spike_live import runner_asset_sha256s, runner_harness_sha256
+from server.gcp_api import GcpError, Response
+from server.gcp_round5_runner import (
+    GCP_RUNNER_ASSETS,
+    INSTALL_ROOT,
+    METADATA_KEYS,
+    REQUEST_KEY,
+    THROTTLED_POLL_SECONDS,
+    RunnerChannel,
+    RunnerInstallError,
+    agent_unit_text,
+    archive_object_name,
+    configure_runner,
+    flat_key,
+    gcp_asset_sha256s,
+    gcp_runner_sha256,
+    installed_files,
+    run_runner_request,
+    runner_archive,
+    runner_gate,
+    runner_targets,
+    startup_script,
+    watcher_unit_text,
+)
+
+RUNNER = Path(__file__).resolve().parent.parent / "runner"
+if str(RUNNER) not in sys.path:
+    sys.path.insert(0, str(RUNNER))
+
+import gcp_io  # noqa: E402  (the watcher's side of the channel, as installed on the VM)
+import gcp_runner  # noqa: E402
+
+PROJECT = "example-project"
+ZONE = "us-west1-b"
+VM = "lad-test-r5-runner-1"
+OUTPUTS = {
+    "round5_runners": {
+        "runner-0": {"name": "lad-test-r5-runner-0", "zone": f"projects/{PROJECT}/zones/{ZONE}",
+                     "id": "1", "machine_type": "c3-highcpu-8",
+                     "service_account": f"lad-test-runner@{PROJECT}.iam.gserviceaccount.com"},
+        "runner-1": {"name": VM, "zone": ZONE, "id": "2", "machine_type": "c3-highcpu-8",
+                     "service_account": f"lad-test-runner@{PROJECT}.iam.gserviceaccount.com"},
+    },
+    "round5_control": {"runner-0": {"topic": "t0", "subscription": "lad-test-r5-runner-0-pull"},
+                       "runner-1": {"topic": "t1", "subscription": "lad-test-r5-runner-1-pull"}},
+    "secrets": {"runner_control": {"runner-0": {"secret_id": "lad-test-r5-runner-0-control"},
+                                   "runner-1": {"secret_id": "lad-test-r5-runner-1-control"}}},
+}
+
+
+def encode(stdout: str) -> list[str]:
+    blob = base64.b64encode(gzip.compress(stdout.encode(), mtime=0)).decode()
+    return [blob[index:index + 200] for index in range(0, len(blob), 200)]
+
+
+class Api:
+    """Compute's metadata and guest attributes for one VM."""
+
+    def __init__(self, attributes: dict[str, str] | None = None) -> None:
+        self.attributes = attributes or {}
+        self.metadata: dict[str, str] = {}
+        self.status = "RUNNING"
+
+    def get_compute_instance(self, zone: str, name: str) -> dict[str, Any] | None:
+        assert zone == ZONE
+        items = [{"key": key, "value": value} for key, value in self.metadata.items()]
+        return {"status": self.status, "metadata": {"fingerprint": "fp", "items": items}}
+
+    def set_metadata_item(self, zone: str, name: str, key: str, value: str) -> dict[str, Any]:
+        self.metadata[key] = value
+        request = json.loads(value)
+        # The watcher answers at once in these tests, through the runner's own writer.
+        self.answer(request, "pong")
+        return {"name": "op"}
+
+    def answer(self, request: dict[str, Any], stdout: str, *, status: int = 0,
+               stderr: str = "") -> None:
+        gcp_io.publish_reply(request["id"], status, stdout, stderr,
+                             write=self.attributes.__setitem__)
+
+    def wait_compute_operation(self, operation: dict[str, Any], *, bound_seconds: float) -> None:
+        return None
+
+    def guest_attributes(self, zone: str, name: str, namespace: str) -> dict[str, str]:
+        assert namespace == "anti-demo"
+        return dict(self.attributes)
+
+
+def channel(api: Api) -> RunnerChannel:
+    return RunnerChannel(api, zone=ZONE, sleep=lambda _s: None)  # type: ignore[arg-type]
+
+
+def test_the_targets_come_from_terraforms_outputs_one_lane_per_runner() -> None:
+    lakebase, competitor = runner_targets(OUTPUTS, project=PROJECT, region="us-west1")
+    assert (lakebase.lane_id, lakebase.vm_name, lakebase.zone) == (
+        "lakebase", "lad-test-r5-runner-0", ZONE)
+    assert competitor.queue_address == f"pubsub://{PROJECT}/lad-test-r5-runner-1-pull"
+    assert competitor.control_secret == (
+        "arn:aws:secretsmanager:us-west1:000000000000:secret:lad-test-r5-runner-1-control")
+    with pytest.raises(RunnerInstallError, match="round5_runner_count"):
+        runner_targets({**OUTPUTS, "round5_runners": {}}, project=PROJECT, region="us-west1")
+
+
+def test_a_reply_is_decoded_whole_or_refused_by_what_is_missing() -> None:
+    # The wire format, spelled out: one key segment per field under the namespace.
+    chunks = encode("SETUP_RESULT:{}\nSETUP_SETTLED:n\n")
+    api = Api({"harness-1__status": "done:0", "harness-1__n": str(len(chunks)),
+               **{f"harness-1__o__{index}": chunk for index, chunk in enumerate(chunks)},
+               "harness-1__err": ""})
+    reply = channel(api).reply(VM, "harness-1", bound_seconds=1)
+    assert reply.status == 0 and reply.stdout.startswith("SETUP_RESULT:")
+    cut = Api({"harness-2__status": "done:3", "harness-2__n": "2", "harness-2__o__0": chunks[0]})
+    with pytest.raises(RunnerInstallError, match="incomplete"):
+        channel(cut).reply(VM, "harness-2", bound_seconds=1)
+    garbled = Api({"harness-5__status": "done:0", "harness-5__n": "two"})
+    with pytest.raises(RunnerInstallError, match="incomplete"):
+        channel(garbled).reply(VM, "harness-5", bound_seconds=1)
+    large = Api({"harness-3__status": "too_large", "harness-3__err": "reply too large: 1 chars"})
+    with pytest.raises(RunnerInstallError, match="too large"):
+        channel(large).reply(VM, "harness-3", bound_seconds=1)
+    silent = Api({})
+    with pytest.raises(RunnerInstallError, match="no answer"):
+        channel(silent).reply(VM, "harness-4", bound_seconds=0)
+    # The keys run 9 wrote are not an answer, and a request ID that is no key part is refused
+    # before any wait.
+    nested = Api({"harness-6/status": "done:0", "harness-6/n": "0"})
+    with pytest.raises(RunnerInstallError, match="no answer"):
+        channel(nested).reply(VM, "harness-6", bound_seconds=0)
+    with pytest.raises(ValueError, match="key parts"):
+        channel(api).reply(VM, "harness/1", bound_seconds=1)
+
+
+def test_a_request_is_one_metadata_write_answered_in_guest_attributes() -> None:
+    api = Api()
+    status, stdout = run_runner_request(channel(api), VM, encoded="QUJD")
+    assert (status, stdout) == (0, "pong")
+    request = json.loads(api.metadata[REQUEST_KEY])
+    assert request["kind"] == "harness" and request["payload"] == "QUJD"
+    assert request["id"].startswith("harness-")
+    with pytest.raises(ValueError, match="request kind"):
+        channel(api).request(VM, "ssh", "", bound_seconds=1)
+    with pytest.raises(ValueError, match="encoded"):
+        run_runner_request(channel(api), VM, encoded="not base64!")
+
+
+class TurnLock:
+    """A lock that says when a caller has to wait its turn for it."""
+
+    def __init__(self, waiting: threading.Event) -> None:
+        self._lock = threading.Lock()
+        self._waiting = waiting
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if self._lock.acquire(blocking=False):
+            return True
+        self._waiting.set()
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+class OneWatcher(Api):
+    """One runner's watcher, which takes one request at a time, with every metadata write and
+    every answer recorded in order. It answers the first request only once the second has reached
+    the VM: written over it, or waiting its turn (`TurnLock`). No real wait either way."""
+
+    def __init__(self, second_reached: threading.Event) -> None:
+        super().__init__()
+        self.order: list[str] = []
+        self.written: list[dict[str, Any]] = []
+        self.second_reached = second_reached
+        self.first_written = threading.Event()
+        self.guard = threading.Lock()
+
+    def set_metadata_item(self, zone: str, name: str, key: str, value: str) -> dict[str, Any]:
+        request = json.loads(value)
+        with self.guard:
+            self.order.append(f"write {request['payload']}")
+            self.written.append(request)
+            self.metadata[key] = value
+        (self.first_written if request["payload"] == "first" else self.second_reached).set()
+        return {"name": "op"}
+
+    def guest_attributes(self, zone: str, name: str, namespace: str) -> dict[str, str]:
+        with self.guard:
+            unanswered = [request for request in self.written
+                          if flat_key(request["id"], "status") not in self.attributes]
+        for request in unanswered:
+            if request["payload"] == "first":
+                assert self.second_reached.wait(timeout=10)
+            with self.guard:
+                if flat_key(request["id"], "status") not in self.attributes:
+                    self.order.append(f"answer {request['payload']}")
+                    self.answer(request, "pong")
+        with self.guard:
+            return dict(self.attributes)
+
+
+def test_two_requests_to_one_runner_take_turns_whichever_channel_sends_them(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The watcher takes one request at a time: a second metadata write replaces the first before
+    # the watcher reads it, and the watcher clears earlier answers when it takes a new request.
+    # Every warm sent two to the competitor's runner at once (the pool's gate and the capacity
+    # preflight), from worker threads and from channels of their own, as here.
+    second_reached = threading.Event()
+    monkeypatch.setitem(installer._REQUEST_LOCKS, (ZONE, VM), TurnLock(second_reached))
+    api = OneWatcher(second_reached)
+    replies: dict[str, str] = {}
+
+    def send(payload: str) -> None:
+        replies[payload] = channel(api).request(VM, "ping", payload, bound_seconds=60).stdout
+
+    def second() -> None:
+        assert api.first_written.wait(timeout=10)
+        send("second")
+
+    threads = [threading.Thread(target=send, args=("first",)), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    # The second request's write came only after the first's answer.
+    assert api.order == ["write first", "answer first", "write second", "answer second"]
+    assert replies == {"first": "pong", "second": "pong"}
+
+
+def test_the_watcher_is_ready_only_on_a_running_vm_that_attested() -> None:
+    api = Api({"watcher__ready": "boot-1:4242"})
+    assert channel(api).watcher_ready(VM) == "boot-1:4242"
+    api.status = "STOPPING"
+    assert channel(api).watcher_ready(VM) is None
+    assert channel(Api({})).watcher_ready(VM) is None
+    # Run 9's key never reached the metadata server; were it there, it would not be the watcher's.
+    assert channel(Api({"watcher/ready": "boot-1:4242"})).watcher_ready(VM) is None
+
+
+def test_the_gate_answer_must_carry_a_verdict() -> None:
+    class Gate(Api):
+        def set_metadata_item(self, zone: str, name: str, key: str, value: str) -> dict[str, Any]:
+            request = json.loads(value)
+            assert request["kind"] == "gate" and json.loads(request["payload"])["port"] == 6432
+            self.answer(request, json.dumps({"committed": True, "refused": False, "error": ""}))
+            return {"name": "op"}
+
+    answer = runner_gate(channel(Gate()), VM, {"host": "10.20.0.5", "port": 6432})
+    assert answer["committed"] is True
+
+    class NoVerdict(Gate):
+        def set_metadata_item(self, zone: str, name: str, key: str, value: str) -> dict[str, Any]:
+            self.answer(json.loads(value), "{}")
+            return {"name": "op"}
+
+    with pytest.raises(RunnerInstallError, match="no verdict"):
+        runner_gate(channel(NoVerdict()), VM, {"host": "10.20.0.5", "port": 6432})
+
+
+def test_the_units_carry_the_lane_the_pooled_port_the_tls_hosts_and_the_master_secret() -> None:
+    (_, target) = runner_targets(OUTPUTS, project=PROJECT, region="us-west1")
+    for text in (agent_unit_text(target, require_tls_hosts=("10.20.0.5",),
+                                 master_secret_id="lad-test-alloydb-password",
+                                 master_login="postgres"),
+                 watcher_unit_text(target, require_tls_hosts=("10.20.0.5",),
+                                   master_secret_id="lad-test-alloydb-password")):
+        assert f"Environment=ANTI_DEMO_GCP_PROJECT={PROJECT}" in text
+        assert "Environment=ANTI_DEMO_POOLED_PORT=6432" in text
+        assert "Environment=ANTI_DEMO_REQUIRE_TLS_HOSTS=10.20.0.5" in text
+        assert "Environment=ANTI_DEMO_MASTER_SECRET=lad-test-alloydb-password" in text
+        assert "Environment=ANTI_DEMO_MASTER_LOGIN=postgres" in text
+    agent = agent_unit_text(target)
+    assert ("--resident-agent competitor 0 pubsub://example-project/lad-test-r5-runner-1-pull"
+            in agent)
+    assert "--watch" in watcher_unit_text(target)
+
+
+def test_the_startup_script_resolves_every_token_and_reads_its_metadata_keys() -> None:
+    script = startup_script()
+    assert "@" not in script.replace("@databricks", "")  # no unresolved @TOKEN@
+    for key in ("object", "sha256", "bucket", "lane", "agent_unit", "watcher_unit", "nonce"):
+        assert METADATA_KEYS[key] in script
+    assert "run_connection_spike_gcp.sh" in script and "gcp_runner.py" in script
+
+
+def test_the_archive_is_the_same_bytes_every_time_and_holds_both_halves() -> None:
+    first, second = runner_archive(), runner_archive()
+    assert first == second
+    with tarfile.open(fileobj=BytesIO(gzip.decompress(first)), mode="r") as archive:
+        names = {member.name for member in archive.getmembers()}
+    assert names == set(installed_files()) and set(GCP_RUNNER_ASSETS) <= names
+    digest = hashlib.sha256(first).hexdigest()
+    assert archive_object_name("runner/archive/", digest) == (
+        f"runner/archive/round5-runner-{digest[:16]}.tar.gz")
+    # The server's digest of the Google half is the runner's own.
+    assert gcp_runner.gcp_runner_sha256() == gcp_runner_sha256()
+
+
+# --- Both ends of the channel, one key grammar ----------------------------------------------------
+
+
+def test_the_installer_and_the_runner_build_the_same_guest_attribute_keys() -> None:
+    for name in ("GUEST_KEY", "GUEST_KEY_PART"):
+        assert getattr(installer, name).pattern == getattr(gcp_io, name).pattern, name
+    for name in ("GUEST_KEY_SEPARATOR", "GUEST_NAMESPACE", "REQUEST_KEY", "WATCHER_READY_KEY",
+                 "WATCHER_GCP_KEY", "REPLY_CHUNK", "REPLY_COUNT", "REPLY_ERROR", "REPLY_STATUS"):
+        assert getattr(installer, name) == getattr(gcp_io, name), name
+    assert (installer.WATCHER_READY_KEY, installer.WATCHER_GCP_KEY) == (
+        "watcher__ready", "watcher__gcp")
+    for parts in (("watcher", "ready"), ("install-0a1b2c3d4e5f", "status"),
+                  ("harness-0a1b2c3d4e5f", "o", "95"), ("a" * 120, "status")):
+        assert flat_key(*parts) == gcp_io.flat_key(*parts)
+    for parts in ((), ("a/b",), ("o.1",), ("a_b",), ("",), ("a" * 121, "status")):
+        with pytest.raises(ValueError):
+            flat_key(*parts)
+        with pytest.raises(ValueError):
+            gcp_io.flat_key(*parts)
+
+
+@pytest.mark.parametrize(("stdout", "status", "stderr", "least_chunks"), [
+    ("pong", 0, "", 1),
+    # Many chunks: `<id>__o__0` up to `<id>__o__<n-1>`, and the tail of a long stderr.
+    ("".join(f"SETUP_RESULT:{index}:{index * 7919 % 10007}\n" for index in range(600)), 3,
+     "e" * 250 + "RUNNER_ERROR:request_timed_out", 2),
+    ("", 65, "RUNNER_ERROR:request_invalid", 1),
+])
+def test_a_reply_round_trips_from_the_runners_writer_to_the_installers_reader(
+        stdout: str, status: int, stderr: str, least_chunks: int) -> None:
+    written: dict[str, str] = {}
+    gcp_io.publish_reply("harness-0a1b2c3d4e5f", status, stdout, stderr,
+                         write=written.__setitem__)
+    assert all(installer.GUEST_KEY.fullmatch(key) for key in written)
+    count = int(written["harness-0a1b2c3d4e5f__n"])
+    assert count == len(gcp_io.encode_reply(stdout)) and count >= least_chunks
+    assert {f"harness-0a1b2c3d4e5f__o__{index}" for index in range(count)} <= set(written)
+    reply = channel(Api(written)).reply(VM, "harness-0a1b2c3d4e5f", bound_seconds=1)
+    assert (reply.status, reply.stdout, reply.stderr) == (status, stdout, stderr[-200:])
+
+
+def test_a_reply_too_large_for_guest_attributes_is_refused_whole_on_both_ends() -> None:
+    written: dict[str, str] = {}
+    noise = random.Random(5).randbytes(30_000).hex()
+    gcp_io.publish_reply("harness-0a1b2c3d4e5f", 0, noise, "", write=written.__setitem__)
+    assert written["harness-0a1b2c3d4e5f__status"] == "too_large"
+    assert not [key for key in written if "__o__" in key]
+    with pytest.raises(RunnerInstallError,
+                       match="too large for guest attributes: reply too large"):
+        channel(Api(written)).reply(VM, "harness-0a1b2c3d4e5f", bound_seconds=1)
+
+
+# --- The startup script's own answer, run under sh ------------------------------------------------
+
+#: curl, as the startup script calls it: the metadata server's answer for the install nonce, and
+#: every other attribute refused, which ends the script at its first stage before it touches the
+#: machine. Each guest-attribute write is recorded; a key with a slash is refused as the metadata
+#: server refuses it (400, so curl -f exits 22).
+FAKE_CURL = r"""#!/bin/sh
+method=GET
+data=
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -X) method=$2; shift 2 ;;
+    --data-binary) data=$2; shift 2 ;;
+    -H|-o) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+case "$url" in
+  */instance/attributes/anti-demo-install-nonce) printf '%s' "$FAKE_NONCE" ;;
+  */instance/guest-attributes/*)
+    path=${url#*/instance/guest-attributes/}
+    printf '%s %s\n' "$method" "$path" >> "$FAKE_GUEST/requests"
+    key=${path#*/}
+    case "$key" in */*|'') exit 22 ;; esac
+    printf '%s' "$data" > "$FAKE_GUEST/key-$key" ;;
+  *) exit 22 ;;
+esac
+"""
+
+
+def run_startup_script(tmp_path: Path, script: str, nonce: str, *,
+                       publisher: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """`script` under sh with `FAKE_CURL`: the guest-attribute writes it made, and what they left.
+    `publisher` stands in for the venv's python (the script's `--publish-reply`); without one,
+    the script answers through its own fallback writer."""
+
+    bin_dir, guest, root = tmp_path / "bin", tmp_path / "guest", tmp_path / "round5"
+    bin_dir.mkdir(parents=True)
+    guest.mkdir()
+    (bin_dir / "curl").write_text(FAKE_CURL, encoding="utf-8")
+    (bin_dir / "curl").chmod(0o755)
+    if publisher is not None:
+        (root / "venv" / "bin").mkdir(parents=True)
+        (root / "venv" / "bin" / "python3.12").write_text(publisher, encoding="utf-8")
+        (root / "venv" / "bin" / "python3.12").chmod(0o755)
+        (root / "gcp_runner.py").write_text("", encoding="utf-8")
+    assert f"ROOT={INSTALL_ROOT}\n" in script
+    path = tmp_path / "startup-script"
+    path.write_text(script.replace(f"ROOT={INSTALL_ROOT}\n", f"ROOT={root}\n", 1),
+                    encoding="utf-8")
+    environment = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                   "FAKE_NONCE": nonce, "FAKE_GUEST": str(guest), "TMPDIR": str(tmp_path)}
+    completed = subprocess.run([shutil.which("sh") or "/bin/sh", str(path)], env=environment,
+                               capture_output=True, text=True, timeout=60, check=False)
+    assert (guest / "requests").exists(), completed.stderr
+    attributes = {entry.name.removeprefix("key-"): entry.read_text(encoding="utf-8")
+                  for entry in guest.iterdir() if entry.name.startswith("key-")}
+    return (guest / "requests").read_text(encoding="utf-8").splitlines(), attributes
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
+def test_the_startup_scripts_own_answer_reaches_the_installer_in_one_segment_keys(
+        tmp_path: Path) -> None:
+    requests, attributes = run_startup_script(tmp_path / "fallback", startup_script(),
+                                              "0a1b2c3d4e5f")
+    assert requests == ["PUT anti-demo/install-0a1b2c3d4e5f__err",
+                        "PUT anti-demo/install-0a1b2c3d4e5f__n",
+                        "PUT anti-demo/install-0a1b2c3d4e5f__status"]
+    assert attributes == {"install-0a1b2c3d4e5f__err": "ANTI_DEMO_STAGE=inputs",
+                          "install-0a1b2c3d4e5f__n": "0",
+                          "install-0a1b2c3d4e5f__status": "done:22"}
+    reply = channel(Api(attributes)).reply(VM, "install-0a1b2c3d4e5f", bound_seconds=1)
+    assert (reply.status, reply.stdout, reply.stderr) == (22, "", "ANTI_DEMO_STAGE=inputs")
+    # The venv's python could not publish (a runner file from before this install, say): the
+    # script still answers, and says at which stage it stopped.
+    requests, attributes = run_startup_script(tmp_path / "refused", startup_script(),
+                                              "0a1b2c3d4e5f", publisher="#!/bin/sh\nexit 3\n")
+    assert requests == ["PUT anti-demo/install-0a1b2c3d4e5f__err",
+                        "PUT anti-demo/install-0a1b2c3d4e5f__status"]
+    assert attributes == {"install-0a1b2c3d4e5f__err": "ANTI_DEMO_STAGE=inputs",
+                          "install-0a1b2c3d4e5f__status": "publish_failed:22"}
+    with pytest.raises(RunnerInstallError, match="with 'publish_failed:22' at stage inputs"):
+        channel(Api(attributes)).reply(VM, "install-0a1b2c3d4e5f", bound_seconds=1)
+
+
+# --- The install, end to end over a booting VM ----------------------------------------------------
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+class BootingVm(Api):
+    """Compute for one runner VM whose reset boots it: `boot` plays the startup script against
+    the metadata the installer wrote. `later` holds what the n-th guest-attribute read finds new
+    (the watcher attesting a little after the startup script answered)."""
+
+    def __init__(self, boot: Any, *, later: dict[int, dict[str, str]] | None = None) -> None:
+        super().__init__()
+        self.boot = boot
+        self.later = dict(later or {})
+        self.reads = 0
+
+    def compute_instance_path(self, zone: str, name: str) -> str:
+        return f"projects/{PROJECT}/zones/{zone}/instances/{name}"
+
+    def request(self, method: str, url: str, body: Any = None) -> Response:
+        assert method == "POST" and url.endswith(f"/instances/{VM}/setMetadata")
+        self.metadata.update({item["key"]: item["value"] for item in body["items"]})
+        return Response(200, {"name": "op-metadata"}, {})
+
+    def reset_instance(self, zone: str, name: str) -> dict[str, Any]:
+        self.boot(self)
+        return {"name": "op-reset"}
+
+    def guest_attributes(self, zone: str, name: str, namespace: str) -> dict[str, str]:
+        self.reads += 1
+        self.attributes.update(self.later.pop(self.reads, {}))
+        return super().guest_attributes(zone, name, namespace)
+
+
+def attestation(gcp_sha256: str, boot_id: str = "boot-2") -> dict[str, str]:
+    """What the runner's watcher writes as it starts (gcp_runner.watch), under its own keys."""
+
+    return {gcp_io.WATCHER_READY_KEY: f"{boot_id}:4243", gcp_io.WATCHER_GCP_KEY: gcp_sha256}
+
+
+def proved(vm: BootingVm) -> None:
+    """The startup script's answer for an install that proved everything, published the way its
+    `--publish-reply` does (the runner's own writer)."""
+
+    harness, gcp = runner_harness_sha256(), gcp_runner.gcp_runner_sha256()
+    assets = {**runner_asset_sha256s(), **gcp_asset_sha256s()}
+    stdout = "\n".join([
+        "OLD_PID=0", f"ARCHIVE={'c' * 64}", "VENV=rebuilt", "TRUST_BUNDLE=rebuilt",
+        *(f"ASSET={name}:{digest}" for name, digest in assets.items()),
+        f"HARNESS={harness}", f"GCP={gcp}", f"TRUST={'b' * 64}", "NEW_PID=4242",
+        "NEW_PROCESS_BOOT=boot-2", f"LOADED_HARNESS={harness}", f"LOADED_GCP={gcp}",
+        "INSTALL=ok", "ANTI_DEMO_EXIT=0", ""])
+    nonce = vm.metadata[METADATA_KEYS["nonce"]]
+    gcp_io.publish_reply(f"install-{nonce}", 0, stdout, "", write=vm.attributes.__setitem__)
+
+
+def install(vm: BootingVm, clock: Clock) -> Any:
+    (_, target) = runner_targets(OUTPUTS, project=PROJECT, region="us-west1")
+    return configure_runner(
+        vm, RunnerChannel(vm, zone=ZONE, sleep=clock.sleep, clock=clock),  # type: ignore[arg-type]
+        target, bucket="lad-test-bucket",
+        archive_object="runner/archive/round5-runner-test.tar.gz", archive_sha256="c" * 64,
+        expected_harness_sha256=runner_harness_sha256())
+
+
+def test_an_install_proves_the_watcher_runs_the_google_files_it_installed() -> None:
+    current = gcp_runner.gcp_runner_sha256()
+
+    def boot(vm: BootingVm) -> None:
+        proved(vm)
+        vm.attributes.update(attestation(current))
+
+    vm = BootingVm(boot)
+    done = install(vm, Clock())
+    assert (done.vm_name, done.pid, done.process_boot_id, done.trust_bundle_sha256) == (
+        VM, 4242, "boot-2", "b" * 64)
+    assert vm.metadata["startup-script"] == startup_script()
+    nonce = vm.metadata[METADATA_KEYS["nonce"]]
+    assert f"install-{nonce}__status" in vm.attributes and vm.reads == 2
+    # An attestation from before the reset names the old files: the new watcher's is waited for.
+    stale = BootingVm(proved, later={3: attestation(current)})
+    stale.attributes.update(attestation("0" * 64, boot_id="boot-1"))
+    clock = Clock()
+    assert install(stale, clock).pid == 4242 and stale.reads == 3 and clock.now == 2.0
+    # No watcher, or one still running other files, fails the install once the bound passes.
+    clock = Clock()
+    with pytest.raises(RunnerInstallError, match="watcher did not attest"):
+        install(BootingVm(proved), clock)
+    assert clock.now >= installer.WATCHER_ATTESTATION_BOUND_SECONDS
+    old = BootingVm(proved)
+    old.attributes.update(attestation("0" * 64, boot_id="boot-1"))
+    with pytest.raises(RunnerInstallError, match="attests other Google files"):
+        install(old, Clock())
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
+def test_an_install_that_fails_on_the_vm_names_its_stage_through_the_script_itself(
+        tmp_path: Path) -> None:
+    def boot(vm: BootingVm) -> None:
+        _, attributes = run_startup_script(tmp_path, vm.metadata["startup-script"],
+                                           vm.metadata[METADATA_KEYS["nonce"]])
+        vm.attributes.update(attributes)
+
+    with pytest.raises(RunnerInstallError, match="install failed at stage inputs"):
+        install(BootingVm(boot), Clock())
+
+
+# --- Compute throttling the reads ----------------------------------------------------------------
+
+
+class Throttling(Api):
+    """Compute answering guest-attribute reads in turn: a mapping is what that read finds new,
+    an exception is what `GcpClient.guest_attributes` raises once its own retries are spent."""
+
+    def __init__(self, *answers: dict[str, str] | Exception) -> None:
+        super().__init__()
+        self.answers = list(answers)
+        self.reads = 0
+
+    def guest_attributes(self, zone: str, name: str, namespace: str) -> dict[str, str]:
+        self.reads += 1
+        if self.answers:
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            self.attributes.update(answer)
+        return super().guest_attributes(zone, name, namespace)
+
+
+def throttled() -> GcpError:
+    return GcpError(f"VM {VM}'s guest attributes could not be read: RESOURCE_EXHAUSTED: Quota "
+                    "exceeded", status=429, code="RESOURCE_EXHAUSTED")
+
+
+def test_a_throttled_read_is_not_yet_and_the_wait_goes_on_within_its_bound() -> None:
+    answer: dict[str, str] = {}
+    gcp_io.publish_reply("gate-0a1b2c3d4e5f", 0, '{"committed": true}', "",
+                         write=answer.__setitem__)
+    api = Throttling(throttled(), throttled(), {}, answer)
+    clock, lines = Clock(), []
+    reader = RunnerChannel(api, zone=ZONE, sleep=clock.sleep, clock=clock,  # type: ignore[arg-type]
+                           report=lines.append)
+    reply = reader.reply(VM, "gate-0a1b2c3d4e5f", bound_seconds=120)
+    assert (reply.status, reply.stdout) == (0, '{"committed": true}')
+    # 10 s after each throttled read; the 2 s cadence again once a read goes through.
+    assert clock.slept == [THROTTLED_POLL_SECONDS, THROTTLED_POLL_SECONDS, 2.0]
+    assert len(lines) == 1 and "HTTP 429" in lines[0] and VM in lines[0]
+    # The watcher's attestation is waited for the same way.
+    attesting = Throttling(throttled(), attestation(gcp_runner_sha256()))
+    clock = Clock()
+    reader = RunnerChannel(attesting, zone=ZONE, sleep=clock.sleep,  # type: ignore[arg-type]
+                           clock=clock, report=lines.append)
+    assert reader.watcher_attested(VM, gcp_runner_sha256(), bound_seconds=60) == "boot-2:4243"
+    assert clock.slept == [THROTTLED_POLL_SECONDS]
+
+
+def test_throttling_that_outlasts_the_bound_fails_saying_so_and_other_errors_fail_at_once() -> None:
+    still = Throttling(*(throttled() for _ in range(10)))
+    clock, lines = Clock(), []
+    reader = RunnerChannel(still, zone=ZONE, sleep=clock.sleep, clock=clock,  # type: ignore[arg-type]
+                           report=lines.append)
+    with pytest.raises(RunnerInstallError,
+                       match=r"no answer to gate-0a1b2c3d4e5f within 30 s \(Compute throttled"):
+        reader.reply(VM, "gate-0a1b2c3d4e5f", bound_seconds=30)
+    assert still.reads == 4  # at 0, 10, 20 and 30 s: never past its bound
+    with pytest.raises(RunnerInstallError, match=r"watcher did not attest \(Compute throttled"):
+        reader.watcher_attested(VM, gcp_runner_sha256(), bound_seconds=20)
+    assert len(lines) == 1  # once per VM, however long the throttling lasts
+    refused = Throttling(GcpError(f"VM {VM}'s guest attributes could not be read: "
+                                  "PERMISSION_DENIED: no", status=403, code="PERMISSION_DENIED"))
+    with pytest.raises(GcpError, match="PERMISSION_DENIED"):
+        channel(refused).reply(VM, "gate-0a1b2c3d4e5f", bound_seconds=30)
+    assert refused.reads == 1

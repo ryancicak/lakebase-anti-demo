@@ -14,6 +14,9 @@ With `--stop-start` it stops and starts the app itself instead, deploying
 nothing, which takes seconds where a redeploy takes minutes: soon enough to land
 inside a Round 4 bout, which is over in about three, or a Round 6 bout.
 
+`--competitor` is the competitor every bout races: aurora_serverless_v2 (the
+default) or rds_postgres on AWS, azure_postgres on Azure, alloydb_postgres on GCP.
+
 Each round is armed, and waited on until it is, before the next is: an armed card
 nobody rings expires after 180 s. The Azure edition's Round 4 can take three or four
 minutes to arm (its Prepare waits out a cold Data Factory run), and on 2026-10-20

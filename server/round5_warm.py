@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -80,6 +81,8 @@ RUNNER_RECEIPT_REFRESH_MARGIN_SECONDS = 10 * 60
 # lapsed and the idle fight card flashed "Temporarily Unavailable" until the
 # in-flight refresh republished. The lead must exceed a slow (executor-contended)
 # refresh so the launch margin never lapses during idle keep-alive.
+# This is the default: a provider whose refresh takes longer states its own lead as
+# ``credential_refresh_lead_seconds``, which ``Round5WarmCoordinator`` reads once.
 RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS = 60.0
 #: A held claim's dispatch-session rotation is abandoned after this long (the claim
 #: keeps the sessions it had), so a hung STS call never stalls the claim's renewal.
@@ -201,6 +204,9 @@ _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _RUNNER_ID = re.compile(r"^i-[0-9a-f]{8,17}$")
 #: An Azure edition runner, by its VM name (infra/azure/round5_runners.tf).
 _AZURE_RUNNER_ID = re.compile(r"^vm-[a-z0-9-]{1,48}-r5-runner-[0-9]$")
+#: A GCP edition runner, by its VM name (infra/gcp/round5_runners.tf: the r5 round's resource
+#: name, then ``-runner-<n>``; Compute names are lowercase, 63 characters at most).
+_GCP_RUNNER_ID = re.compile(r"^[a-z][a-z0-9-]{0,52}-r5-runner-[0-9]$")
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
@@ -326,23 +332,27 @@ class Round5Variant(StrEnum):
     AURORA = "aurora"
     RDS = "rds"
     AZURE = "azure"
+    ALLOYDB = "alloydb"
 
 
 #: The competitor variants one installation warms: AWS's two (Aurora and RDS, on the same physical
-#: runners), or the Azure edition's one (Flexible Server's built-in PgBouncer). Exactly one of
-#: these sets, never a mix.
+#: runners), the Azure edition's one (Flexible Server's built-in PgBouncer), or the GCP edition's
+#: one (AlloyDB's managed connection pool). Exactly one of these sets, never a mix.
 AWS_ROUND5_VARIANTS = frozenset({Round5Variant.AURORA, Round5Variant.RDS})
 AZURE_ROUND5_VARIANTS = frozenset({Round5Variant.AZURE})
-ROUND5_VARIANT_SETS = (AWS_ROUND5_VARIANTS, AZURE_ROUND5_VARIANTS)
+GCP_ROUND5_VARIANTS = frozenset({Round5Variant.ALLOYDB})
+ROUND5_VARIANT_SETS = (AWS_ROUND5_VARIANTS, AZURE_ROUND5_VARIANTS, GCP_ROUND5_VARIANTS)
 
 
 def round5_variant(competitor: str) -> Round5Variant:
-    """The warm variant a competitor's bout claims: AWS's lane key, or Azure's one variant."""
+    """The warm variant a competitor's bout claims: AWS's lane key, or the other editions' one."""
 
     from .models import CompetitorId, aws_lane
 
     if competitor == CompetitorId.AZURE_POSTGRES:
         return Round5Variant.AZURE
+    if competitor == CompetitorId.ALLOYDB_POSTGRES:
+        return Round5Variant.ALLOYDB
     return Round5Variant(aws_lane(competitor))
 
 
@@ -412,7 +422,8 @@ class Round5RunnerReceipt:
         if self.lane_id not in {"lakebase", "competitor"}:
             raise ValueError("runner lane_id must be lakebase or competitor")
         if (_RUNNER_ID.fullmatch(self.instance_id) is None
-                and _AZURE_RUNNER_ID.fullmatch(self.instance_id) is None):
+                and _AZURE_RUNNER_ID.fullmatch(self.instance_id) is None
+                and _GCP_RUNNER_ID.fullmatch(self.instance_id) is None):
             raise ValueError("runner instance_id is invalid")
         _safe_identifier(self.boot_id, "boot_id")
         _safe_identifier(self.process_boot_id, "process_boot_id")
@@ -3392,6 +3403,41 @@ class LakebaseRound5WarmStore:
         )
 
 
+def _provider_refresh_lead_seconds(provider: object) -> float:
+    """How long before a capsule's launch-margin cliff its refresh starts: the provider's to say.
+
+    The lead has to outlast the provider's own refresh, which only the provider knows. The GCP
+    edition's runs through its runners' metadata request channel and outlasts the 60 s default
+    (FINDINGS 64); AWS's and Azure's finish well inside it and state nothing. A provider that
+    states nothing, or anything but a positive, finite number of seconds, gets
+    ``RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS``.
+    """
+
+    stated = getattr(provider, "credential_refresh_lead_seconds", None)
+    if stated is None:
+        return RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS
+    try:
+        # A number only: a string that would parse ("240") or a bool (True is 1) is a mistake
+        # to name, not a lead to adopt.
+        lead = (
+            float(stated)
+            if isinstance(stated, (int, float)) and not isinstance(stated, bool)
+            else math.nan
+        )
+    except OverflowError:  # an int no float can hold
+        lead = math.nan
+    if math.isfinite(lead) and lead > 0:
+        return lead
+    logger.warning(
+        "round5_warm_refresh_lead_refused provider=%s stated=%r: not a positive, finite number "
+        "of seconds, so the keep-alive refreshes %.0f s ahead of the launch-margin cliff",
+        type(provider).__name__,
+        stated,
+        RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS,
+    )
+    return RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS
+
+
 class Round5WarmCoordinator:
     """Supervised automatic warm loop and O(1) request-path claim boundary."""
 
@@ -3419,6 +3465,9 @@ class Round5WarmCoordinator:
         )
         self.store = store
         self.provider = provider
+        # How far ahead of a capsule's launch-margin cliff the READY keep-alive refreshes it, and
+        # a held claim rotates its dispatch sessions: the provider's figure, read once.
+        self._credential_refresh_lead_seconds = _provider_refresh_lead_seconds(provider)
         self.process_epoch = process_epoch or f"process-{uuid4().hex}"
         self.broker_epoch = broker_epoch or f"broker-{uuid4().hex}"
         _safe_identifier(self.process_epoch, "process_epoch")
@@ -4179,8 +4228,9 @@ class Round5WarmCoordinator:
                 _receipt_expiry_bound(slot) - margin_now
             ).total_seconds()
             # Refresh with LEAD time relative to the TRUE launch-margin cliff (not
-            # ``renew_by``): fire the credential/provenance refresh
-            # RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS before the capsule stops meeting
+            # ``renew_by``): fire the credential/provenance refresh the provider's lead
+            # (``_credential_refresh_lead_seconds``: RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS
+            # unless the provider states its own) before the capsule stops meeting
             # its launch margin, so the new capsule is published while the OLD one is
             # still claimable. ``renew_by`` alone was insufficient -- it can sit AFTER
             # the cliff, so refreshing off it fired too late and flashed the idle
@@ -4189,7 +4239,7 @@ class Round5WarmCoordinator:
             cliff = self._capsule.launch_margin_cliff()
             cliff_due = (
                 cliff - margin_now
-            ).total_seconds() <= RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS
+            ).total_seconds() <= self._credential_refresh_lead_seconds
             renew_due = cliff_due or (
                 slot.renew_by is not None and slot.renew_by <= margin_now
             )
@@ -4255,7 +4305,7 @@ class Round5WarmCoordinator:
             # above fires while the current capsule is still claimable (no lapse).
             cliff_remaining = (
                 self._capsule.launch_margin_cliff() - delay_now
-            ).total_seconds() - RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS
+            ).total_seconds() - self._credential_refresh_lead_seconds
             renew_remaining = (
                 (slot.renew_by - delay_now).total_seconds()
                 if slot.renew_by is not None
@@ -4536,7 +4586,7 @@ class Round5WarmCoordinator:
             return self._claim_ttl.total_seconds() / 3
         due = (
             capsule.launch_margin_cliff() - self._clock()
-        ).total_seconds() - RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS
+        ).total_seconds() - self._credential_refresh_lead_seconds
         if due > 0:
             return due
         try:
@@ -4571,7 +4621,7 @@ class Round5WarmCoordinator:
         self._capsule = rotated
         due = (
             rotated.launch_margin_cliff() - self._clock()
-        ).total_seconds() - RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS
+        ).total_seconds() - self._credential_refresh_lead_seconds
         # A bound the dispatch sessions do not set (the control session) would leave the
         # rotation due at once; retry on the interval rather than renewing the claim hot.
         return due if due > 0 else CLAIM_DISPATCH_ROTATION_RETRY_SECONDS

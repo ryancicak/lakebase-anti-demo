@@ -94,6 +94,7 @@ import {
   selectRound4Session,
 } from './round4'
 import {
+  ROUND_FIVE_ALLOYDB_CLEANUP_COPY,
   ROUND_FIVE_AZURE_CLEANUP_COPY,
   ROUND_FIVE_BELL_PROTOCOL,
   ROUND_FIVE_DISPLAY_TITLE,
@@ -190,6 +191,7 @@ function roundCleanupCopy(roundId: RoundId, competitor?: CompetitorId): string {
     aurora: ROUND_CLEANUP_COPY[roundId],
     rds: ROUND_CLEANUP_COPY[roundId],
     azure: ROUND_FIVE_AZURE_CLEANUP_COPY,
+    alloydb: ROUND_FIVE_ALLOYDB_CLEANUP_COPY,
   })
 }
 
@@ -292,6 +294,8 @@ interface FinaleBeat {
   proof: string
   /** The proof line where the opponent is Azure's, when it differs from AWS's. */
   azureProof?: string
+  /** The proof line where the opponent is the GCP edition's, when it differs from AWS's. */
+  alloydbProof?: string
   accent: 'red' | 'blue' | 'yellow'
 }
 
@@ -301,7 +305,7 @@ const FINALE_BEATS: FinaleBeat[] = [
   { number: '03', roundId: 'recover_deleted_order', title: 'Recover exactly', flow: 'Delete → exact row restored', proof: 'Recovered row verified · deletion preserved', accent: 'yellow' },
   { number: '04', roundId: 'put_model_score_in_app', title: 'Delta → live app', flow: 'Analytics → operational data', proof: 'Both cold start · exact app read stops each clock', accent: 'red' },
   { number: '05', roundId: 'survive_connection_spike', title: 'Ready a pooled path', flow: 'Pool setup → dual 10K fan-in', proof: '10,000 clients held / lane · 30s hold · multiplexing proved', accent: 'blue' },
-  { number: '06', roundId: 'analyze_live_orders_without_slowing_checkout', title: 'Live app → Delta', flow: 'Checkout → exact Delta read', proof: 'AWS cold starts · exact Delta read stops each clock', azureProof: 'Data Factory cold starts · exact Delta read stops each clock', accent: 'yellow' },
+  { number: '06', roundId: 'analyze_live_orders_without_slowing_checkout', title: 'Live app → Delta', flow: 'Checkout → exact Delta read', proof: 'AWS cold starts · exact Delta read stops each clock', azureProof: 'Data Factory cold starts · exact Delta read stops each clock', alloydbProof: 'Datastream + Spark cold start · exact Delta read stops each clock', accent: 'yellow' },
 ]
 
 /**
@@ -384,7 +388,12 @@ function sessionStage(session: DemoSession, preferred: Stage = 'proof'): Stage {
 
 function opponentLabel(roundId: RoundId, competitorId: CompetitorId, shortName: string): string {
   if (roundId !== 'survive_connection_spike') return shortName
-  return `${shortName} + ${byCompetitor(competitorId, { aurora: 'RDS Proxy', rds: 'RDS Proxy', azure: 'PgBouncer' })}`
+  return byCompetitor(competitorId, {
+    aurora: `${shortName} + RDS Proxy`,
+    rds: `${shortName} + RDS Proxy`,
+    azure: `${shortName} + PgBouncer`,
+    alloydb: `${shortName} + managed pool`,
+  })
 }
 
 /** The competitor's cloud, as share cards and receipts name it. */
@@ -393,7 +402,7 @@ function cloudOf(session: DemoSession): string {
 }
 
 /** How a cost line's source names its provider, so the provider's lines get its label. One entry per cloud. */
-const PRICING_SOURCE_PREFIXES: Record<CompetitorCloud, readonly string[]> = { AWS: ['AWS', 'Amazon'], Azure: ['Azure'] }
+const PRICING_SOURCE_PREFIXES: Record<CompetitorCloud, readonly string[]> = { AWS: ['AWS', 'Amazon'], Azure: ['Azure'], GCP: ['Google', 'GCP'] }
 
 const ROUND_FIVE_SETUP_SENTENCE_AWS = 'Lakebase uses its included pooled endpoint. The selected AWS managed pooling path adds a new RDS Proxy and 8 supporting changes; IAM and Proxy credentials are sealed before the clock.'
 
@@ -410,6 +419,10 @@ function PoolingDisclosure({ session, awsEngineName, v4 }: { session: DemoSessio
       <p>{awsEngineName} · selected Azure pooling path · this bout switched on the server’s built-in PgBouncer and raised its client limit to 10,100.</p>
       <p>Direct connections, a self-managed PgBouncer, application pooling, and sustained transaction throughput were not tested.</p>
     </>,
+    alloydb: <>
+      <p>{awsEngineName} · selected GCP pooling path · this bout switched on AlloyDB’s managed connection pool and raised its client limit to 10,100 in one instance update.</p>
+      <p>Direct connections, a self-managed pooler, Google’s connectors, application pooling, and sustained transaction throughput were not tested.</p>
+    </>,
   })
 }
 
@@ -420,6 +433,8 @@ function roundFiveNotTested(session: DemoSession): string {
     rds: 'Direct AWS connections, an existing Proxy, and transaction throughput were not tested',
     // The catalog's own disclosure for Azure's lane (server/catalog.py).
     azure: 'Direct connections, a self-managed PgBouncer, and transaction throughput were not tested',
+    // The catalog's own disclosure for AlloyDB's lane (server/catalog.py), without naming another cloud's product.
+    alloydb: 'Direct connections, a self-managed pooler, Google’s connectors, and transaction throughput were not tested',
   })
 }
 
@@ -429,6 +444,7 @@ function fightCardOpponentLabel(roundId: RoundId, competitorId: CompetitorId, sh
     aurora: 'Aurora + RDS Proxy reference path',
     rds: 'RDS PostgreSQL + RDS Proxy reference path',
     azure: 'Azure PostgreSQL + built-in PgBouncer',
+    alloydb: 'AlloyDB + managed connection pool',
   })
 }
 const STREAM_INTERRUPTION_ERROR = 'Live evidence stream interrupted. Display timers are frozen at disconnect while the app reconnects; no result has been inferred.'
@@ -507,6 +523,7 @@ const competitorEpithet: Record<CompetitorId, { epithet: string; tagline?: strin
   aurora_serverless_v2: { epithet: 'NOT DEAD YET', tagline: 'Like the guy on Monty Python’s plague cart, it keeps yelling “I’m not dead yet.”' },
   rds_postgres: { epithet: 'NEVER SLEEPS', tagline: 'Like Samara from the Ring, it never sleeps.' },
   azure_postgres: { epithet: 'ALWAYS COMES BACK', tagline: 'Like Michael Myers, it comes back on its own: seven days after you stop it.' },
+  alloydb_postgres: { epithet: 'WAITS FOR THE SWITCH', tagline: 'Like Frankenstein’s monster, it lies still until someone throws the switch, then takes about seven minutes to get up.' },
 }
 
 interface FightSelection {
@@ -1652,6 +1669,7 @@ function roundFiveIntegrityDetail(session: DemoSession): string {
       aurora: 'SELECTED AWS PATH / 9 JOURNALED RESOURCES + TARGET DRAIN/REBIND',
       rds: 'SELECTED AWS PATH / 9 JOURNALED RESOURCES + TARGET DRAIN/REBIND',
       azure: 'SELECTED AZURE PATH / PGBOUNCER SWITCHED ON + CLIENT LIMIT RAISED',
+      alloydb: 'SELECTED GCP PATH / MANAGED POOL SWITCHED ON + CLIENT LIMIT RAISED',
     })}`
     : 'INTEGRITY · LEGACY SCORECARD DECODED · CURRENT 10,000-CLIENT FAN-IN EVIDENCE NOT RECORDED'
 }
@@ -1824,6 +1842,7 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
         aurora: 'Database-only declared start · Lakebase included pooling · selected AWS reference path provisioned a new RDS Proxy and dependencies.',
         rds: 'Database-only declared start · Lakebase included pooling · selected AWS reference path provisioned a new RDS Proxy and dependencies.',
         azure: 'Database-only declared start · Lakebase included pooling · Azure turned on its built-in PgBouncer.',
+        alloydb: 'Database-only declared start · Lakebase included pooling · AlloyDB turned on its managed connection pool.',
       }),
       fanIn
     ? `Receipt ${receiptId(session)} · exact 10,000 authenticated held clients per lane; 30-second hold, 64 held-connection checks, direct-observer multiplexing, fairness, contracts, and cleanup are exact gates · ${roundFiveNotTested(session)} · One live run, not a benchmark.`
@@ -1924,7 +1943,7 @@ function idleReceiptVerdict(session: DemoSession): string {
   const lakebase = cooldown.lanes.lakebase.elapsed_ms
   const competitor = cooldown.lanes.competitor.elapsed_ms
   if (cooldown.lanes.competitor.state === 'not_supported') {
-    return `LAKEBASE REACHED ZERO · ${byCompetitor(session.competitor.id, { aurora: 'RDS', rds: 'RDS', azure: 'AZURE POSTGRESQL' })} CANNOT`
+    return `LAKEBASE REACHED ZERO · ${byCompetitor(session.competitor.id, { aurora: 'RDS', rds: 'RDS', azure: 'AZURE POSTGRESQL', alloydb: 'ALLOYDB' })} CANNOT`
   }
   if (lakebase === null || competitor === null) return 'NO IDLE RESULT DECLARED'
   const difference = compactDuration(Math.abs(lakebase - competitor))
@@ -1949,7 +1968,7 @@ function idleMeasuredAt(session: DemoSession): string {
 
 function idleFairnessCopy(session: DemoSession): string {
   return session.cooldown?.lanes.competitor.state === 'not_supported'
-    ? `Same reset bell · Lakebase clock stopped only at confirmed zero · ${byCompetitor(session.competitor.id, { aurora: 'RDS', rds: 'RDS', azure: 'Azure PostgreSQL' })} capability verified`
+    ? `Same reset bell · Lakebase clock stopped only at confirmed zero · ${byCompetitor(session.competitor.id, { aurora: 'RDS', rds: 'RDS', azure: 'Azure PostgreSQL', alloydb: 'AlloyDB' })} capability verified`
     : 'Same reset bell · Independent control planes · Each clock stopped only at confirmed zero'
 }
 
@@ -3617,6 +3636,8 @@ function finaleLatestProof(session: DemoSession): string {
   return verdict ? `${clocks.join(' · ')} · ${verdict}` : clocks.join(' · ')
 }
 
+const FINALE_ROUND_FIVE_LINE = '05 · Both pooled paths → exactly 10,000 held clients per lane, 30s hold, held-connection checks, multiplexing'
+
 // eslint-disable-next-line react-refresh/only-export-components
 export function finaleCaption(session: DemoSession): string {
   return [
@@ -3626,17 +3647,24 @@ export function finaleCaption(session: DemoSession): string {
     '02 · Branch safely → isolated schema change, source untouched',
     '03 · Recover exactly → deleted row restored, source deletion preserved',
     '04 · Analytics Delta → verified live application row',
-    '05 · Both pooled paths → exactly 10,000 held clients per lane, 30s hold, held-connection checks, multiplexing',
+    byCompetitor(session.competitor.id, {
+      aurora: FINALE_ROUND_FIVE_LINE,
+      rds: FINALE_ROUND_FIVE_LINE,
+      azure: FINALE_ROUND_FIVE_LINE,
+      alloydb: FINALE_ROUND_FIVE_LINE,
+    }),
     byCompetitor(session.competitor.id, {
       aurora: '06 · Live checkout → exact Delta read, Lakebase’s built-in change feed against AWS DMS + Glue',
       rds: '06 · Live checkout → exact Delta read, Lakebase’s built-in change feed against AWS DMS + Glue',
       azure: '06 · Live checkout → exact Delta read, Lakebase’s built-in change feed against an Azure Data Factory data flow',
+      alloydb: '06 · Live checkout → exact Delta read, Lakebase’s built-in change feed against a Datastream stream and a Spark batch',
     }),
     '',
     byCompetitor(session.competitor.id, {
       aurora: 'Round 4 races an AWS Glue job, with both integrations cold at the bell. Round 6 races AWS DMS and Glue, cold at the bell, against Lakebase’s built-in change feed, which is always on. Round 5 scores one server bell to exactly 10,000 held clients per lane. Direct AWS connections, existing pools, transaction throughput, and storm resilience were not tested.',
       rds: 'Round 4 races an AWS Glue job, with both integrations cold at the bell. Round 6 races AWS DMS and Glue, cold at the bell, against Lakebase’s built-in change feed, which is always on. Round 5 scores one server bell to exactly 10,000 held clients per lane. Direct AWS connections, existing pools, transaction throughput, and storm resilience were not tested.',
       azure: 'Round 4 races an Azure Data Factory data flow, with both integrations cold at the bell. Round 6 races a Data Factory data flow, cold at the bell, against Lakebase’s built-in change feed, which is always on. Round 5 scores one server bell to exactly 10,000 held clients per lane. Direct Azure connections, existing pools, transaction throughput, and storm resilience were not tested.',
+      alloydb: 'Round 4 races a Serverless for Apache Spark batch, with both integrations cold at the bell. Round 6 races a Datastream stream and a Spark batch, cold at the bell, against Lakebase’s built-in change feed, which is always on. Round 5 scores one server bell to exactly 10,000 held clients per lane. Direct AlloyDB connections, existing pools, transaction throughput, and storm resilience were not tested.',
     }),
     '',
     `Latest live proof, Round 6: ${finaleLatestProof(session)}.`,
@@ -7185,7 +7213,7 @@ export function RoundFiveProof({
         <header className="round5-header">
           <HomeLogo className="home-logo-compact" onHome={onHome} />
           <div>
-            <p>Round {roundNumber} · Built-in pool · {byCompetitor(session.competitor.id, { aurora: 'Added RDS Proxy', rds: 'Added RDS Proxy', azure: 'Switched-on PgBouncer' })}</p>
+            <p>Round {roundNumber} · Built-in pool · {byCompetitor(session.competitor.id, { aurora: 'Added RDS Proxy', rds: 'Added RDS Proxy', azure: 'Switched-on PgBouncer', alloydb: 'Switched-on managed pool' })}</p>
             <h1>{ROUND_FIVE_DISPLAY_TITLE}</h1>
             <p className="round5-matchup"><strong>Lakebase</strong><span>vs</span><strong>{session.lanes.competitor.name}</strong></p>
           </div>
@@ -7210,6 +7238,7 @@ export function RoundFiveProof({
                   aurora: ROUND_FIVE_SETUP_SENTENCE_AWS,
                   rds: ROUND_FIVE_SETUP_SENTENCE_AWS,
                   azure: 'Lakebase uses its included pooled endpoint. The selected Azure path switches on the server’s built-in PgBouncer and raises its client limit; the client credential is sealed before the clock.',
+                  alloydb: 'Lakebase uses its included pooled endpoint. The selected GCP path switches on AlloyDB’s managed connection pool and raises its client limit in one instance update; the client credential is sealed before the clock.',
                 })}</p>
               </details>
               <TowelControl session={session} uiReview={uiReview} onTowel={onTowel} />
@@ -7328,6 +7357,10 @@ function Proof({
         azure: {
           title: 'Lakebase measured live · Azure PostgreSQL capability checked before the bell',
           detail: 'Azure PostgreSQL has no automatic scale-to-zero wake, so there is no Azure PostgreSQL timer',
+        },
+        alloydb: {
+          title: 'Lakebase measured live · AlloyDB capability checked before the bell',
+          detail: 'AlloyDB has no automatic scale-to-zero wake, so there is no AlloyDB timer. An instance stopped by its activation policy came back in about seven minutes when measured once, and only an operator’s command brings it back',
         },
       })
   const stack = (laneId: LaneId) => roundFour
@@ -7580,7 +7613,7 @@ interface ReplayStep {
 function replaySteps(session: DemoSession): ReplayStep[] {
   if (session.round.id === 'wake_idle_app') {
     const competitorStart = session.lanes.competitor.state === 'not_supported'
-      ? `${byCompetitor(session.competitor.id, { aurora: 'RDS', rds: 'RDS', azure: 'Azure PostgreSQL' })} capability checked: no automatic scale-to-zero or connection-triggered wake; no timer invented.`
+      ? `${byCompetitor(session.competitor.id, { aurora: 'RDS', rds: 'RDS', azure: 'Azure PostgreSQL', alloydb: 'AlloyDB' })} capability checked: no automatic scale-to-zero or connection-triggered wake; no timer invented.`
       : 'Both control planes proved genuine scale zero before the bell.'
     const competitorStartCalls: ReplayCall[] = byCompetitor(session.competitor.id, {
       aurora: [
@@ -7596,6 +7629,9 @@ function replaySteps(session: DemoSession): ReplayStep[] {
       azure: [
         { label: 'No call by design', code: 'No PostgreSQL connection; no Azure PostgreSQL timer started.', note: 'Azure Database for PostgreSQL has no automatic scale-to-zero plus connection-triggered wake path.' },
       ],
+      alloydb: [
+        { label: 'No call by design', code: 'No PostgreSQL connection; no AlloyDB timer started.', note: 'AlloyDB has no automatic scale-to-zero plus connection-triggered wake path: an instance is stopped and started by its activation policy, and a start measured once took about seven minutes.' },
+      ],
     })
     const competitorConnectCalls: ReplayCall[] = byCompetitor(session.competitor.id, {
       aurora: [
@@ -7604,6 +7640,7 @@ function replaySteps(session: DemoSession): ReplayStep[] {
       ],
       rds: [{ label: 'No call by design', code: 'RDS lane is not eligible, so no connection or clock is started.' }],
       azure: [{ label: 'No call by design', code: 'Azure PostgreSQL lane is not eligible, so no connection or clock is started.' }],
+      alloydb: [{ label: 'No call by design', code: 'AlloyDB lane is not eligible, so no connection or clock is started.' }],
     })
     const probeTransaction: ReplayCall[] = [
       { label: 'PostgreSQL wire—not a cloud API', code: 'INSERT INTO public.anti_demo_probe (probe_id, expected_value, created_at) VALUES (<nonce>, <value>, clock_timestamp())' },
@@ -7614,6 +7651,7 @@ function replaySteps(session: DemoSession): ReplayStep[] {
       aurora: probeTransaction,
       rds: [{ label: 'No call by design', code: 'RDS lane remains NOT TIMED.' }],
       azure: [{ label: 'No call by design', code: 'Azure PostgreSQL lane remains NOT TIMED.' }],
+      alloydb: [{ label: 'No call by design', code: 'AlloyDB lane remains NOT TIMED.' }],
     })
     return [
       {
@@ -7653,6 +7691,7 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           aurora: [{ label: 'Stop rule', code: 'Freeze Aurora clock only after matching SELECT read-back.' }],
           rds: [{ label: 'Stop rule', code: 'No RDS clock exists for this capability gap.' }],
           azure: [{ label: 'Stop rule', code: 'No Azure PostgreSQL clock exists for this capability gap.' }],
+          alloydb: [{ label: 'Stop rule', code: 'No AlloyDB clock exists for this capability gap.' }],
         }),
       },
     ]
@@ -7662,6 +7701,7 @@ function replaySteps(session: DemoSession): ReplayStep[] {
       aurora: 'Aurora used a point-in-time copy-on-write clone and a new writer.',
       rds: 'RDS used a point-in-time restored instance.',
       azure: 'Azure PostgreSQL used a point-in-time restored server.',
+      alloydb: 'AlloyDB used a point-in-time restore to a new cluster, then a new primary instance.',
     })
     const sourceChecks: ReplayCall[] = [
       { label: 'PostgreSQL wire—not a cloud API', code: 'SELECT customer_email, total_cents, status FROM public.orders WHERE order_id = <baseline-order>' },
@@ -7681,6 +7721,11 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         { label: 'Azure control plane', code: 'PUT flexibleServers/<copy> {createMode: "PointInTimeRestore", sourceServerResourceId: <source>, pointInTimeUTC: <now>}' },
         { label: 'Readiness polling', code: 'GET <Azure-AsyncOperation> until Succeeded' },
         { label: 'Azure control plane', code: 'PUT flexibleServers/<copy>/firewallRules/<rule>, one rule at a time', note: 'A restored server keeps none of its source’s firewall rules.' },
+      ],
+      alloydb: [
+        { label: 'Google Cloud control plane', code: 'AlloyDB.clusters.restore(clusterId=<copy>, continuousBackupSource={cluster: <source>, pointInTime: <a few seconds before now>})', note: 'AlloyDB publishes no latest restorable time, so the restore request is the eligibility test; a point too new is refused and stepped back.' },
+        { label: 'Google Cloud control plane', code: 'AlloyDB.instances.create(cluster=<copy>, instanceType=PRIMARY, machineConfig={cpuCount: 2}, authorizedExternalNetworks=<sealed networks>)', note: 'Flags and network settings do not ride a restore, so the copy’s primary is created with the round’s flags and the sealed networks in one call.' },
+        { label: 'Readiness polling', code: 'AlloyDB.operations.get(<restore>), then AlloyDB.operations.get(<instance>), until done' },
       ],
     })
     const migration: ReplayCall[] = [
@@ -7748,11 +7793,17 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         { label: 'Recovery readiness', code: 'GET <Azure-AsyncOperation> until Succeeded' },
         { label: 'Recovery firewall', code: 'PUT flexibleServers/<recovery>/firewallRules/<rule>, one rule at a time' },
       ],
+      alloydb: [
+        { label: 'Recovery request', code: 'AlloyDB.clusters.restore(clusterId=<recovery>, continuousBackupSource={cluster: <source>, pointInTime: <recovery_at>})' },
+        { label: 'Recovery primary', code: 'AlloyDB.instances.create(cluster=<recovery>, instanceType=PRIMARY, authorizedExternalNetworks=<sealed networks>)' },
+        { label: 'Recovery readiness', code: 'AlloyDB.operations.get(<restore>), then AlloyDB.operations.get(<instance>), until done' },
+      ],
     })
     const competitorEligibility: ReplayCall = byCompetitor(session.competitor.id, {
       aurora: { label: 'Recovery eligibility', code: 'RDS.DescribeDBClusters / RDS.DescribeDBInstances until recovery_at is restorable' },
       rds: { label: 'Recovery eligibility', code: 'RDS.DescribeDBClusters / RDS.DescribeDBInstances until recovery_at is restorable' },
       azure: { label: 'Recovery eligibility', code: 'No call: Azure waits for its own log inside the restore', note: 'Azure exposes no latest restorable time to wait on first.' },
+      alloydb: { label: 'Recovery eligibility', code: 'No call: AlloyDB answers the restore request itself', note: 'AlloyDB exposes no latest restorable time to wait on first; a recovery point it refuses is asked for again, unchanged, because moving it would change what the round proves.' },
     })
     const exactRead: ReplayCall[] = [
       { label: 'Recovered TLS session', code: 'PostgreSQL TLS connect → <recovery-endpoint>:5432' },
@@ -7828,11 +7879,14 @@ function replaySteps(session: DemoSession): ReplayStep[] {
       [result.connectP50Ms, result.connectP95Ms, result.connectP99Ms]
         .map((value) => value === null ? 'N/A' : `${value.toFixed(2)} ms`)
         .join(' / ')
-    // The Azure edition's lane: its built-in PgBouncer, switched on at the bell, on the
-    // server's own host (6432), from two Standard_D8ls_v7 runners.
-    // Each kind decides whether its lane is the PgBouncer-switch shape or the Proxy-build shape, and names its runner.
-    const azureFive = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: true })
-    const runnerShape = byCompetitor(session.competitor.id, { aurora: 'c7i.2xlarge', rds: 'c7i.2xlarge', azure: 'Standard_D8ls_v7' })
+    // Each kind decides whether its lane is a pool-switch shape or the Proxy-build shape, and
+    // names its runner. Azure's switch is its built-in PgBouncer, on the server's own host (6432),
+    // from two Standard_D8ls_v7 runners. GCP's is AlloyDB's managed connection pool, switched on
+    // and sized in one instance update, on the instance's private address (6432), from two
+    // c3-highcpu-8 runners; the pooled port is private, so the lane's runner checks it.
+    const azureFive = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: true, alloydb: false })
+    const alloydbFive = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: false, alloydb: true })
+    const runnerShape = byCompetitor(session.competitor.id, { aurora: 'c7i.2xlarge', rds: 'c7i.2xlarge', azure: 'Standard_D8ls_v7', alloydb: 'c3-highcpu-8' })
     const burstContract: ReplayCall[] = legacy
       ? [
           { label: 'Legacy scorecard', code: 'Decoded successfully · current 10,000-client fan-in evidence not recorded', note: 'No current fan-in result is inferred from legacy fields.' },
@@ -7850,19 +7904,25 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           : `Automatic warming measured one sealed ${runnerShape} per physical 10,000-client lane before the bell.`,
         shared: [
           { label: 'Application API', code: 'POST /api/sessions/<session>/run' },
-          { label: v4 ? 'Bell gate' : 'Setup start barrier', code: v4 ? 'durable bell transaction → one server T0 → release both lane tasks' : 'time.monotonic_ns() → release both setup workflows', note: azureFive
+          { label: v4 ? 'Bell gate' : 'Setup start barrier', code: v4 ? 'durable bell transaction → one server T0 → release both lane tasks' : 'time.monotonic_ns() → release both setup workflows', note: alloydbFive
+            ? `Evidence validity (the managed pool off before the bell, its switch the first timed post-bell GCP mutation, shared T0, exact 10,000 client connections) is what verifies a bout. Scheduling quality, launches within ${ROUND_FIVE_SETUP_MAX_LAUNCH_SKEW_MS} ms of each other and the switch within 100 ms of the bell, is advisory only; a miss is charged to that lane's own clock and never voids an exact result.`
+            : azureFive
             ? `Evidence validity (PgBouncer off before the bell, its switch the first timed post-bell Azure mutation, shared T0, exact 10,000 client connections) is what verifies a bout. Scheduling quality — launches within ${ROUND_FIVE_SETUP_MAX_LAUNCH_SKEW_MS} ms of each other, the switch within 100 ms of the bell — is advisory only; a miss is charged to that lane's own clock and never voids an exact result.`
             : `Evidence validity (Proxy absent before the bell, CreateDBProxy the first timed post-bell AWS mutation, shared T0, exact 10,000 client connections) is what verifies a bout. Scheduling quality — launches within ${ROUND_FIVE_SETUP_MAX_LAUNCH_SKEW_MS} ms of each other, CreateDBProxy within 100 ms of the bell — is advisory only; a miss is charged to that lane's own clock and never voids an exact result.` },
           { label: 'Live result stream', code: 'GET /api/sessions/<session>/events?after=<sequence>  (SSE)' },
           { label: v4 ? 'Physical runners' : 'Neutral runner', code: legacy ? 'Legacy runner metadata decoded' : 'Python 3.12 event-driven TLS/native-password generator', note: legacy ? 'Current 10,000-client fan-in evidence was not recorded.' : v4 ? `One sealed ${runnerShape} per lane, which alone tracks, holds and can cancel that lane’s clients.` : 'One process, one mirrored micro-batch scheduler, and equal wave policy drive both lanes; each provider selects its supported password exchange.' },
         ],
         lakebase: [{ label: 'No new pool to provision', code: 'Connection pooling is built into the Lakebase endpoint.', note: 'No per-bout pooling resource is created, so no creation is journaled.' }],
-        competitor: [azureFive
+        competitor: [alloydbFive
+          ? { label: 'Journaled per-bout switch', code: 'The managed pool’s switch is written to the creation journal before Google Cloud is called.', note: 'The journal is what lets an interrupted bout be reset instead of leaving the pool on.' }
+          : azureFive
           ? { label: 'Journaled per-bout switch', code: 'PgBouncer’s switch is written to the creation journal before Azure is called.', note: 'The journal is what lets an interrupted bout be reset instead of leaving PgBouncer on.' }
           : { label: 'Journaled per-bout build', code: 'Every RDS Proxy resource is written to the creation journal before AWS is called.', note: 'The journal is what lets an interrupted bout be cleaned up instead of leaking.' }],
       },
       {
-        summary: azureFive
+        summary: alloydbFive
+          ? 'Lakebase scheduled its retained first client at the bell. AlloyDB switched on its managed connection pool first and dispatched only once port 6432, checked from its runner, committed a transaction.'
+          : azureFive
           ? 'Lakebase scheduled its retained first client at the bell. Azure switched on its built-in PgBouncer first and dispatched only once port 6432 committed a transaction.'
           : v4 ? 'Lakebase scheduled its retained first client at the bell. AWS called CreateDBProxy first and dispatched only after its exact control-plane gate.' : 'Lakebase validated its included pool. The selected AWS reference path needed nine journaled resource mutations, then drained and rebound its setup target before fan-in.',
         lakebase: v4 ? [
@@ -7871,7 +7931,11 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           { label: 'validating_host', code: 'Check the built-in Lakebase pooled endpoint' },
           { label: 'verifying_transaction', code: 'Fresh pooled connection → full application transaction' },
         ],
-        competitor: azureFive ? [
+        competitor: alloydbFive ? [
+          { label: 'switching_on_pool', code: 'journal intent → AlloyDB: instances.patch(connectionPoolConfig.enabled = true, max_client_connections = 10,100)', note: 'First timed GCP mutation; the pool and its client limit in one update.' },
+          { label: 'waiting_for_pooled_port', code: 'Client 1 on 6432, from the lane’s runner: TLS (sslmode=require) + login + committed transaction', note: 'The pool answers on the private address only, so the gate runs on the runner.' },
+          { label: 'run_lane_v3', code: 'Client 1 → pooled transaction → retain → fan in clients 2 to 10,000' },
+        ] : azureFive ? [
           { label: 'switching_on_pgbouncer', code: 'journal intent → ARM: pgbouncer.enabled = true', note: 'First timed Azure mutation.' },
           { label: 'waiting_for_pooled_port', code: 'Client 1 on 6432: TLS verify-full + login + committed transaction' },
           { label: 'raising_client_limit', code: 'ARM: pgbouncer.max_client_conn = 10,100', note: 'Azure accepts it only once PgBouncer is on.' },
@@ -7899,7 +7963,9 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         ],
       },
       {
-        summary: azureFive
+        summary: alloydbFive
+          ? 'Both clocks started at the bell. Lakebase never waited for the managed pool; the GCP lane dispatched at its own exact gate.'
+          : azureFive
           ? 'Both clocks started at the bell. Lakebase never waited for PgBouncer; the Azure lane dispatched at its own exact gate.'
           : v4 ? 'Both clocks started at the bell. Lakebase never waited for Proxy readiness; the AWS lane dispatched at its own exact gate.' : 'Each supporting setup clock stopped at its own exact pooled-path gate. Only after both were ready could the primary shared fan-in clock start.',
         shared: [{ label: 'Stop rule', code: 'event: lane_update · activity.phase=setup_stop · setup_elapsed_ms=<exact scored elapsed>' }],
@@ -7907,7 +7973,10 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           { label: v4 ? 'Gate lakebase_dispatch_eligibility' : 'Gate lakebase_fresh_pooled_transaction', code: v4 ? 'warm_launch_capsule_current=true · pooled_endpoint_binding_exact=true' : 'fresh_pooled_path_verified=true · runner_verify_full_transaction=true' },
           { label: 'Supporting clock boundary', code: 'Setup T0 → exact Lakebase setup stop gate', note: roundFiveSetupStopEvidenceNote(session, 'lakebase') },
         ],
-        competitor: azureFive ? [
+        competitor: alloydbFive ? [
+          { label: 'Gate: managed pool exact data plane', code: 'connectionPoolConfig.enabled=true · max_client_connections=10100 · pooled_port=6432 · pooled_transaction_committed=true' },
+          { label: 'Supporting clock boundary', code: 'Setup T0 → exact managed-pool setup stop gate', note: roundFiveSetupStopEvidenceNote(session, 'competitor') },
+        ] : azureFive ? [
           { label: 'Gate azure_pgbouncer_exact_data_plane', code: 'pgbouncer_enabled=true · max_client_conn=10100 · pooled_port=6432 · pooled_transaction_committed=true' },
           { label: 'Supporting clock boundary', code: 'Setup T0 → exact PgBouncer setup stop gate', note: roundFiveSetupStopEvidenceNote(session, 'competitor') },
         ] : [
@@ -7924,7 +7993,9 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         shared: [
           ...burstContract,
           { label: 'PID witness', code: legacy ? 'Legacy multiplexing metadata decoded' : 'Direct observers → current/peak dedicated-role backend PIDs', note: legacy ? 'Not presented as current fan-in evidence.' : 'Backend sessions must be at least one and strictly fewer than 10,000 held clients.' },
-          { label: 'Cleanup gate', code: azureFive
+          { label: 'Cleanup gate', code: alloydbFive
+            ? 'Reset the managed pool (its flags back to their defaults, then off), then confirm the journal has no unresolved entry'
+            : azureFive
             ? 'Reset PgBouncer (its limit back to 5,000, then off), then confirm the journal has no unresolved entry'
             : 'Delete every journaled per-bout resource, then confirm the journal has no unresolved entry' },
         ],
@@ -7969,7 +8040,11 @@ function replaySteps(session: DemoSession): ReplayStep[] {
     ]
     const awsLane = competitor.state !== 'not_supported'
     // The Azure edition's lane: one Data Factory data flow, reading one Delta version from ADLS.
-    const azure = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: true })
+    // The GCP edition's lane: one Serverless for Apache Spark batch, reading one Delta version
+    // straight from the installation's bucket and writing it into AlloyDB over its public address,
+    // through the installation's Cloud NAT.
+    const azure = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: true, alloydb: false })
+    const gcp = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: false, alloydb: true })
     return [
       {
         summary: 'Before the bell both integrations were confirmed parked and both applications read the baseline row, so each clock could only measure this bout’s change.',
@@ -7981,7 +8056,12 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           { label: 'confirm_parked', code: 'Synced-table pipeline IDLE with no active update', note: 'A park still in progress is waited out here; nothing is started.' },
           { label: 'baseline', code: 'Lakebase application read returns the baseline row' },
         ],
-        competitor: awsLane && azure
+        competitor: awsLane && gcp
+          ? [
+              { label: 'confirm_parked', code: 'Dataproc.batches.list(<Round 4 batch prefix>) → no batch running', note: 'A batch still running is cancelled and seen to end here; nothing is started.' },
+              { label: 'baseline', code: `${session.competitor.short_name} application read returns the baseline row` },
+            ]
+          : awsLane && azure
           ? [
               { label: 'confirm_parked', code: 'DataFactory.queryPipelineRuns(<Round 4 pipeline>) → no run in progress', note: 'A run still in flight is cancelled and seen to end here; nothing is started.' },
               { label: 'baseline', code: `${session.competitor.short_name} application read returns the baseline row` },
@@ -8002,7 +8082,11 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         lakebase: [
           { label: 'starting', code: 'Cold start the synced-table pipeline', note: `Pipeline update ${laneEvidenceText(lakebase, 'pipeline_update')}` },
         ],
-        competitor: awsLane && azure
+        competitor: awsLane && gcp
+          ? [
+              { label: 'starting', code: 'Dataproc.batches.create(<Spark job file>, version=<version after Prepare>, table=<Delta table>)', note: `Batch ${laneEvidenceText(competitor, 'spark_batch')} reads Delta version ${laneEvidenceText(competitor, 'spark_starting_version')} straight from the installation’s bucket, on Serverless Spark it starts cold.` },
+            ]
+          : awsLane && azure
           ? [
               { label: 'starting', code: 'DataFactory.createRun(<Round 4 pipeline>, version=<version after Prepare>, table_id=<Delta table>)', note: `Run ${laneEvidenceText(competitor, 'adf_run')} reads Delta version ${laneEvidenceText(competitor, 'adf_version')} from the installation’s ADLS account, on a data flow cluster it starts cold.` },
             ]
@@ -8028,7 +8112,11 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         lakebase: [
           { label: 'Reverse ETL sync (Lakebase’s own timestamps)', code: metricDisplay(session, 'managed_availability_ms'), note: `Sync end time minus the Delta commit time. Shown, never compared: the ${cloudOf(session)} lane has no service timestamp like it.` },
         ],
-        competitor: awsLane && azure
+        competitor: awsLane && gcp
+          ? [
+              { label: 'Ledger applied', code: laneEvidenceText(competitor, 'ledger_applied_at'), note: `Delta version ${laneEvidenceText(competitor, 'ledger_delta_commit_version')} · Spark batch started ${laneEvidenceText(competitor, 'spark_batch_started_at')}` },
+            ]
+          : awsLane && azure
           ? [
               { label: 'Ledger applied', code: laneEvidenceText(competitor, 'ledger_applied_at'), note: `Delta version ${laneEvidenceText(competitor, 'ledger_delta_commit_version')} · Data Factory run started ${laneEvidenceText(competitor, 'adf_run_started_on')}` },
             ]
@@ -8063,10 +8151,13 @@ function replaySteps(session: DemoSession): ReplayStep[] {
     ]
     const awsLane = competitor.state !== 'not_supported'
     // The Azure edition's lane: one Data Factory data flow, extracting by a watermark into Delta.
-    const azure = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: true })
+    // The GCP edition's lane: a standing Datastream stream, paused between bouts, that reads
+    // AlloyDB's replication slot into the bucket, and a Spark batch that merges its files into Delta.
+    const azure = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: true, alloydb: false })
+    const gcp = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: false, alloydb: true })
     return [
       {
-        summary: `Before the bell ${azure ? 'Azure’s data flow' : 'AWS’s pipeline'} was confirmed parked, Lakebase’s change feed was confirmed streaming, and both sources read the baseline order, so each clock could only measure this bout’s checkout.`,
+        summary: `Before the bell ${gcp ? 'the Datastream stream' : azure ? 'Azure’s data flow' : 'AWS’s pipeline'} was confirmed parked, Lakebase’s change feed was confirmed streaming, and both sources read the baseline order, so each clock could only measure this bout’s checkout.`,
         shared: [
           { label: 'Application API', code: 'POST /api/sessions/<session>/run' },
           { label: 'Live result stream', code: 'GET /api/sessions/<session>/events?after=<sequence>  (SSE)' },
@@ -8075,7 +8166,12 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           { label: 'confirm_parked', code: 'Change feed state == CDF_STATE_STREAMING, with the baseline order in its Delta history', note: 'Built into the database and always on, so Lakebase’s side has nothing to start or park.' },
           { label: 'baseline', code: 'Lakebase source reads the baseline order' },
         ],
-        competitor: awsLane && azure
+        competitor: awsLane && gcp
+          ? [
+              { label: 'confirm_parked', code: 'Datastream.streams.get(<Round 6 stream>) → PAUSED · Dataproc.batches.list → no batch running', note: 'A stream still running is paused and seen to settle here; nothing is started.' },
+              { label: 'baseline', code: `${session.competitor.short_name} source reads the baseline order` },
+            ]
+          : awsLane && azure
           ? [
               { label: 'confirm_parked', code: 'DataFactory.queryPipelineRuns(<Round 6 pipeline>) → no run in progress', note: 'A run still in flight is cancelled and seen to end here; nothing is started.' },
               { label: 'baseline', code: `${session.competitor.short_name} source reads the baseline order` },
@@ -8088,17 +8184,24 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           : untimedOpponent,
       },
       {
-        summary: azure
+        summary: gcp
+          ? 'One bell committed the same checkout on both sources and cold started the Datastream stream and its Spark batch. Both clocks start here.'
+          : azure
           ? 'One bell committed the same checkout on both sources and cold started Azure’s Data Factory data flow. Both clocks start here.'
           : 'One bell committed the same checkout on both sources and cold started AWS’s DMS task and Glue job. Both clocks start here.',
         shared: [
-          { label: 'Bell', code: azure ? 'INSERT the checkout on every source + start the Data Factory data flow' : 'INSERT the checkout on every source + start AWS DMS and Glue' },
+          { label: 'Bell', code: gcp ? 'INSERT the checkout on every source + start the Datastream stream, then the Spark batch' : azure ? 'INSERT the checkout on every source + start the Data Factory data flow' : 'INSERT the checkout on every source + start AWS DMS and Glue' },
           { label: 'Commit skew', code: metricDisplay(session, 'commit_skew_ms'), note: 'How far apart the sources acknowledged the checkout. Recorded, never scored: each clock contains its own commit.' },
         ],
         lakebase: [
           { label: 'commit', code: `Commit order ${order.orderId} (${order.totalDisplay})`, note: `Acknowledged at ${replayMsText(lakebase, 'commit_ack_ms')}` },
         ],
-        competitor: awsLane && azure
+        competitor: awsLane && gcp
+          ? [
+              { label: 'commit', code: `Commit order ${order.orderId} (${order.totalDisplay})`, note: `Acknowledged at ${replayMsText(competitor, 'commit_ack_ms')}` },
+              { label: 'starting', code: 'Datastream.streams.patch(state=RUNNING) → first file lands → Dataproc.batches.create(<merge job>)', note: `Batch ${laneEvidenceText(competitor, 'spark_batch')} merges the stream’s files into the lane’s Delta table.` },
+            ]
+          : awsLane && azure
           ? [
               { label: 'commit', code: `Commit order ${order.orderId} (${order.totalDisplay})`, note: `Acknowledged at ${replayMsText(competitor, 'commit_ack_ms')}` },
               { label: 'starting', code: 'DataFactory.createRun(<Round 6 pipeline>)', note: `Run ${laneEvidenceText(competitor, 'adf_run')} extracts every order committed after ${laneEvidenceText(competitor, 'watermark')} and appends it to the lane’s Delta table.` },
@@ -8117,7 +8220,7 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         ],
         lakebase: [exactRead(lakebase, 'its change-feed history'), guardrail(lakebase)],
         competitor: awsLane
-          ? [exactRead(competitor, azure ? 'its Data Factory history' : 'its DMS history'), guardrail(competitor)]
+          ? [exactRead(competitor, gcp ? 'its Datastream history' : azure ? 'its Data Factory history' : 'its DMS history'), guardrail(competitor)]
           : untimedOpponent,
       },
       {
@@ -8128,7 +8231,11 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         lakebase: [
           { label: 'Change feed LSN', code: laneEvidenceText(lakebase, 'history_lsn'), note: 'Lakebase’s feed records a change type and LSN for each change.' },
         ],
-        competitor: awsLane && azure
+        competitor: awsLane && gcp
+          ? [
+              { label: 'Source commit time', code: laneEvidenceText(competitor, 'committed_at'), note: `Stream resumed ${laneEvidenceText(competitor, 'stream_started_at')} · Spark batch applied it at ${laneEvidenceText(competitor, 'spark_applied_at')}` },
+            ]
+          : awsLane && azure
           ? [
               { label: 'Source commit time', code: laneEvidenceText(competitor, 'committed_at'), note: `Data Factory run started ${laneEvidenceText(competitor, 'adf_run_started_on')} · copies of the order in its history: ${laneEvidenceText(competitor, 'history_copies')}` },
             ]
@@ -8925,7 +9032,7 @@ export function IdlePolicyFloor({
   competitorCannotIdle: boolean
   descentCost?: DescentCostSnapshot | null
 }) {
-  const noIdleName = byCompetitor(competitorId, { aurora: 'Aurora', rds: 'Provisioned RDS', azure: 'Azure Database for PostgreSQL' })
+  const noIdleName = byCompetitor(competitorId, { aurora: 'Aurora', rds: 'Provisioned RDS', azure: 'Azure Database for PostgreSQL', alloydb: 'AlloyDB' })
   const lakebase = descentCost?.lanes.find((lane) => lane.lane_id === 'lakebase')
   const competitor = descentCost?.lanes.find((lane) => lane.lane_id === 'competitor')
   return (
@@ -8985,7 +9092,7 @@ function CooldownDetails({
             <b>{deleting ? competitor.state === 'confirmed_deleted' ? 'DELETED confirmed' : 'Deleting' : competitor.state === 'confirmed_zero' ? 'PAUSED confirmed' : competitor.state === 'not_supported' ? 'Not supported' : 'Watching'}</b>
             {deleting ? (
               <>
-                <span>Calls · <code>{byCompetitor(session.competitor.id, { aurora: 'RDS DescribeDBInstances + DescribeDBClusters', rds: 'RDS DescribeDBInstances', azure: 'Azure Resource Manager GET flexibleServers' })}</code></span>
+                <span>Calls · <code>{byCompetitor(session.competitor.id, { aurora: 'RDS DescribeDBInstances + DescribeDBClusters', rds: 'RDS DescribeDBInstances', azure: 'Azure Resource Manager GET flexibleServers', alloydb: 'AlloyDB Admin API GET clusters/<copy>' })}</code></span>
                 <span>Read · owned {recovery ? 'recovery' : 'isolated'} resources absent</span>
                 <span>Stop · deletion confirmed</span>
               </>
@@ -9007,6 +9114,12 @@ function CooldownDetails({
               azure: (
                 <>
                   <span>Call · none: Round 1 stands no Azure PostgreSQL server up</span>
+                  <span>Stop · not timed; no automatic scale-to-zero</span>
+                </>
+              ),
+              alloydb: (
+                <>
+                  <span>Call · none: Round 1 stands no AlloyDB instance up</span>
                   <span>Stop · not timed; no automatic scale-to-zero</span>
                 </>
               ),
@@ -9085,7 +9198,7 @@ export function BetweenRounds({
   const recoveryCleanup = cooldown.mode === 'delete_recovery_environment'
   const shareableIdleProof = isShareableIdleProof(session)
   const competitorCannotIdle = !deleting && cooldown.lanes.competitor.state === 'not_supported'
-  const noIdleShortName = byCompetitor(session.competitor.id, { aurora: 'Aurora', rds: 'RDS', azure: 'Azure PostgreSQL' })
+  const noIdleShortName = byCompetitor(session.competitor.id, { aurora: 'Aurora', rds: 'RDS', azure: 'Azure PostgreSQL', alloydb: 'AlloyDB' })
   const resetStatus = deleting
     ? failed
       // The server's own reason, as Round 1 shows it, e.g. that the cleanup lost its
@@ -9201,7 +9314,12 @@ function FinaleRow({ beat, result, record, latest, opponent, opponentId }: {
   const proof = beat.roundId === 'survive_connection_spike'
     ? '10,000 clients held / lane · multiplexing proved'
     : proofOpponent
-      ? byCompetitor(proofOpponent, { aurora: beat.proof, rds: beat.proof, azure: beat.azureProof ?? beat.proof })
+      ? byCompetitor(proofOpponent, {
+          aurora: beat.proof,
+          rds: beat.proof,
+          azure: beat.azureProof ?? beat.proof,
+          alloydb: beat.alloydbProof ?? beat.proof,
+        })
       : beat.proof
   const lane = (side: FinaleLane, corner: 'red' | 'blue', badge: string) => (
     <div className="finale-lane" data-corner={corner} aria-hidden="true">

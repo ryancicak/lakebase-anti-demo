@@ -4208,6 +4208,68 @@ async def test_round_four_two_lane_bout_has_both_clocks_the_engines_verdict_and_
     assert engine.settle_calls == 1
 
 
+#: Each edition's Round 4 competitor, and the cloud word its remembered line names it by. The
+#: line said AWS on every cloud: live, a GCP Round 4 that AlloyDB won by 25.8 s ended "AWS WINS
+#: · MARGIN 25.8S" (2026-11-10). AWS's words are held here as they were.
+ROUND_FOUR_CLOUDS = [
+    pytest.param("aws", CompetitorId.RDS_POSTGRES, "AWS", id="aws"),
+    pytest.param("gcp", CompetitorId.ALLOYDB_POSTGRES, "GCP", id="gcp"),
+    pytest.param("azure", CompetitorId.AZURE_POSTGRES, "AZURE", id="azure"),
+]
+
+
+@pytest.mark.parametrize(("cloud", "competitor", "word"), ROUND_FOUR_CLOUDS)
+async def test_a_round_four_the_competitor_won_names_the_competitors_cloud(
+    cloud: str, competitor: CompetitorId, word: str
+) -> None:
+    engine = FakeModelScoreEngine()
+    engine.lakebase_ms, engine.competitor_ms = 77_800.0, 52_000.0
+    manager = RunManager(cloud=cloud, model_score_factory=lambda _competitor: engine)
+    operator = BoutOperator(display_name="Round Four Owner", subject=f"owner-4-{cloud}")
+    created = await manager.create(
+        round_four_request().model_copy(update={"competitor": competitor})
+    )
+    await manager.start_arm(created.id, operator)
+    await wait_for_state(manager, created.id, SessionState.ARMED)
+    await manager.start_run(created.id, operator)
+    verified = await wait_for_state(manager, created.id, SessionState.VERIFIED)
+    task = manager._records[created.id].task
+    if task is not None and not task.done():
+        await asyncio.wait_for(asyncio.shield(task), timeout=5)
+
+    assert verified.comparison is not None
+    assert verified.comparison.kind == ComparisonKind.MEASURED
+    assert verified.comparison.winner_lane_id == "competitor"
+    assert verified.remembered_result == f"{word} WINS · MARGIN 25.8s"
+    assert derive_receipt(verified, "run_finished").remembered_result == (
+        verified.remembered_result
+    )
+    await manager.close()
+
+
+@pytest.mark.parametrize(("cloud", "competitor", "word"), ROUND_FOUR_CLOUDS)
+async def test_a_round_four_without_its_competitor_lane_names_that_clouds_lane(
+    cloud: str, competitor: CompetitorId, word: str
+) -> None:
+    engine = FakeModelScoreEngine()
+    engine.lane_ids = (LAKEBASE_LANE,)
+    engine.arm_result = replace(engine.arm_result, lanes=(LAKEBASE_LANE,))
+    manager = RunManager(cloud=cloud, model_score_factory=lambda _competitor: engine)
+    operator = BoutOperator(display_name="Round Four Owner", subject=f"owner-alone-{cloud}")
+    created = await manager.create(
+        round_four_request().model_copy(update={"competitor": competitor})
+    )
+    await manager.start_arm(created.id, operator)
+    armed = await wait_for_state(manager, created.id, SessionState.ARMED)
+
+    assert armed.lanes["competitor"].state == LaneState.NOT_SUPPORTED
+    armed.lanes["lakebase"].elapsed_ms = 31_500.0
+    assert manager_module._round_four_remembered_result(armed) == (
+        f"LAKEBASE 31.5s · {word} LANE NOT INSTALLED"
+    )
+    await manager.close()
+
+
 async def test_round_four_clocks_start_at_the_bell_not_while_the_verifier_connects() -> None:
     """Live, the engine rang its bell about 3 s after the run began: opening and waking the
     verifier's connections takes that long. Timed from the run, every lane's display ran 3 s
@@ -6457,6 +6519,49 @@ async def test_round_three_towel_freezes_cutoff_and_keeps_one_fenced_lease() -> 
     assert finished.lanes["competitor"].state == LaneState.TOWELLED
     assert finished.lanes["competitor"].status != "Late verification must be ignored"
     assert await lease_store.current() is None
+
+
+@pytest.mark.parametrize(
+    ("cloud", "competitor", "word"),
+    [
+        pytest.param("gcp", CompetitorId.ALLOYDB_POSTGRES, "GCP", id="gcp"),
+        pytest.param("azure", CompetitorId.AZURE_POSTGRES, "AZURE", id="azure"),
+    ],
+)
+async def test_a_round_three_towel_mid_restore_names_the_competitors_cloud(
+    cloud: str, competitor: CompetitorId, word: str
+) -> None:
+    # The cleanup line the commentator reads under a towel thrown mid-restore said AWS on every
+    # cloud (2026-11-10); the towel's own panel already named the competitor's cloud.
+    engine = TowelRecoveryEngine(competitor_phase=RecoveryPhase.RESTORING)
+    engine.allow_reset.clear()
+    manager = RunManager(
+        cloud=cloud, recovery_factory=lambda: engine, clock_ns=lambda: 100_005_678_901
+    )
+    created = await manager.create(
+        SessionCreate(
+            competitor=competitor,
+            primary_persona="software_engineer",
+            corners=[Corner.SIMPLICITY],
+            round_id=RoundId.RECOVER_DELETED_ORDER,
+        )
+    )
+    await manager.start_arm(created.id)
+    await wait_for_state(manager, created.id, SessionState.ARMED)
+    await manager.start_run(created.id)
+    await asyncio.wait_for(engine.towel_ready.wait(), timeout=1)
+    await manager.start_towel(created.id)
+    await asyncio.wait_for(engine.reset_started.wait(), timeout=1)
+
+    towelled = await manager.get(created.id)
+    assert towelled.towel is not None and towelled.towel.restore_started
+    assert towelled.cooldown is not None
+    assert towelled.cooldown.lanes["competitor"].status == (
+        f"{word} RESTORE ALREADY IN MOTION · SAFE CLEANUP MAY TAKE MINUTES"
+    )
+    engine.allow_reset.set()
+    await wait_for_towel(manager, created.id, "ready")
+    await manager.close()
 
 
 async def test_towel_terminal_state_requires_confirmed_durable_release() -> None:

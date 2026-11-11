@@ -735,6 +735,24 @@ def _round_four_comparison(
     )
 
 
+def _competitor_cloud_word(snapshot: SessionSnapshot) -> str:
+    """The competitor named by its cloud, in the capitals of the lines that use it: AWS, AZURE
+    or GCP. Rounds 4 and 6's remembered line, and Round 3's towel line for a restore already
+    under way.
+
+    The browser names the competitor's cloud the same way (``recap.ts``, ``App.tsx``). These
+    lines said AWS on every cloud, so a GCP Round 4 that AlloyDB won ended "AWS WINS"
+    (2026-11-10).
+    """
+
+    return by_cloud(
+        competitor_cloud(snapshot.competitor.id),
+        aws="AWS",
+        azure="AZURE",
+        gcp="GCP",
+    )
+
+
 def _round_four_remembered_result(snapshot: SessionSnapshot) -> str:
     """The one line the room remembers: who won and by how much, or why nobody did.
 
@@ -746,14 +764,15 @@ def _round_four_remembered_result(snapshot: SessionSnapshot) -> str:
     lakebase = snapshot.lanes[LAKEBASE_LANE]
     competitor = snapshot.lanes[COMPETITOR_LANE]
     comparison = snapshot.comparison
+    rival = _competitor_cloud_word(snapshot)
 
     if competitor.state == LaneState.NOT_SUPPORTED:
         elapsed = lakebase.elapsed_ms
         clock = f"{elapsed / 1000:.1f}s" if elapsed is not None else "NO ROW"
-        return f"LAKEBASE {clock} · AWS LANE NOT INSTALLED"
+        return f"LAKEBASE {clock} · {rival} LANE NOT INSTALLED"
     winner = None
     if comparison is not None and comparison.winner_lane_id is not None:
-        winner = "LAKEBASE" if comparison.winner_lane_id == LAKEBASE_LANE else "AWS"
+        winner = "LAKEBASE" if comparison.winner_lane_id == LAKEBASE_LANE else rival
     if comparison is not None and comparison.kind == ComparisonKind.MEASURED and winner:
         margin = comparison.margin.value if comparison.margin is not None else 0.0
         return f"{winner} WINS · MARGIN {float(margin) / 1000:.1f}s"
@@ -778,11 +797,19 @@ _ROUND_SIX_CONDITION = (
 _AZURE_ROUND_SIX_CONDITION = (
     "Azure Data Factory starts cold at the bell; Lakebase's change feed is built in and always on"
 )
+#: The GCP edition's (GCP design 6.6): the stream and the batch that merges its files.
+_GCP_ROUND_SIX_CONDITION = (
+    "Datastream and the Spark batch start cold at the bell; Lakebase's change feed is built in "
+    "and always on"
+)
 
 
 def _round_six_condition(competitor: CompetitorId) -> str:
     return by_cloud(
-        competitor_cloud(competitor), aws=_ROUND_SIX_CONDITION, azure=_AZURE_ROUND_SIX_CONDITION
+        competitor_cloud(competitor),
+        aws=_ROUND_SIX_CONDITION,
+        azure=_AZURE_ROUND_SIX_CONDITION,
+        gcp=_GCP_ROUND_SIX_CONDITION,
     )
 
 
@@ -798,6 +825,11 @@ def _lane_not_installed(round_number: int, competitor: CompetitorId) -> tuple[st
         azure=(
             "Azure lane not installed on this installation",
             f"Round {round_number}'s Azure lane is not installed on this installation, so only "
+            "Lakebase ran.",
+        ),
+        gcp=(
+            "GCP lane not installed on this installation",
+            f"Round {round_number}'s GCP lane is not installed on this installation, so only "
             "Lakebase ran.",
         ),
     )
@@ -913,13 +945,14 @@ def _round_six_remembered_result(snapshot: SessionSnapshot) -> str:
     lakebase = snapshot.lanes[LAKEBASE_LANE]
     competitor = snapshot.lanes[COMPETITOR_LANE]
     comparison = snapshot.comparison
+    rival = _competitor_cloud_word(snapshot)
     if competitor.state == LaneState.NOT_SUPPORTED:
         elapsed = lakebase.elapsed_ms
         clock = f"{elapsed / 1000:.1f}s" if elapsed is not None else "NO ORDER"
-        return f"LAKEBASE {clock} · AWS LANE NOT INSTALLED"
+        return f"LAKEBASE {clock} · {rival} LANE NOT INSTALLED"
     winner = None
     if comparison is not None and comparison.winner_lane_id is not None:
-        winner = "LAKEBASE" if comparison.winner_lane_id == LAKEBASE_LANE else "AWS"
+        winner = "LAKEBASE" if comparison.winner_lane_id == LAKEBASE_LANE else rival
     if comparison is not None and comparison.kind == ComparisonKind.MEASURED and winner:
         margin = comparison.margin.value if comparison.margin is not None else 0.0
         return f"{winner} WINS · MARGIN {float(margin) / 1000:.1f}s"
@@ -1118,15 +1151,37 @@ def _round_one_cooldown_wire_call(
     return by_cloud(
         competitor_cloud(competitor_id),
         aws=aws_call,
-        # Like RDS, Azure has no scale-to-zero, and Round 1 stands no Azure server up to ask.
+        # Like RDS, Azure and AlloyDB have no scale-to-zero, and Round 1 stands neither up to ask.
         azure=lambda: "none: Round 1 stands no Azure PostgreSQL server up",
+        gcp=lambda: "none: Round 1 stands no AlloyDB cluster up",
     )()
 
 
 def _pooled_path(competitor_id: CompetitorId) -> str:
-    """What Round 5's competitor lane turns on to pool: a new RDS Proxy, or Azure's PgBouncer."""
+    """What Round 5's competitor lane turns on to pool: a new RDS Proxy, Azure's PgBouncer, or
+    AlloyDB's managed connection pool."""
 
-    return by_cloud(competitor_cloud(competitor_id), aws="RDS Proxy", azure="PgBouncer")
+    return by_cloud(
+        competitor_cloud(competitor_id),
+        aws="RDS Proxy",
+        azure="PgBouncer",
+        gcp="AlloyDB managed connection pooling",
+    )
+
+
+def _round_five_tls(competitor_id: CompetitorId) -> str:
+    """Round 5's TLS mode as the session's fairness record states it, which the room's Round 5
+    screen prints ("TLS verify-full · timeout ..."). Both lanes connect verify-full on AWS and
+    Azure. On GCP that is the Lakebase lane alone: AlloyDB's ports present a certificate no root
+    verifies, so its lane connects `require` (GCP design decision 3), and the record said
+    verify-full for it until 2026-11-11."""
+
+    return by_cloud(
+        competitor_cloud(competitor_id),
+        aws="verify-full",
+        azure="verify-full",
+        gcp="verify-full to Lakebase, require to AlloyDB",
+    )
 
 
 def _lane_arm_waiting(progress: SafeChangeProgress | RecoveryProgress) -> dict[str, object]:
@@ -1875,6 +1930,46 @@ class RunManager:
             for record in self._records.values()
         )
 
+    def ring_in_use(self) -> bool:
+        """Whether any bout this process knows holds a ring or may still touch cloud resources.
+
+        The GCP edition's lease asks before it relabels an AlloyDB cluster: that update takes about
+        14 s, and an operation a bout starts on the cluster's instance or backups would queue
+        behind it, on the competitor's clock. True for a session that is checking, armed or
+        running, and for a finished one whose round has not settled: one that still holds an
+        unexpired ring lease (its own, or Round 5's cleanup lease), which is the row the fight card
+        reads as BOUT IN PROGRESS or CLEANUP IN PROGRESS, or that still runs work able to act on
+        what that ring fences (`_ring_work`: a cooldown, a towel's or the artifacts' cleanup, Round
+        5's cleanup and its convergence retry, settlement).
+
+        Memory only, because the keeper asks from a worker thread: no coordination-store read and
+        no asyncio lock, over a snapshot of the records. The fight card's read of the store is the
+        part left out, so a ring another replica holds, or a cleanup this process took over from a
+        previous one without a session record, is not seen. Never raises: a failure is logged and
+        read as not in use, so the lease moves as it did before it asked.
+        """
+
+        try:
+            now = datetime.now(UTC)
+            for record in list(self._records.values()):
+                if record.snapshot.state in {
+                    SessionState.CHECKING,
+                    SessionState.ARMED,
+                    SessionState.RUNNING,
+                }:
+                    return True
+                if any(
+                    lease is not None and lease.expires_at > now
+                    for lease in (record.lease, record.round5_lease)
+                ):
+                    return True
+                if self._ring_work(record):
+                    return True
+            return False
+        except Exception:  # noqa: BLE001 - an observer may never break its caller
+            logger.warning("Could not tell whether a bout holds the ring", exc_info=True)
+            return False
+
     @property
     def round5_warm_status(self) -> Mapping[str, object] | None:
         coordinator = self._round5_warm_coordinator
@@ -2301,9 +2396,11 @@ class RunManager:
                 posted=self._posted_usage() if self._posted_usage is not None else None,
                 observed_rds_instance_class=observed_rds_instance_class(capacity),
             ),
-            # Its arithmetic is the AWS installation's shape and rate card; the Azure edition has
-            # none of its own yet, and an empty AWS panel would only explain AWS's billing.
+            # Its arithmetic is the AWS installation's shape and rate card; the Azure and GCP
+            # editions have none of their own yet, and an empty AWS panel would only explain
+            # AWS's billing.
             azure=lambda: None,
+            gcp=lambda: None,
         )()
 
     @staticmethod
@@ -3169,7 +3266,10 @@ class RunManager:
             # Aurora's measured table, so the AWS edition's alone: the Azure edition has no
             # measured bouts to tabulate yet.
             bout_cost=by_cloud(
-                self.cloud, aws=lambda: build_bout_cost_disclosure(), azure=lambda: None
+                self.cloud,
+                aws=lambda: build_bout_cost_disclosure(),
+                azure=lambda: None,
+                gcp=lambda: None,
             )(),
             cost_receipt=build_cost_receipt(selected_round.id, request.competitor),
             round5_setup=round5_setup,
@@ -3361,6 +3461,7 @@ class RunManager:
             competitor_cloud(str(competitor_id)),
             aws="AWS is creating the per-bout RDS Proxy",
             azure="Azure is switching on its built-in PgBouncer",
+            gcp="GCP is switching on AlloyDB's managed connection pool",
         )
         return RoundFiveRuntimeSnapshot(
             warm_generation=context.warm_generation,
@@ -9514,7 +9615,7 @@ class RunManager:
                     warmup_connections=_ROUND_FIVE_WARMUP_CONNECTIONS,
                     concurrency=_ROUND_FIVE_CONCURRENCY,
                     runner=_ROUND_FIVE_RUNNER,
-                    tls="verify-full",
+                    tls=_round_five_tls(record.snapshot.competitor.id),
                     timeout="20s connect · 600s run",
                     protocol=ROUND5_FANIN_PROTOCOL,
                     target_clients_per_lane=TARGET_CLIENTS_PER_LANE,
@@ -10165,7 +10266,9 @@ class RunManager:
             lane_id = str(self._round_five_value(result, "lane_id", ""))
             if lane_id not in {"lakebase", "competitor"}:
                 raise InvalidStateError("Round 5 result named an unknown lane")
-            evidence = self._round_five_evidence(result)
+            evidence = self._round_five_lane_evidence(
+                result, lane_id=lane_id, competitor=record.snapshot.competitor.id
+            )
             lane_valid = self._round_five_lane_valid(result, evidence)
             if lane_valid:
                 async with record.lock:
@@ -11255,7 +11358,9 @@ class RunManager:
                     lane.error = lane.status
                     valid = False
                     continue
-                evidence = self._round_five_evidence(raw)
+                evidence = self._round_five_lane_evidence(
+                    raw, lane_id=lane_id, competitor=record.snapshot.competitor.id
+                )
                 lane.attempts = int(
                     evidence.get(
                         "scheduled_clients",
@@ -11363,7 +11468,7 @@ class RunManager:
                 warmup_connections=_ROUND_FIVE_WARMUP_CONNECTIONS,
                 concurrency=_ROUND_FIVE_CONCURRENCY,
                 runner=_ROUND_FIVE_RUNNER,
-                tls="verify-full",
+                tls=_round_five_tls(record.snapshot.competitor.id),
                 timeout="20s connect · 600s run",
                 protocol=ROUND5_FANIN_PROTOCOL,
                 target_clients_per_lane=TARGET_CLIENTS_PER_LANE,
@@ -12133,6 +12238,37 @@ class RunManager:
             ),
         }
 
+    @classmethod
+    def _round_five_lane_evidence(
+        cls,
+        lane: object,
+        *,
+        lane_id: str,
+        competitor: CompetitorId,
+    ) -> dict[str, object]:
+        """A lane's public evidence for a session: the harness's (`_round_five_evidence`), with
+        the competitor lane's TLS mode the one its clients connected with.
+
+        The sealed harness states the constant ``verify-full`` for every lane it runs, and the
+        fan-in contract's identity gate holds it to exactly that statement. On GCP the
+        competitor's clients connect ``require`` instead: AlloyDB's ports present a certificate no
+        root verifies, so the runner's shim connects them that way (GCP design decision 3), and
+        the AlloyDB lane's evidence said verify-full for connections that were not (FINDINGS 64).
+        The Lakebase lane, every lane on AWS and Azure, and a lane that stated no mode at all keep
+        exactly what the harness reported.
+        """
+
+        evidence = cls._round_five_evidence(lane)
+        reported = evidence.get("tls_mode")
+        if lane_id == COMPETITOR_LANE and reported is not None:
+            evidence["tls_mode"] = by_cloud(
+                competitor_cloud(competitor),
+                aws=reported,
+                azure=reported,
+                gcp="require",
+            )
+        return evidence
+
     @staticmethod
     def _round_five_count(value: object) -> int:
         return (
@@ -12333,15 +12469,26 @@ class RunManager:
         lane_id: object, phase: str, competitor_id: object = CompetitorId.RDS_POSTGRES
     ) -> str:
         generic = "Preparing and verifying the per-bout pooling path"
-        if lane_id == "competitor" and by_cloud(
-            competitor_cloud(str(competitor_id)), aws=False, azure=True
-        ):
-            # The Azure edition's timed setup: its built-in PgBouncer, on the server's own host.
-            return {
+        # The competitor lane's timed setup, in its cloud's words: Azure's built-in PgBouncer on
+        # the server's own host, or AlloyDB's managed pool on the instance's private address. The
+        # phase names are the setup orchestrators' (`server/azure_round5_setup.py`; the GCP one is
+        # the installer track's, wave 2, and takes these names).
+        words = by_cloud(
+            competitor_cloud(str(competitor_id)),
+            aws=None,
+            azure={
                 "switching_on_pgbouncer": "Azure is switching on its built-in PgBouncer",
                 "waiting_for_pooled_port": "Waiting for PgBouncer to commit on port 6432",
                 "setup_stop": "Built-in PgBouncer path verified",
-            }.get(phase, generic)
+            },
+            gcp={
+                "switching_on_pool": "GCP is switching on AlloyDB's managed connection pool",
+                "waiting_for_pooled_port": "Waiting for the managed pool to answer on port 6432",
+                "setup_stop": "Managed connection pooling path verified",
+            },
+        )
+        if lane_id == "competitor" and words is not None:
+            return words.get(phase, generic)
         if lane_id == "lakebase":
             return {
                 "validating_host": "Checking the built-in Lakebase pool",
@@ -13800,9 +13947,10 @@ class RunManager:
             and towel is not None
             and towel.restore_started
         ):
-            cooldown.lanes[
-                "competitor"
-            ].status = "AWS RESTORE ALREADY IN MOTION · SAFE CLEANUP MAY TAKE MINUTES"
+            cooldown.lanes["competitor"].status = (
+                f"{_competitor_cloud_word(record.snapshot)} RESTORE ALREADY IN MOTION · "
+                "SAFE CLEANUP MAY TAKE MINUTES"
+            )
         return cooldown
 
     async def _await_towelled_run_task(self, run_task: asyncio.Task[None]) -> None:
@@ -15029,6 +15177,7 @@ class RunManager:
                 competitor_cloud(snapshot.competitor.id),
                 aws="RDS",
                 azure=snapshot.competitor.short_name.upper(),
+                gcp=snapshot.competitor.short_name.upper(),
             )
             return f"LAKEBASE WINS — {challenger} CANNOT ENTER THE ROUND"
         stoppage = snapshot.comparison

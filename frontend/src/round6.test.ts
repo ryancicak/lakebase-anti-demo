@@ -36,6 +36,13 @@ describe('Round 6 lanes', () => {
     expect(roundSixStackLabel(rds, 'competitor')).toBe('AWS DMS + Glue from RDS PostgreSQL')
   })
 
+  it('names the GCP lane’s mover, a Datastream stream and a Spark batch, and says only it cold starts', () => {
+    const alloydb = { competitor: { id: 'alloydb_postgres' as const, name: 'AlloyDB for PostgreSQL', short_name: 'AlloyDB', edition: 'ALLOYDB FOR POSTGRESQL EDITION' } }
+    expect(roundSixStackLabel(alloydb, 'competitor')).toBe('Datastream + Spark from AlloyDB')
+    expect(roundSixLaneLabel(alloydb, 'competitor')).toBe('Datastream + Spark from AlloyDB (cold start)')
+    expect(roundSixLaneLabel(alloydb, 'lakebase')).toBe('Lakebase built-in change feed')
+  })
+
   it('labels only the AWS lane a cold start: Lakebase’s feed is built in and always on', () => {
     expect(roundSixLaneLabel(aurora, 'lakebase')).toBe('Lakebase built-in change feed')
     expect(roundSixLaneLabel(aurora, 'competitor')).toBe('AWS DMS + Glue from Aurora Serverless v2 (cold start)')

@@ -526,3 +526,13 @@ def test_a_lane_that_is_not_installed_is_named_by_its_own_cloud() -> None:
     )
     assert "Azure capability lane N/A" in azure.public_result
     assert "AWS" not in azure.public_result and "AWS" not in azure.comparison.detail
+    gcp = adjudicate_towel(
+        round_id=RoundId.PUT_MODEL_SCORE_IN_APP,
+        lanes=lanes,
+        cutoff_ms=10_000.0,
+        competitor=CompetitorId.ALLOYDB_POSTGRES,
+    )
+    assert "GCP capability lane N/A" in gcp.public_result
+    assert "the GCP capability lane remained N/A" in gcp.comparison.detail
+    for words in (gcp.public_result, gcp.comparison.detail):
+        assert "AWS" not in words and "Azure" not in words

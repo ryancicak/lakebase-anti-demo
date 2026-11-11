@@ -26,7 +26,8 @@ Configuration is environment variables, as `run.sh` sets them:
     EVIDENCE_DIR          where to write (default: release-bar-evidence/chaos-<UTC>)
     CHAOS_ROUNDS          comma-separated round ids (default: all six)
     CHAOS_SCENARIOS       comma-separated waves (default: the release bar's six)
-    CHAOS_COMPETITOR      aurora_serverless_v2 (default), rds_postgres, or azure_postgres
+    CHAOS_COMPETITOR      aurora_serverless_v2 (default), rds_postgres, azure_postgres, or
+                          alloydb_postgres (the GCP edition's)
     CHAOS_ABSENT_ROUNDS   rounds this installation doesn't offer (Round 5 on an Azure one built
                           with round5_runners = false): never in play, and never held to READY
     CHAOS_LINGER_SECONDS  how long `finish-linger` watches a result (default 300)

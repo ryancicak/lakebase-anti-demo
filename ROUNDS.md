@@ -128,7 +128,7 @@ Persona selection changes discovery order, vocabulary, recommended round, and th
 5. **ASK THE ROOM** — one natural invitation to discuss, at most 18 words and exactly one question mark.
 6. `B · BACK TO THE RING`.
 
-The copy is three small reviewed JSONL files: a result line per round and outcome (33 shared lines), a role line per round and role (60), and a lens line per round and priority (18). Each record carries a `competitor` scope: `*` is the line every bout reads, and a variant for `aurora`, `rds`, or `azure` exists only where the shared line names the other side's stack and the other edition's stack is a different thing. Every key must have its `*` line. The frontend parses the three files once into typed lookups, pins their hashes, classifies one generic evidence shape, and applies a small six-round contract layer. Main verdicts, Ringside, receipts, sharing, and scorecard eligibility consume that same decision; no second handwritten winner classifier or generated copy layer exists.
+The copy is three small reviewed JSONL files: a result line per round and outcome (33 shared lines), a role line per round and role (60), and a lens line per round and priority (18). Each record carries a `competitor` scope: `*` is the line every bout reads, and a variant for `aurora`, `rds`, `azure`, or `alloydb` exists only where the shared line names the other side's stack and the other edition's stack is a different thing. Every key must have its `*` line. The frontend parses the three files once into typed lookups, pins their hashes, classifies one generic evidence shape, and applies a small six-round contract layer. Main verdicts, Ringside, receipts, sharing, and scorecard eligibility consume that same decision; no second handwritten winner classifier or generated copy layer exists.
 
 The result line is interpolated from the session; a missing token is an error, never a blank. It is invariant across role and priority for the same session. Role and lens lines are written about the round, never this bout's verdict: they name no winner, margin, or elapsed time, so a stopped, failed, or no-result bout reads them without inheriting success language, and only the result line says what happened. A line that declares nothing opens with `No result.` A towel reports the actual cutoff and any censored lower bounds as floors, not times.
 
@@ -245,7 +245,7 @@ Production code has no simulation mode. Deterministic fakes exist only inside au
 
 ## Explicitly out of scope for V1
 
-- GCP, Azure, DynamoDB, Aurora DSQL, and self-managed PostgreSQL.
+- DynamoDB, Aurora DSQL, and self-managed PostgreSQL.
 - Runtime LLMs or generated talk tracks.
 - Raw TPS bakeoffs, migration claims, or preview-dependent hero flows.
 - Provisioning inside the timed race.

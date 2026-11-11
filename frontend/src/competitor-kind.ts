@@ -11,15 +11,16 @@ import type { CompetitorId } from './api/types'
  * (`competitorCloud`), the fighter labels, the name fragments a display name is read by, and the
  * id list a stored setup is checked against: each is a record over the kinds.
  */
-export type CompetitorKind = 'aurora' | 'rds' | 'azure'
+export type CompetitorKind = 'aurora' | 'rds' | 'azure' | 'alloydb'
 
 /** The cloud a competitor lives in, as share cards, receipts and the room name it: one hashtag-safe word. */
-export type CompetitorCloud = 'AWS' | 'Azure'
+export type CompetitorCloud = 'AWS' | 'Azure' | 'GCP'
 
 const KIND_OF_ID: Record<CompetitorId, CompetitorKind> = {
   aurora_serverless_v2: 'aurora',
   rds_postgres: 'rds',
   azure_postgres: 'azure',
+  alloydb_postgres: 'alloydb',
 }
 
 /** Every competitor id the screens know, exhaustive by construction. */
@@ -33,7 +34,12 @@ export function byCompetitor<T>(id: CompetitorId, choices: Record<CompetitorKind
   return choices[competitorKind(id)]
 }
 
-const CLOUD_OF_KIND: Record<CompetitorKind, CompetitorCloud> = { aurora: 'AWS', rds: 'AWS', azure: 'Azure' }
+const CLOUD_OF_KIND: Record<CompetitorKind, CompetitorCloud> = {
+  aurora: 'AWS',
+  rds: 'AWS',
+  azure: 'Azure',
+  alloydb: 'GCP',
+}
 
 export function cloudOfKind(kind: CompetitorKind): CompetitorCloud {
   return CLOUD_OF_KIND[kind]
@@ -45,7 +51,7 @@ export function competitorCloud(id: CompetitorId): CompetitorCloud {
 }
 
 /** The two- or three-letter name the fighter graphics print. */
-const FIGHTER_LABEL: Record<CompetitorKind, string> = { aurora: 'AUR', rds: 'RDS', azure: 'AZR' }
+const FIGHTER_LABEL: Record<CompetitorKind, string> = { aurora: 'AUR', rds: 'RDS', azure: 'AZR', alloydb: 'ALY' }
 
 export function fighterLabel(id: CompetitorId): string {
   return FIGHTER_LABEL[competitorKind(id)]
@@ -58,6 +64,7 @@ export function fighterLabel(id: CompetitorId): string {
  */
 const NAME_FRAGMENTS: Record<CompetitorKind, readonly string[]> = {
   azure: ['azure'],
+  alloydb: ['alloydb', 'alloy'],
   aurora: ['aurora'],
   rds: ['rds'],
 }
@@ -77,8 +84,9 @@ export function fighterLabelForName(name: string): string {
 
 /**
  * Whether the competitor scales to zero and wakes on a connection, as Round 1 needs. A
- * competitor that can't is checked before the bell and left untimed.
+ * competitor that can't is checked before the bell and left untimed. AlloyDB is stopped and
+ * started by an activation policy, never by a connection.
  */
 export function scalesToZero(id: CompetitorId): boolean {
-  return byCompetitor(id, { aurora: true, rds: false, azure: false })
+  return byCompetitor(id, { aurora: true, rds: false, azure: false, alloydb: false })
 }

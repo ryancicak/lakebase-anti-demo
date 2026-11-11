@@ -2,7 +2,8 @@
 
 Lakebase: The Anti-Demo is a live, six-round database fight. You can put
 [Databricks Lakebase](https://docs.databricks.com/aws/en/oltp/) up against
-Aurora Serverless v2 or RDS PostgreSQL today. More competitors are being added.
+Aurora Serverless v2 or RDS PostgreSQL on AWS, against Azure Database for
+PostgreSQL on Azure, or against AlloyDB for PostgreSQL on Google Cloud.
 
 The app provisions real databases in your accounts, runs the same task through
 the same verifier, and shows the result in an 8-bit boxing ring. A failed lane
@@ -19,6 +20,19 @@ stays failed on screen.
 > [!WARNING]
 > Installation creates billable cloud resources and public database endpoints.
 > Read [Cost and safety](#cost-and-safety) before running `--apply`.
+
+The same six rounds run on more than one cloud, one installation per cloud. Pick
+the edition your Databricks workspace is on. The installer tells the editions
+apart by the workspace host, so the same clone and the same command serve all of
+them.
+
+| Your Databricks workspace | The opponent | Start here | The whole edition |
+| --- | --- | --- | --- |
+| AWS (`*.cloud.databricks.com`) | Aurora Serverless v2 or RDS PostgreSQL | [Install on AWS](#install-on-aws) | [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) |
+| Azure (`*.azuredatabricks.net`) | Azure Database for PostgreSQL (Flexible Server) | [Install on Azure](#install-on-azure) | [docs/AZURE.md](docs/AZURE.md) |
+| Google Cloud (`*.gcp.databricks.com`) | AlloyDB for PostgreSQL | [Install on Google Cloud](#install-on-google-cloud) | [docs/GCP.md](docs/GCP.md) |
+
+### Install on AWS
 
 You need:
 
@@ -85,6 +99,125 @@ type `PROVISION`, then `DEPLOY`; add `--yes` to skip both prompts and run
 unattended. When it finishes it prints the App URL and verifies that the App
 serves all six rounds before claiming success.
 
+### Install on Azure
+
+The same six rounds, with **Azure Database for PostgreSQL** (Flexible Server) in
+the ring and Azure's own integrations wherever a round moves data. An Azure
+installation takes no AWS account, key, CLI or API anywhere; if an `AWS_*` value
+is in `.env.bootstrap`, bootstrap names the line and refuses.
+
+You need:
+
+- `uv`, Node.js, `npm`, the Databricks CLI, the Azure CLI (`az`), Terraform 1.12
+  or newer, `python3`, and `jq`. Not the AWS CLI
+- An Azure identity, signed in with `az login --tenant <tenant>`, holding
+  Contributor and User Access Administrator on the subscription or on an existing
+  resource group. The installation never creates or deletes the group
+- An Azure Databricks workspace (Premium) in the same region, with a Unity
+  Catalog metastore, Lakebase available in that region, a SQL warehouse, and a
+  Databricks CLI profile that reaches it. The installer creates Unity Catalog
+  storage credentials, external locations, a catalog and a service credential,
+  so the profile's identity needs those privileges on the metastore
+
+Clone the repository and copy the Azure template:
+
+```bash
+git clone https://github.com/ryancicak/lakebase-anti-demo.git
+cd lakebase-anti-demo
+cp docs/bootstrap.azure.env.example .env.bootstrap
+```
+
+Fill in these seven values. None of them is a secret:
+
+```dotenv
+DATABRICKS_HOST=https://adb-<workspace-id>.<n>.azuredatabricks.net
+DATABRICKS_PROFILE=
+DATABRICKS_WAREHOUSE_ID=
+AZURE_TENANT_ID=
+AZURE_SUBSCRIPTION_ID=
+AZURE_RESOURCE_GROUP=
+AZURE_REGION=
+```
+
+Then install and deploy in one command. The Azure edition installs with
+`--apply`; the preflight-only run above is the AWS path's:
+
+```bash
+./bootstrap.sh --apply --deploy-app --yes
+```
+
+Bootstrap hands the run to `./antidemo azure-setup`, which resumes from wherever
+a stopped run left off. Each round's Azure lane, the optional settings, what it
+costs, how to remove it, and how to test it are in
+[docs/AZURE.md](docs/AZURE.md).
+
+### Install on Google Cloud
+
+The same six rounds, with **AlloyDB for PostgreSQL** in the ring and Google's
+own integrations wherever a round moves data. A Google Cloud installation takes
+no AWS or Azure account, key, CLI or API anywhere, and no Google key either; if
+an `AWS_*`, `AZURE_*` or `ARM_*` value is in `.env.bootstrap`, bootstrap names
+the line and refuses.
+
+You need:
+
+- `uv`, Node.js, `npm`, the Databricks CLI, the Google Cloud CLI (`gcloud`),
+  Terraform 1.12 or newer, `python3`, and `jq`. Not the AWS CLI or the Azure CLI
+- A Google Cloud project that already exists. The installation never creates or
+  deletes it
+- One Google account, signed in twice: `gcloud auth login` for the installer and
+  `gcloud auth application-default login` for Terraform. It needs the
+  permissions the apply uses (Owner on the project holds them all), and the
+  project needs room for seven AlloyDB clusters in the workspace's region
+- A Databricks workspace on Google Cloud in `us-central1`, `us-east4` or
+  `us-west1`, the regions where Lakebase, AlloyDB and Datastream all run, with
+  Lakebase available, a Unity Catalog metastore, a SQL warehouse, and a
+  Databricks CLI profile made with `databricks auth login`. The installer
+  creates Unity Catalog storage and service credentials, external locations and
+  a catalog, so the profile's identity needs those privileges on the metastore
+- The Lakebase Change Data Feed preview, turned on by a workspace admin on the
+  workspace's Previews page. There is no API for it, so the installer cannot
+  turn it on itself
+
+Clone the repository and copy the Google Cloud template:
+
+```bash
+git clone https://github.com/ryancicak/lakebase-anti-demo.git
+cd lakebase-anti-demo
+cp docs/bootstrap.gcp.env.example .env.bootstrap
+```
+
+Fill in these four values. None of them is a secret:
+
+```dotenv
+DATABRICKS_HOST=https://<workspace-id>.<n>.gcp.databricks.com
+DATABRICKS_PROFILE=
+DATABRICKS_WAREHOUSE_ID=
+GCP_PROJECT=
+```
+
+Then install and deploy in one command. Like the Azure edition, it installs with
+`--apply`:
+
+```bash
+./bootstrap.sh --apply --deploy-app --yes
+```
+
+Bootstrap hands the run to `./antidemo gcp-setup`, which resumes from wherever a
+stopped run left off. One wait near the end is one it cannot shorten: a new
+AlloyDB cluster has no point to restore to until its first automated backup has
+run, which the installer schedules for the next whole hour, and Rounds 2 and 3
+are offered only once a restore has worked. That proof can wait up to about an
+hour and a quarter after the install begins.
+
+At Google's list prices, the standing Google Cloud resources the app prices,
+Round 5's two runners included, come to about $54.50 a day. The Databricks side
+comes on top of that. Remove the installation
+with `./antidemo gcp-cleanup`, which lists what is there, then
+`./antidemo gcp-cleanup --yes`, which removes it and proves nothing is left.
+Each round's AlloyDB lane, the optional settings, the costs line by line, and
+the removal are in [docs/GCP.md](docs/GCP.md).
+
 ## Uninstall
 
 Cleanup acts on one installation, and it will not guess which. Select it, then
@@ -111,15 +244,22 @@ Confirm it succeeds before closing your terminal. See
 [Stopping the spend](docs/BOOTSTRAP.md#stopping-the-spend) if it does not, and
 read [Cost and safety](#cost-and-safety) for what bills until then.
 
+An Azure installation is removed with its own command and needs no export:
+`./antidemo azure-cleanup` lists what is there, and `./antidemo azure-cleanup
+--yes` removes it and proves nothing is left. See
+[Removing it](docs/AZURE.md#removing-it). A Google Cloud installation is the
+same with `./antidemo gcp-cleanup`; see
+[Removing it](docs/GCP.md#removing-it) there.
+
 ## Which version is running
 
-The app shows its release — `v1.3.0` — in the bottom-right corner of the title
+The app shows its release — `v1.4.0` — in the bottom-right corner of the title
 screen, on the staff roll's title card and on the card it holds at the end.
 `GET /api/version` says the same, plus the exact commit when `bootstrap.sh`
 deployed it:
 
 ```json
-{"version": "1.3.0", "commit": "0123456789ab", "dirty": false}
+{"version": "1.4.0", "commit": "0123456789ab", "dirty": false}
 ```
 
 `dirty` is `true` when the deployed tree had uncommitted changes. Every release
@@ -140,7 +280,12 @@ extra command, `./antidemo coordination-upgrade` with `ANTI_DEMO_MANIFEST`
 exported as that section shows, which creates and grants the coordination table
 v1.2.0 added, followed by the usual `./bootstrap.sh --deploy-only`. Do not
 upgrade with `./bootstrap.sh --apply --reset-ready`: on a ready installation it
-resets both database lanes.
+resets both database lanes. An Azure installation upgrades with
+`./bootstrap.sh --apply --deploy-app --yes`, which resumes the ready installation
+and deploys only the App. A Google Cloud installation upgrades with the same
+command: it resumes the ready installation, applies `infra/gcp` again only if
+its files changed, reinstalls Round 5's runners only if their files changed, and
+deploys the App.
 
 ## Run it locally instead
 
@@ -195,9 +340,16 @@ Client connections are not PostgreSQL backend sessions or simultaneous transacti
 Direct AWS connections, an existing Proxy, and transaction throughput are not
 compared.
 
-[ROUNDS.md](ROUNDS.md) defines the timing and fairness rules for every round.
+[ROUNDS.md](ROUNDS.md) defines the timing and fairness rules for every round. On
+Azure and Google Cloud the same six rounds race that cloud's own database and
+integrations; [docs/AZURE.md](docs/AZURE.md) and [docs/GCP.md](docs/GCP.md) give
+each round's lane there.
 
 ## Cost and safety
+
+This section prices the AWS edition. The Azure and Google Cloud editions state
+their own standing costs in [docs/AZURE.md](docs/AZURE.md#what-it-costs) and
+[docs/GCP.md](docs/GCP.md#what-it-costs).
 
 You never renew anything by hand. Every AWS resource carries an `expires-at` tag
 for account automation that reaps by it, and that tag is a lease: it starts 72
@@ -346,6 +498,8 @@ deployment record and known gaps are in
   boundaries
 - [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md): setup, credentials, networking, and
   cleanup
+- [docs/AZURE.md](docs/AZURE.md): the Azure edition, from inputs to removal
+- [docs/GCP.md](docs/GCP.md): the Google Cloud edition, from inputs to removal
 - [docs/DEPLOY.md](docs/DEPLOY.md): Databricks App deployment and known gaps
 - [docs/PRICING.md](docs/PRICING.md): how the cost figures are produced
 - [docs/RELEASING.md](docs/RELEASING.md): the release bar every tag has to pass

@@ -16,9 +16,9 @@ import { OUTCOME_IDS } from './types'
  * The three files behind "Explain to the room", pinned so a change to what the room
  * is told is a change to this file too, and shows up in review as one.
  */
-export const RESULT_LINES_SHA256 = 'e9b0cce68f587446546dd6334cb139453c2b84b493f9761076495bd8d0a4f100'
-export const ROLE_LINES_SHA256 = '3bd81e41406a6d2fbc8256a7a4ab32f51e3897b4e7e1188131cb9902215057e0'
-export const LENS_LINES_SHA256 = '1346f5d0f7df7098d7a5862fd342523bae19a256b7f3a656068350af675bdc25'
+export const RESULT_LINES_SHA256 = '2d3b21d62521b8cff29a78de58ef624406ecaa9fca29fac1d6b17439e0f61c58'
+export const ROLE_LINES_SHA256 = 'fdf066e3110869afb3ab6b40d217ad751adc85445c95c81ea96711cd37acc189'
+export const LENS_LINES_SHA256 = 'de8348a12c26062eca9b1f171047fd2361368bec5c6df7df8d5600b45a5636e6'
 
 export const PERSONA_IDS = [
   'data_engineer',
@@ -44,7 +44,7 @@ export const ROUND_IDS = [
 
 export const PRIORITIES = ['cost', 'simplicity', 'performance'] as const satisfies readonly CustomerCorner[]
 
-export const COMPETITOR_SCOPES = ['*', 'aurora', 'rds', 'azure'] as const satisfies readonly CompetitorScope[]
+export const COMPETITOR_SCOPES = ['*', 'aurora', 'rds', 'azure', 'alloydb'] as const satisfies readonly CompetitorScope[]
 
 const personaIds = new Set<string>(PERSONA_IDS)
 const roundIds = new Set<string>(ROUND_IDS)
@@ -275,6 +275,29 @@ export const ROUND_FIVE_PERSONA_MEANING_AZURE: Partial<Record<PersonaId, string>
     'Lakebase includes pooling for up to 10,000 client connections. Learning you need pooling during a launch is expensive, and on the Azure path the pooler must already be on and sized.',
 }
 
+/**
+ * The GCP edition's openings, for the same personas Azure's cover. AlloyDB's pooler is the
+ * instance's own managed connection pool: no separate service to buy, but a 2 vCPU / 16 GiB
+ * primary, one instance update to switch it on and raise its client limit, and a second port on
+ * a private address. The other personas' lines say nothing of the other path and hold here.
+ */
+export const ROUND_FIVE_PERSONA_MEANING_ALLOYDB: Partial<Record<PersonaId, string>> = {
+  data_engineer:
+    'Lakebase includes pooling for up to 10,000 client connections. Data services get one application path instead of a managed pool the team has to switch on and size first.',
+  software_engineer:
+    'Lakebase includes pooling for up to 10,000 client connections. The selected GCP path switches on AlloyDB’s managed pool on a second port, which the app team must size and own.',
+  architect_it:
+    'Lakebase includes pooling for up to 10,000 client connections. The selected GCP path is an instance setting: a 2 vCPU primary with its managed pool switched on and sized before the load arrives.',
+  dba:
+    'Lakebase includes pooling for up to 10,000 client connections. Client connections are not backend sessions, and on the GCP path you switch on AlloyDB’s managed pool and raise its client limit yourself.',
+  executive:
+    'Lakebase includes pooling for up to 10,000 client connections. One path already carries that load. The other needs a decision, a managed pool switched on, and a 16 GiB primary first.',
+  infosec:
+    'Lakebase includes pooling for up to 10,000 client connections. No new port or setting enters the review, where the selected GCP path opens its managed pool on a second, private port.',
+  application_owner:
+    'Lakebase includes pooling for up to 10,000 client connections. Learning you need pooling during a launch is expensive, and on the GCP path the managed pool must already be on and sized.',
+}
+
 /** A persona's Round 5 opening, in the edition's words. */
 export function roundFivePersonaMeaning(
   personaId: PersonaId,
@@ -282,6 +305,11 @@ export function roundFivePersonaMeaning(
 ): string | undefined {
   const edition = competitorId === undefined
     ? undefined
-    : byCompetitor(competitorId, { aurora: undefined, rds: undefined, azure: ROUND_FIVE_PERSONA_MEANING_AZURE[personaId] })
+    : byCompetitor(competitorId, {
+      aurora: undefined,
+      rds: undefined,
+      azure: ROUND_FIVE_PERSONA_MEANING_AZURE[personaId],
+      alloydb: ROUND_FIVE_PERSONA_MEANING_ALLOYDB[personaId],
+    })
   return edition ?? ROUND_FIVE_PERSONA_MEANING[personaId]
 }

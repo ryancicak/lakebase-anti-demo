@@ -645,6 +645,22 @@ def _parser() -> argparse.ArgumentParser:
     )
     azure_cleanup_parser.add_argument("--yes", action="store_true")
 
+    gcp_setup_parser = subparsers.add_parser(
+        "gcp-setup",
+        help=(
+            "Install the GCP edition: infra/gcp, Lakebase and the seeds, from GCP_PROJECT and "
+            "DATABRICKS_PROFILE (gcloud auth login as the operator, no AWS or Azure setting)"
+        ),
+    )
+    gcp_setup_parser.add_argument("--zero-timeout", type=float, default=900)
+    gcp_cleanup_parser = subparsers.add_parser(
+        "gcp-cleanup",
+        help=(
+            "Remove the GCP installation and prove ALL GONE: a dry run listing it unless --yes"
+        ),
+    )
+    gcp_cleanup_parser.add_argument("--yes", action="store_true")
+
     provision_parser = subparsers.add_parser(
         "provision",
         help="Create one owned Lakebase + AWS Round 1 environment",
@@ -1185,6 +1201,42 @@ def main() -> int:
             with hold_generation(GENERATION / "manifest.json", "antidemo azure-setup"):
                 manifest = installer.run()
             print(f"Azure installation {manifest.run_id} is {manifest.status}.", flush=True)
+            return 0
+        if args.command == "gcp-cleanup":
+            from .gcp_lifecycle import GENERATION, Generation, inputs_from_manifest
+            from .gcp_uninstall import (
+                GcpUninstall,
+                inputs_from_provision_record,
+                nothing_to_remove,
+            )
+
+            if not (GENERATION / "manifest.json").exists():
+                # No manifest: an install that stopped before its first apply finished, which its
+                # provision record names, or none at all. The lock is taken only where there is
+                # something to remove, since its file would make a generation where there is none.
+                unsealed = Generation(GENERATION)
+                if not unsealed.provision_record.exists():
+                    print(nothing_to_remove(unsealed), flush=True)
+                    return 0
+                uninstall = GcpUninstall(inputs_from_provision_record(unsealed), unsealed)
+                with hold_generation(unsealed.manifest, "antidemo gcp-cleanup"):
+                    uninstall.run(yes=args.yes)
+                return 0
+            # The installation it removes is the one sealed in the generation, settings included.
+            sealed = load_manifest(GENERATION / "manifest.json")
+            uninstall = GcpUninstall(inputs_from_manifest(sealed, Generation()))
+            with hold_generation(GENERATION / "manifest.json", "antidemo gcp-cleanup"):
+                uninstall.run(yes=args.yes)
+            return 0
+        if args.command == "gcp-setup":
+            from .gcp_lifecycle import GENERATION, GcpSetup, inputs_from_environment
+
+            installer = GcpSetup(inputs_from_environment(), zero_timeout_seconds=args.zero_timeout)
+            # The GCP edition's generation is its own directory, and its lock is that
+            # manifest's, as every AWS generation's is its own.
+            with hold_generation(GENERATION / "manifest.json", "antidemo gcp-setup"):
+                manifest = installer.run()
+            print(f"GCP installation {manifest.run_id} is {manifest.status}.", flush=True)
             return 0
         if args.command == "provision":
             with _mutating("antidemo provision"):

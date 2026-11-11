@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest'
 
 import type { CompetitorId } from './api/types'
-import { byCompetitor, competitorKind, fighterLabel, scalesToZero } from './competitor-kind'
+import {
+  byCompetitor,
+  competitorCloud,
+  competitorKind,
+  fighterLabel,
+  fighterLabelForName,
+  kindForName,
+  scalesToZero,
+} from './competitor-kind'
 import { opponentBadge } from './ring'
 import { roundFourStackLabel } from './round4'
 import { ROUND_SIX_CONDITION, roundSixCondition, roundSixStackLabel } from './round6'
@@ -19,10 +27,24 @@ describe('competitor kind', () => {
     expect(fighterLabel('azure_postgres')).toBe('AZR')
   })
 
+  it('maps the GCP edition competitor as its own kind, in its own cloud', () => {
+    expect(competitorKind('alloydb_postgres')).toBe('alloydb')
+    expect(fighterLabel('alloydb_postgres')).toBe('ALY')
+    expect(competitorCloud('alloydb_postgres')).toBe('GCP')
+    expect(competitorCloud('azure_postgres')).toBe('Azure')
+    expect(competitorCloud('rds_postgres')).toBe('AWS')
+    // The matchup card and the stored history carry only names.
+    expect(kindForName('AlloyDB for PostgreSQL')).toBe('alloydb')
+    expect(fighterLabelForName('AlloyDB')).toBe('ALY')
+    expect(fighterLabelForName('Azure PostgreSQL')).toBe('AZR')
+    expect(fighterLabelForName('Aurora Serverless v2')).toBe('AUR')
+    expect(fighterLabelForName('RDS PostgreSQL')).toBe('RDS')
+  })
+
   it('gives the ring badge the fighter label for every competitor', () => {
     // The ring's badge, the share cards and the finale print this. On the Azure edition's
     // first deploy it read ??? (2026-10-19).
-    for (const id of ['aurora_serverless_v2', 'rds_postgres', 'azure_postgres'] as const) {
+    for (const id of ['aurora_serverless_v2', 'rds_postgres', 'azure_postgres', 'alloydb_postgres'] as const) {
       expect(opponentBadge(id)).toBe(fighterLabel(id))
     }
     expect(opponentBadge('a_future_competitor' as CompetitorId)).toBe('???')
@@ -36,6 +58,11 @@ describe('competitor kind', () => {
     expect(roundFourStackLabel(azure, 'competitor')).toBe('Azure Data Factory → Azure PostgreSQL')
     expect(roundSixStackLabel(azure, 'competitor')).toBe('Azure Data Factory from Azure PostgreSQL')
     expect(roundSixCondition('azure_postgres')).toBe('Lakebase: built-in change feed · Azure: Data Factory (cold start)')
+    // The GCP edition's movers: a Serverless Spark batch in Round 4, Datastream plus a Spark batch in Round 6.
+    const alloydb = { competitor: { id: 'alloydb_postgres' as const, name: 'AlloyDB for PostgreSQL', short_name: 'AlloyDB', edition: 'ALLOYDB FOR POSTGRESQL EDITION' } }
+    expect(roundFourStackLabel(alloydb, 'competitor')).toBe('Serverless Spark → AlloyDB')
+    expect(roundSixStackLabel(alloydb, 'competitor')).toBe('Datastream + Spark from AlloyDB')
+    expect(roundSixCondition('alloydb_postgres')).toBe('Lakebase: built-in change feed · GCP: Datastream + Spark (cold start)')
     // The AWS edition's words are what they were.
     expect(roundFourStackLabel(rds, 'competitor')).toBe('AWS Glue → RDS PostgreSQL')
     expect(roundSixStackLabel(rds, 'competitor')).toBe('AWS DMS + Glue from RDS PostgreSQL')
@@ -47,12 +74,15 @@ describe('competitor kind', () => {
     expect(scalesToZero('aurora_serverless_v2')).toBe(true)
     expect(scalesToZero('rds_postgres')).toBe(false)
     expect(scalesToZero('azure_postgres')).toBe(false)
+    // AlloyDB is stopped and started by an activation policy, never by a connection.
+    expect(scalesToZero('alloydb_postgres')).toBe(false)
   })
 
   it('picks the choice for the session competitor kind', () => {
-    const choices = { aurora: 'clone', rds: 'restore', azure: 'restore to a new server' }
+    const choices = { aurora: 'clone', rds: 'restore', azure: 'restore to a new server', alloydb: 'restore to a new cluster' }
     expect(byCompetitor('aurora_serverless_v2', choices)).toBe('clone')
     expect(byCompetitor('rds_postgres', choices)).toBe('restore')
     expect(byCompetitor('azure_postgres', choices)).toBe('restore to a new server')
+    expect(byCompetitor('alloydb_postgres', choices)).toBe('restore to a new cluster')
   })
 })

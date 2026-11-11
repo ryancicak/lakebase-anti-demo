@@ -171,11 +171,14 @@ SHAPES: dict[str, str] = {
     "databricks_token": SEP + r"(?:dapi|dose)[0-9a-f]{32}(?:-[0-9]+)?" + END,
     # A workspace hostname names one customer's workspace and nothing else. The
     # `-2` suffix on the token shape and the `.<n>.` infix here are both real
-    # platform spellings, not defensive padding.
+    # platform spellings, not defensive padding. A Google Cloud workspace's host is
+    # its workspace ID and that infix with no prefix at all, so the digit run is the
+    # whole of what the third alternative anchors on.
     "databricks_workspace_host": SEP
     + (
         r"(?:dbc-[0-9a-f]{8}-[0-9a-f]{4}\.cloud\.databricks\.com"
-        r"|adb-[0-9]{10,20}\.[0-9]{1,2}\.azuredatabricks\.net)"
+        r"|adb-[0-9]{10,20}\.[0-9]{1,2}\.azuredatabricks\.net"
+        r"|[0-9]{10,20}\.[0-9]{1,2}\.gcp\.databricks\.com)"
     )
     + END,
     # The deployed app's own URL. The digit run is the workspace ID, so this
@@ -263,10 +266,11 @@ SELF_EVIDENT_SHAPES = (
     "operator_home_path",
     # A bearer token, a workspace hostname, an application URL, an SSO start URL
     # and an internal ticket number are all minted for one real thing. None has a
-    # legitimate placeholder form that matches these patterns -- the one
-    # placeholder hostname this tree does carry is all zeros and is in ALLOWED
-    # below -- so for these the shape is the finding, with no cross-reference
-    # needed and no dependence on an artefact directory still existing.
+    # legitimate placeholder form that matches these patterns -- the placeholder
+    # hostnames this tree does carry are all zeros or counting digits and are in
+    # ALLOWED below -- so for these the shape is the finding, with no
+    # cross-reference needed and no dependence on an artefact directory still
+    # existing.
     "databricks_token",
     "databricks_workspace_host",
     "databricks_apps_host",
@@ -462,6 +466,17 @@ ALLOWED: dict[str, frozenset[str]] = {
     "not hexadecimal, so the shape never reaches them.": frozenset(
         {
             "dbc-00000000-0000.cloud.databricks.com",
+        }
+    ),
+    "The Google Cloud edition's replace-me and example workspace hostnames: "
+    "docs/bootstrap.gcp.env.example's, which tests/test_bootstrap_gcp.py pins, is "
+    "sixteen zeros, and server/home_cloud.py's doctest and its tests count the "
+    "digits up from 1. "
+    "Neither digit run is a workspace ID Databricks allocates, and the bare "
+    "`0000000000000000` and `1234567890123456` are already cleared below.": frozenset(
+        {
+            "0000000000000000.0.gcp.databricks.com",
+            "1234567890123456.7.gcp.databricks.com",
         }
     ),
     "Digest and hostname placeholders that keep their shape so the surrounding "
@@ -1065,6 +1080,20 @@ def test_the_guard_can_fail():
     for shape, value in cases.items():
         found = scan_text(f"value: {value}\n")
         assert found.get(shape) == {value}, f"{shape} did not fire on {value}"
+
+    # Every edition's workspace host is the same finding, not only AWS's: an Azure
+    # host and a Google Cloud host, each invented and assembled from fragments, and
+    # the Google Cloud placeholders the tree does carry, which must not fire.
+    for host in (
+        "adb-" + "4821067391" + "530278.4.azuredatabricks.net",
+        "4821067391" + "530278.4.gcp.databricks.com",
+    ):
+        assert scan_text(f"host: https://{host}\n").get("databricks_workspace_host") == {host}
+    for placeholder in (
+        "0" * 16 + ".0.gcp.databricks.com",
+        "1234567890" + "123456.7.gcp.databricks.com",
+    ):
+        assert "databricks_workspace_host" not in scan_text(f"host: https://{placeholder}\n")
 
     # And the self-evident subset must fail the real assertion, not merely be
     # findable. A tree containing one of these must not pass.

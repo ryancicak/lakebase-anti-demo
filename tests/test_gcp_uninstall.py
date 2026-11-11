@@ -1,0 +1,1298 @@
+"""server/gcp_uninstall.py: the dry run lists only what is there and removes nothing; `--yes`
+removes in the order the dependencies allow, asks again for what it removed, and declares ALL GONE
+only when nothing of the run's is left.
+
+The live `--yes` path against Google and a workspace is the release bar's (design section 13). This
+holds its logic against fakes for the workspace, the Google API, Terraform and the Databricks CLI.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from test_gcp_api import PROJECT, REGION, client, error, ok, operation
+from test_gcp_manifest import cluster
+from test_gcp_manifest import manifest as gcp_section
+from test_manifest_v9 import INSTALLATION, gcp_manifest
+
+from server import cli as cli_module
+from server import gcp_lifecycle, gcp_uninstall
+from server.gcp_api import OPERATION_QUEUE_RETRY_SECONDS, GcpError, Response
+from server.gcp_inventory import CLUSTER_TYPE, InventoryScope, NamedResource, Standing
+from server.gcp_lifecycle import (
+    GcpInputs,
+    GcpSetupError,
+    Generation,
+    ProvisionRecord,
+    inputs_from_manifest,
+    new_provision_record,
+    terraform_vars,
+)
+from server.gcp_spark import PARK_POLL_SECONDS
+from server.gcp_uninstall import (
+    BACKUP_TYPE,
+    BUCKET_PREFIXES,
+    DESTROY_PASSWORD_PLACEHOLDER,
+    INFRA_NAME_PREFIX,
+    INFRA_ROUND_KEYS,
+    TERRAFORM_ROOT,
+    GcpUninstall,
+    delete_backups,
+    delete_copies,
+    destroy_infra,
+    infra_cluster_names,
+    infra_named_resources,
+    inputs_from_provision_record,
+    remove_lanes,
+    run_clusters,
+    secret_scope_name,
+    still_standing,
+    uc_object_names,
+    unsealed_clusters,
+    unsealed_scope,
+)
+from server.generation_lock import generation_lock_path, lock_is_held
+from server.manifest import save_manifest
+
+INPUTS = GcpInputs(databricks_profile="p", project_id="example-project", owner="o",
+                   operator_cidr="192.0.2.10/32")
+#: The fixture's run; its copies carry the shared deterministic ids.
+RUN = "gcp-20261109-test"
+R2_COPY = "adsc-gcp-20261109-test-alloydb"
+R3_COPY = "adrc-gcp-20261109-test-alloydb"
+#: The restore proofs `gcp_lifecycle.prove_restore` would name for the fixture's two clusters.
+PROOFS = ("r2-src-proof", "r3-src-proof")
+HOME = f"projects/{PROJECT}/locations/{REGION}"
+
+
+class Missing(Exception):
+    """The SDK's NotFound, as `_get_or_none` reads it: by its words."""
+
+
+def _absent(*_args: Any, **_kwargs: Any) -> Any:
+    raise Missing("does not exist")
+
+
+class Workspace:
+    """Nothing in Unity Catalog, no secret scope, no App source: the state before a first install's
+    Databricks side, and after an uninstall's."""
+
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+        for name in ("catalogs", "external_locations", "storage_credentials", "credentials",
+                     "secrets", "workspace"):
+            setattr(self, name, type(name, (), {
+                "get": staticmethod(_absent), "get_credential": staticmethod(_absent),
+                "list_secrets": staticmethod(_absent), "get_status": staticmethod(_absent),
+                "delete": staticmethod(lambda *a, **k: self.deleted.append(str(a))),
+            })())
+
+
+def _generation(tmp_path, manifest) -> Generation:
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    save_manifest(manifest, generation.manifest)
+    return generation
+
+
+def _record(generation: Generation, **record: Any) -> None:
+    generation.app_record.write_text(json.dumps(record), encoding="utf-8")
+
+
+def backup(name: str, of: str, created: str, *, run: str | None = None,
+           kind: str = "AUTOMATED") -> dict[str, Any]:
+    """An AlloyDB backup as AlloyDB's list answers it (the live list's fields, 2026-11-11): an
+    automated one carries the labels `infra/gcp/alloydb.tf` gives it, a continuous one none."""
+
+    labels = {"labels": {"anti-demo-run-id": run, "managed-by": "terraform"}} if run else {}
+    return {"name": f"{HOME}/backups/{name}", "clusterName": f"{HOME}/clusters/{of}",
+            "createTime": created, "type": kind, "state": "READY", **labels}
+
+
+def batch(name: str, state: str) -> dict[str, Any]:
+    """A Serverless Spark batch of the run as Dataproc's list answers it."""
+
+    return {"name": f"{HOME}/batches/{name}", "state": state,
+            "operation": f"projects/{PROJECT}/regions/{REGION}/operations/run-{name}",
+            "labels": {"anti-demo-run-id": RUN, "anti-demo-round": "r4"}}
+
+
+def test_a_dry_run_lists_only_what_is_there_and_removes_nothing(tmp_path, monkeypatch) -> None:
+    manifest = gcp_manifest()
+    generation = _generation(tmp_path, manifest)
+    _record(generation, name="lakebase-anti-demo", created=True, client_id="app-client")
+    workspace = Workspace()
+    api, transport, _ = client([("GET", "/backups?", ok({"backups": [
+        backup("automated-bkp-1", "r2-src", "2026-11-11T06:01:19Z", run=RUN),
+        backup("contin-bkp-1", "r2-src", "2026-11-10T17:00:37Z", kind="CONTINUOUS"),
+        backup("contin-bkp-theirs", "someone-elses", "2026-11-10T17:00:37Z", kind="CONTINUOUS"),
+    ]}))])
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda **_k: workspace)
+    monkeypatch.setattr(gcp_uninstall, "gcp_client", lambda _inputs, _manifest: api)
+    monkeypatch.setattr(gcp_uninstall, "inventory", lambda _api, _scope: [
+        Standing("r2-src", CLUSTER_TYPE, "run label"),
+        Standing("automated-bkp-1", BACKUP_TYPE, "run label")])
+    present = {manifest.round_lakebase(1).project_id}
+    monkeypatch.setattr(
+        "server.lifecycle._get_lakebase_project_or_none",
+        lambda _manifest, project_id: {"name": project_id} if project_id in present else None)
+    report = GcpUninstall(INPUTS, generation).run(yes=False)
+    assert report.found == [
+        "Databricks App lakebase-anti-demo",
+        f"Lakebase project {manifest.round_lakebase(1).project_id}",
+        "GCP alloydb.googleapis.com/Cluster r2-src",
+        "GCP alloydb.googleapis.com/Backup automated-bkp-1",
+        # The search can't find a backup with no label, and `--yes` deletes it, so it is listed.
+        "GCP alloydb.googleapis.com/Backup contin-bkp-1",
+    ]
+    assert report.removed == [] and workspace.deleted == []
+    assert [method for method, _, _ in transport.calls] == ["GET"]  # one read, and nothing else
+    assert generation.manifest.exists()
+
+
+def test_the_uninstaller_takes_the_settings_its_installation_sealed(tmp_path) -> None:
+    # The Azure cleanup once refused to run because it read the installer's environment, which
+    # only bootstrap.sh exports; the settings are the manifest's.
+    manifest = gcp_manifest()
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    generation.tfvars.write_text(
+        json.dumps({"zone": "us-west1-b", "lease_date_label": "removeafter"}), encoding="utf-8")
+    _record(generation, name="anti-demo-test", created=True, client_id="app-client")
+    inputs = inputs_from_manifest(manifest, generation)
+    assert inputs.databricks_profile == manifest.databricks.profile
+    assert (inputs.project_id, inputs.zone) == ("example-project", "us-west1-b")
+    assert inputs.operator_cidr == manifest.gcp.operator_cidr
+    assert (inputs.lease_date_label, inputs.app_name) == ("removeafter", "anti-demo-test")
+
+
+def test_unity_catalog_names_come_from_the_seal_or_else_from_the_run_id() -> None:
+    sealed = gcp_manifest(gcp=gcp_section(unity_catalog={
+        "storage_credential": "anti_demo_x_uc", "catalog": "anti_demo_x",
+        "app_service_credential": "anti_demo_x_app",
+        "external_locations": {"r4_source": "anti_demo_x_r4_source"}}))
+    assert uc_object_names(sealed) == {
+        "catalog": "anti_demo_x", "storage_credential": "anti_demo_x_uc",
+        "app_service_credential": "anti_demo_x_app",
+        "external_locations": {"r4_source": "anti_demo_x_r4_source"}}
+    # An install that stopped before sealing Unity Catalog may have made any of these; each is
+    # asked for by name before it is touched.
+    derived = uc_object_names(gcp_manifest())
+    assert derived["catalog"] == "anti_demo_gcp_20261109_test"
+    assert derived["storage_credential"] == "anti_demo_gcp_20261109_test_uc"
+    assert derived["app_service_credential"] == "anti_demo_gcp_20261109_test_app"
+    assert set(derived["external_locations"]) == set(BUCKET_PREFIXES)
+    assert derived["external_locations"]["uc_managed"] == "anti_demo_gcp_20261109_test_uc_managed"
+
+
+def test_the_secret_scope_is_named_as_the_deploy_names_it() -> None:
+    try:
+        from server.gcp_deploy import secret_scope_name as deploy_scope_name
+    except ImportError:
+        expected = "lakebase-anti-demo-gcp-20260101-0000-0000"
+    else:
+        expected = deploy_scope_name("lakebase-anti-demo", "gcp-20260101-0000-0000")
+    assert secret_scope_name("lakebase-anti-demo", "gcp-20260101-0000-0000") == expected
+
+
+def _terraform(outcomes: list[subprocess.CompletedProcess[str] | None]) -> tuple[Any, list[Any]]:
+    """A `subprocess.run` that answers `terraform init` with success and each destroy with the next
+    outcome, recording every call."""
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((args, kwargs))
+        if args[1] == "init":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        outcome = outcomes.pop(0)
+        return outcome or subprocess.CompletedProcess(args, 0, "", "")
+
+    return run, calls
+
+
+def test_the_destroy_runs_from_the_generation_with_the_password_terraform_requires(
+    tmp_path,
+) -> None:
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    generation.state.write_text("{}", encoding="utf-8")
+    generation.tfvars.write_text("{}", encoding="utf-8")
+    generation.admin_password.write_text("correct-horse-battery-staple\n", encoding="utf-8")
+    run, calls = _terraform([None])
+    assert destroy_infra(generation, run=run, sleep=lambda _s: None, echo=lambda _l: None) is True
+    (init, init_options), (destroy, destroy_options) = calls
+    assert init[:2] == ["terraform", "init"]
+    assert f"-backend-config=path={generation.state}" in init and "-reconfigure" in init
+    assert destroy[:2] == ["terraform", "destroy"]
+    assert {"-auto-approve", "-input=false", f"-var-file={generation.tfvars}"} <= set(destroy)
+    assert destroy_options["cwd"] == TERRAFORM_ROOT
+    # The ephemeral, required variable: Terraform evaluates the configuration on a destroy too.
+    assert destroy_options["env"]["TF_VAR_alloydb_password"] == "correct-horse-battery-staple"
+    assert destroy_options["env"]["TF_IN_AUTOMATION"] == "1"
+    assert "TF_VAR_alloydb_password" not in __import__("os").environ
+
+
+def test_without_a_password_file_the_destroy_still_satisfies_the_variable(tmp_path) -> None:
+    # An install that stopped before writing one: the destroy sends the value nowhere.
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    generation.state.write_text("{}", encoding="utf-8")
+    generation.tfvars.write_text("{}", encoding="utf-8")
+    run, calls = _terraform([None])
+    destroy_infra(generation, run=run, sleep=lambda _s: None, echo=lambda _l: None)
+    assert calls[1][1]["env"]["TF_VAR_alloydb_password"] == DESTROY_PASSWORD_PLACEHOLDER
+    assert 16 <= len(DESTROY_PASSWORD_PLACEHOLDER) <= 128
+
+
+def test_no_state_means_nothing_to_destroy(tmp_path) -> None:
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    run, calls = _terraform([])
+    said: list[str] = []
+    assert destroy_infra(generation, run=run, sleep=lambda _s: None, echo=said.append) is False
+    assert calls == [] and said == ["SKIP  infra/gcp: no Terraform state in the generation, "
+                                    "nothing to destroy"]
+
+
+def test_the_destroy_is_asked_again_only_for_refusals_a_second_run_gets_past(tmp_path) -> None:
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    generation.state.write_text("{}", encoding="utf-8")
+    generation.tfvars.write_text("{}", encoding="utf-8")
+    held = subprocess.CompletedProcess(
+        ["terraform"], 1, "",
+        "│ Error: Error when reading or editing Network: googleapi: Error 400: The network "
+        "resource 'projects/example-project/global/networks/n' is already being used by "
+        "'projects/example-project/global/addresses/psa', resourceInUseByAnotherResource\n")
+    run, calls = _terraform([held, None])
+    slept: list[float] = []
+    assert destroy_infra(generation, run=run, sleep=slept.append, echo=lambda _l: None) is True
+    assert slept == [gcp_uninstall.DESTROY_RETRY_SECONDS]
+    assert [args[1] for args, _ in calls] == ["init", "destroy", "destroy"]
+
+    refused = subprocess.CompletedProcess(
+        ["terraform"], 1, "", "│ Error: googleapi: Error 403: Permission denied on resource\n")
+    run, calls = _terraform([refused, None])
+    with pytest.raises(GcpSetupError, match="terraform destroy failed"):
+        destroy_infra(generation, run=run, sleep=lambda _s: None, echo=lambda _l: None)
+    assert [args[1] for args, _ in calls] == ["init", "destroy"]
+
+
+def _no_proofs() -> list[tuple[str, str, Response]]:
+    return [("GET", f"/clusters/{proof}", Response(404, None, {})) for proof in PROOFS]
+
+
+def test_copies_are_deleted_by_their_one_name_each_and_waited_for() -> None:
+    api, transport, _ = client([
+        ("GET", f"/clusters/{R2_COPY}", ok({"name": R2_COPY, "state": "READY"})),
+        ("DELETE", f"/clusters/{R2_COPY}?force=true", ok(operation("del"))),
+        ("GET", "/operations/del", ok(operation("del", done=True, response={}))),
+        ("GET", f"/clusters/{R3_COPY}", Response(404, None, {})),
+        *_no_proofs(),
+    ])
+    assert delete_copies(api, gcp_manifest(), echo=lambda _l: None) == [R2_COPY]
+    deletes = [url for method, url, _ in transport.calls if method == "DELETE"]
+    assert len(deletes) == 1 and f"{R2_COPY}?force=true" in deletes[0]
+    # Nothing is ever asked for under a name built from the source cluster, but its restore proof.
+    assert not any("-copy" in url for _, url, _ in transport.calls)
+    assert not transport.script
+
+
+def test_a_restore_proof_the_installer_never_deleted_goes_with_the_copies() -> None:
+    # An install that stopped mid-proof leaves a labeled cluster that holds the peering, and
+    # Terraform never made it: nothing else would remove it.
+    api, transport, _ = client([
+        ("GET", f"/clusters/{R2_COPY}", Response(404, None, {})),
+        ("GET", f"/clusters/{R3_COPY}", Response(404, None, {})),
+        ("GET", "/clusters/r2-src-proof", ok({"name": "r2-src-proof", "state": "READY"})),
+        ("DELETE", "/clusters/r2-src-proof?force=true", ok(operation("del-proof"))),
+        ("GET", "/operations/del-proof", ok(operation("del-proof", done=True, response={}))),
+        ("GET", "/clusters/r3-src-proof", Response(404, None, {})),
+    ])
+    assert delete_copies(api, gcp_manifest(), echo=lambda _l: None) == ["r2-src-proof"]
+    assert not transport.script
+
+
+def test_a_copy_still_being_restored_is_deleted_once_alloydb_will_queue_it() -> None:
+    # A copy whose restore or primary is still being made refuses a second operation with
+    # ABORTED, as an instance does (FINDINGS 26): nothing ran, so the delete is sent again.
+    slept: list[float] = []
+    api, transport, _ = client([
+        ("GET", f"/clusters/{R3_COPY}", Response(404, None, {})),
+        ("GET", f"/clusters/{R2_COPY}", ok({"name": R2_COPY, "state": "CREATING"})),
+        ("DELETE", f"/clusters/{R2_COPY}?force=true",
+         error(409, "ABORTED", "unable to queue the operation")),
+        ("DELETE", f"/clusters/{R2_COPY}?force=true", ok(operation("del"))),
+        ("GET", "/operations/del", ok(operation("del", done=True, response={}))),
+        *_no_proofs(),
+    ])
+    assert delete_copies(api, gcp_manifest(), echo=lambda _l: None, sleep=slept.append,
+                         clock=lambda: 0.0) == [R2_COPY]
+    assert slept == [OPERATION_QUEUE_RETRY_SECONDS] and not transport.script
+    refused, _, _ = client([
+        ("GET", f"/clusters/{R3_COPY}", Response(404, None, {})),
+        ("GET", f"/clusters/{R2_COPY}", ok({"name": R2_COPY})),
+        ("DELETE", f"/clusters/{R2_COPY}?force=true", error(403, "PERMISSION_DENIED", "denied")),
+    ])
+    with pytest.raises(GcpError, match="PERMISSION_DENIED"):
+        delete_copies(refused, gcp_manifest(), echo=lambda _l: None, sleep=slept.append,
+                      clock=lambda: 0.0)
+    assert slept == [OPERATION_QUEUE_RETRY_SECONDS]  # only a refusal to queue is sent again
+
+
+def test_a_backup_is_the_runs_by_its_label_or_by_the_name_of_one_of_its_clusters() -> None:
+    assert run_clusters(gcp_manifest()) == {"r2-src", "r3-src", *PROOFS, R2_COPY, R3_COPY}
+
+
+def _deleted(name: str) -> list[tuple[str, str, Response]]:
+    """A backup's delete, answered with an operation that one poll finds done."""
+
+    return [("DELETE", f"/backups/{name}", ok(operation(f"del-{name}"))),
+            ("GET", f"/operations/del-{name}",
+             ok(operation(f"del-{name}", done=True, response={})))]
+
+
+def test_the_runs_backups_go_newest_first_each_awaited_and_no_one_elses_is_touched() -> None:
+    listing = [
+        backup("automated-bkp-r2-old", "r2-src", "2026-11-10T06:01:12.902419897Z", run=RUN),
+        backup("contin-bkp-r2", "r2-src", "2026-11-10T17:00:37.675007520Z", kind="CONTINUOUS"),
+        backup("automated-bkp-r2-new", "r2-src", "2026-11-11T06:01:19.572318489Z", run=RUN),
+        backup("automated-bkp-r3", "r3-src", "2026-11-11T06:01:19.667214322Z", run=RUN),
+        # A copy left standing gets AlloyDB's own continuous backups, labeled with nothing.
+        backup("contin-bkp-copy", R2_COPY, "2026-11-10T23:00:37Z", kind="CONTINUOUS"),
+        # Another run's, by its label, and a stranger's, by its cluster: neither is this run's.
+        backup("automated-bkp-theirs", "theirs-r2", "2026-11-11T06:00:00Z", run="gcp-other-run"),
+        backup("contin-bkp-stranger", "someone-elses", "2026-11-11T07:00:00Z", kind="CONTINUOUS"),
+    ]
+    ours = ("contin-bkp-copy", "automated-bkp-r2-new", "automated-bkp-r3", "contin-bkp-r2",
+            "automated-bkp-r2-old")
+    api, transport, _ = client([("GET", "/backups?", ok({"backups": listing})),
+                                *(call for name in ours for call in _deleted(name))])
+    said: list[str] = []
+    assert delete_backups(api, gcp_manifest(), echo=said.append) == list(ours)
+    calls = [f"{method} {url.rsplit('/', 1)[-1]}" for method, url, _ in transport.calls]
+    # The chains side by side, each cluster's newest first, each delete waited out before the
+    # next of its cluster is sent: Google refuses one a later incremental backup still needs.
+    assert [call for call in calls if call.startswith("DELETE")] == [
+        f"DELETE {name}" for name in ours]
+    assert calls.index("GET del-automated-bkp-r2-new") < calls.index("DELETE contin-bkp-r2")
+    assert calls.index("GET del-contin-bkp-r2") < calls.index("DELETE automated-bkp-r2-old")
+    assert not transport.script  # every delete followed to its end
+    assert said == [f"DELETE AlloyDB backup {name}" for name in ours]
+
+
+def test_a_backup_already_gone_is_gone_and_one_google_keeps_is_named_while_the_rest_go() -> None:
+    needed = (f"Backup {HOME}/backups/b-kept is needed by a later backup")
+    api, transport, _ = client([
+        ("GET", "/backups?", ok({"backups": [
+            backup("b-gone", "r2-src", "2026-11-11T06:00:00Z", run=RUN),
+            backup("b-vanished", "r3-src", "2026-11-11T06:00:00Z", run=RUN),
+            backup("b-kept", "r3-src", "2026-11-10T06:00:00Z", run=RUN),
+            backup("b-refused", R2_COPY, "2026-11-10T23:00:00Z", kind="CONTINUOUS"),
+        ]})),
+        ("DELETE", "/backups/b-refused", error(400, "FAILED_PRECONDITION", "managed by a plan")),
+        ("DELETE", "/backups/b-gone", Response(404, None, {})),
+        # A delete whose operation failed, but a read finds no backup: gone all the same.
+        ("DELETE", "/backups/b-vanished", ok(operation("del-vanished"))),
+        ("GET", "/operations/del-vanished", ok(operation(
+            "del-vanished", done=True, error={"code": 5, "message": "not found"}))),
+        ("GET", "/backups/b-vanished", Response(404, None, {})),
+        ("DELETE", "/backups/b-kept", ok(operation("del-kept"))),
+        ("GET", "/operations/del-kept", ok(operation(
+            "del-kept", done=True, error={"code": 9, "message": needed}))),
+        ("GET", "/backups/b-kept", ok(backup("b-kept", "r3-src", "2026-11-10T06:00:00Z"))),
+    ])
+    said: list[str] = []
+    assert delete_backups(api, gcp_manifest(), echo=said.append) == ["b-gone", "b-vanished"]
+    warnings = [line for line in said if line.startswith("WARN")]
+    assert warnings == [
+        "WARN  AlloyDB backup b-refused was not deleted: FAILED_PRECONDITION: managed by a plan",
+        "WARN  AlloyDB backup b-kept was not deleted: 9: Backup projects/<project>/locations/"
+        "us-west1/backups/b-kept is needed by a later backup"]
+    assert not transport.script
+
+
+def test_a_backup_delete_out_of_time_and_unreadable_after_is_never_called_gone() -> None:
+    clock = [0.0]
+    api, _, _ = client([
+        ("GET", "/backups?", ok({"backups": [
+            backup("b-slow", "r2-src", "2026-11-11T06:00:00Z", run=RUN)]})),
+        ("DELETE", "/backups/b-slow", ok(operation("del-slow"))),
+        ("GET", "/operations/del-slow", ok(operation("del-slow"))),
+        ("GET", "/backups/b-slow", error(403, "PERMISSION_DENIED", "alloydb.backups.get denied")),
+    ], clock=clock)
+    api._sleep = lambda _seconds: clock.__setitem__(0, clock[0] + 600.0)
+    said: list[str] = []
+    # Nothing raised: ALL GONE counts the backup if it stands, and reads it again.
+    assert delete_backups(api, gcp_manifest(), echo=said.append) == []
+    assert said[-1] == "WARN  AlloyDB backup b-slow was still being deleted after 600s"
+
+
+def test_a_backup_delete_alloydb_refuses_to_queue_is_sent_again() -> None:
+    api, transport, _ = client([
+        ("GET", "/backups?", ok({"backups": [
+            backup("automated-bkp-1", "r2-src", "2026-11-11T06:00:00Z", run=RUN)]})),
+        ("DELETE", "/backups/automated-bkp-1", error(409, "ABORTED", "unable to queue")),
+        *_deleted("automated-bkp-1"),
+    ])
+    assert delete_backups(api, gcp_manifest(), echo=lambda _l: None) == ["automated-bkp-1"]
+    assert [method for method, _, _ in transport.calls].count("DELETE") == 2
+
+
+def test_ended_batches_are_deleted_and_one_in_flight_cancelled_seen_to_end_then_deleted() -> None:
+    # An ended batch is still a record carrying the run's labels, which ALL GONE counts.
+    listed = [batch("adr4-bout", "SUCCEEDED"), batch("adr4-settle", "CANCELLED"),
+              batch("adr4-proof", "FAILED"), batch("adr6-merge", "RUNNING"),
+              batch("adr4-parked", "CANCELLING"), batch("adr4-gone", "SUCCEEDED")]
+    api, transport, _ = client([
+        ("GET", "/batches?", ok({"batches": listed})),
+        # Cancelled through its operation; the one already cancelling is left to finish.
+        ("GET", "/batches/adr6-merge", ok(batch("adr6-merge", "RUNNING"))),
+        ("POST", "/operations/run-adr6-merge:cancel", ok({})),
+        # Each one still going is read until it has ended: Dataproc deletes only an ended batch.
+        ("GET", "/batches/adr4-parked", ok(batch("adr4-parked", "CANCELLED"))),
+        ("GET", "/batches/adr6-merge", ok(batch("adr6-merge", "CANCELLING"))),
+        ("GET", "/batches/adr6-merge", ok(batch("adr6-merge", "CANCELLED"))),
+        *(("DELETE", f"/batches/{name}", ok({}))
+          for name in ("adr4-bout", "adr4-settle", "adr4-proof", "adr6-merge", "adr4-parked")),
+        ("DELETE", "/batches/adr4-gone", Response(404, None, {})),
+    ])
+    said: list[str] = []
+    slept: list[float] = []
+    removed = remove_lanes(api, gcp_manifest(), echo=said.append, sleep=slept.append,
+                           clock=lambda: 0.0)
+    assert removed == [f"Spark batch {name}" for name in
+                       ("adr4-bout", "adr4-settle", "adr4-proof", "adr6-merge", "adr4-parked")]
+    assert [line for line in said if line.startswith("CANCEL")] == ["CANCEL Spark batch adr6-merge"]
+    assert slept == [PARK_POLL_SECONDS] and not transport.script
+    calls = [f"{method} {url.rsplit('/', 1)[-1]}" for method, url, _ in transport.calls]
+    last_read = max(index for index, call in enumerate(calls) if call == "GET adr6-merge")
+    assert last_read < min(index for index, call in enumerate(calls) if call.startswith("DELETE"))
+
+
+def test_a_lanes_proof_batch_is_found_even_when_the_lane_never_sealed() -> None:
+    # A lane's setup submits its proof before it seals; the first live install's first Round 4
+    # proof FAILED, and only a later one sealed the lane.
+    manifest = gcp_manifest()
+    assert manifest.gcp.round4 is None and manifest.gcp.round6 is None
+    api, transport, _ = client([
+        ("GET", "/batches?", ok({"batches": [batch("adr4-proof-20260101-000000", "FAILED")]})),
+        ("DELETE", "/batches/adr4-proof-20260101-000000", ok({})),
+    ])
+    assert remove_lanes(api, manifest, echo=lambda _l: None) == [
+        "Spark batch adr4-proof-20260101-000000"]
+    # By the run's label alone, in Dataproc's own filter.
+    assert f"filter=labels.anti-demo-run-id+%3D+{RUN}" in transport.calls[0][1]
+
+
+def test_a_batch_that_will_not_end_stops_the_uninstall_before_any_record_goes() -> None:
+    api, transport, _ = client([
+        ("GET", "/batches?", ok({"batches": [batch("adr6-stuck", "RUNNING"),
+                                             batch("adr4-done", "SUCCEEDED")]})),
+        ("GET", "/batches/adr6-stuck", ok(batch("adr6-stuck", "RUNNING"))),
+        ("POST", "/operations/run-adr6-stuck:cancel", ok({})),
+        *[("GET", "/batches/adr6-stuck", ok(batch("adr6-stuck", "CANCELLING")))] * 5,
+    ])
+    now = [0.0]
+    with pytest.raises(GcpSetupError, match="adr6-stuck did not end within 600s .* still billing"):
+        remove_lanes(api, gcp_manifest(), echo=lambda _l: None, clock=lambda: now[0],
+                     sleep=lambda seconds: now.__setitem__(0, now[0] + 300.0))
+    assert not [url for method, url, _ in transport.calls if method == "DELETE"]
+
+
+def test_round6s_stream_is_found_by_the_names_its_setup_gives_it_before_any_seal() -> None:
+    # `gcp_lanes_setup.ensure_round6_lane` makes the profiles and the stream before it seals.
+    manifest = gcp_manifest(gcp=gcp_section(clusters={"r2": cluster("r2-src", 2),
+                                                      "r6": cluster("r6-src", 6)}))
+    assert manifest.gcp.round6 is None
+    api, transport, _ = client([
+        ("GET", "/batches?", ok({})),
+        ("GET", "/streams/r6-src-stream", ok({"state": "RUNNING"})),
+        ("PATCH", "/streams/r6-src-stream?updateMask=state", ok(operation("pause"))),
+        ("GET", "/operations/pause", ok(operation("pause", done=True, response={}))),
+        ("GET", "/streams/r6-src-stream", ok({"state": "PAUSED"})),
+        ("DELETE", "/streams/r6-src-stream", ok(operation("del-stream"))),
+        ("GET", "/operations/del-stream", ok(operation("del-stream", done=True, response={}))),
+        ("GET", "/connectionProfiles/r6-src-source", ok({"name": "source"})),
+        ("DELETE", "/connectionProfiles/r6-src-source", ok(operation("del-source"))),
+        ("GET", "/operations/del-source", ok(operation("del-source", done=True, response={}))),
+        ("GET", "/connectionProfiles/r6-src-bucket", Response(404, None, {})),
+    ])
+    assert remove_lanes(api, manifest, echo=lambda _l: None) == [
+        "Datastream stream r6-src-stream", "Datastream connection profile r6-src-source"]
+    assert not transport.script
+
+
+def _removal_fakes(tmp_path, monkeypatch, manifest, *, projects_stand: bool) -> tuple[
+    Generation, list[str], Workspace,
+]:
+    """Fakes for a `--yes` run: the App is this installation's, the copies, the lanes, the destroy
+    and the backups are recorded, and the Lakebase projects stand or not as `projects_stand`
+    says."""
+
+    generation = _generation(tmp_path, manifest)
+    _record(generation, name="lakebase-anti-demo", created=True, client_id="app-client")
+    order: list[str] = []
+    workspace = Workspace()
+
+    def databricks(_profile: str, *args: str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        order.append(f"app {args[1]}")
+        return subprocess.CompletedProcess(
+            list(args), 0, json.dumps({"service_principal_client_id": "app-client"}), "")
+
+    def copies(_api: Any, _manifest: Any, **_kwargs: Any) -> list[str]:
+        order.append("copies")
+        return [R2_COPY]
+
+    def lanes(_api: Any, _manifest: Any, **_kwargs: Any) -> list[str]:
+        order.append("lanes")
+        return ["Spark batch adr4-example"]
+
+    def destroy(_self: Any) -> bool:
+        order.append("destroy")
+        return True
+
+    def backups(_api: Any, _manifest: Any, **_kwargs: Any) -> list[str]:
+        order.append("backups")
+        return ["automated-bkp-example"]
+
+    def project(_manifest: Any, project_id: str) -> dict[str, str] | None:
+        return {"name": project_id} if projects_stand else None
+
+    def delete_project(_manifest: Any, _profile: str, project_id: str) -> None:
+        order.append(f"project {project_id}")
+
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda **_k: workspace)
+    monkeypatch.setattr(gcp_uninstall, "gcp_client", lambda _inputs, _manifest: object())
+    monkeypatch.setattr(gcp_uninstall, "inventory", lambda _api, _scope: [])
+    monkeypatch.setattr(gcp_uninstall, "run_backups", lambda _api, _manifest: [])
+    monkeypatch.setattr(gcp_uninstall, "_databricks", databricks)
+    monkeypatch.setattr(gcp_uninstall, "delete_copies", copies)
+    monkeypatch.setattr(gcp_uninstall, "remove_lanes", lanes)
+    monkeypatch.setattr(GcpUninstall, "_destroy", destroy)
+    monkeypatch.setattr(gcp_uninstall, "delete_backups", backups)
+    monkeypatch.setattr("server.lifecycle._get_lakebase_project_or_none", project)
+    monkeypatch.setattr("server.lifecycle._delete_lakebase_project", delete_project)
+    return generation, order, workspace
+
+
+def test_an_uninstall_removes_in_dependency_order_and_archives_the_generation(
+    tmp_path, monkeypatch,
+) -> None:
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, gcp_manifest(),
+                                          projects_stand=False)
+    report = GcpUninstall(INPUTS, generation).run(yes=True)
+    # The App first (nothing may start a bout), the copies (they hold the peering), the lanes,
+    # Terraform (while the accounts its bindings name exist), the backups once no cluster stands
+    # to take another, then the Databricks side.
+    assert order == ["app get", "app delete", "copies", "lanes", "destroy", "backups"]
+    assert report.removed[:6] == ["Databricks App lakebase-anti-demo", f"AlloyDB copy {R2_COPY}",
+                                  "Spark batch adr4-example", "the per-bout leftovers",
+                                  "infra/gcp", "AlloyDB backup automated-bkp-example"]
+    assert {"the Lakebase projects", "the Unity Catalog objects"} <= set(report.removed)
+    assert report.removed[-1] == "secret scope lakebase-anti-demo-gcp-20261109-test"
+    assert report.survivors == []
+    # ALL GONE: the generation is archived, never deleted.
+    assert not generation.root.exists()
+    assert list(tmp_path.glob(".anti-demo-gcp.removed-*"))
+
+
+def test_an_install_that_stopped_before_its_seals_has_its_lakebase_projects_removed(
+    tmp_path, monkeypatch,
+) -> None:
+    # Reading the seals alone would leave all seven standing and still say ALL GONE.
+    manifest = gcp_manifest(status="provisioning", round_environments=None,
+                            coordination_environment=None)
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, manifest, projects_stand=True)
+    standing: set[str] = set()
+
+    def project(_manifest: Any, project_id: str) -> dict[str, str] | None:
+        return {"name": project_id} if project_id in standing else None
+
+    compact = INSTALLATION.replace("-", "")
+    made = [*(f"anti-demo-{compact}-r{number}" for number in range(1, 7)),
+            f"anti-demo-{compact}-coord"]
+    standing.update(made)
+    monkeypatch.setattr("server.lifecycle._get_lakebase_project_or_none", project)
+    monkeypatch.setattr("server.lifecycle._delete_lakebase_project",
+                        lambda _m, _p, project_id: (order.append(f"project {project_id}"),
+                                                    standing.discard(project_id)))
+    report = GcpUninstall(INPUTS, generation).run(yes=True)
+    assert [line.removeprefix("project ") for line in order if line.startswith("project ")] == made
+    assert report.survivors == []
+    assert list(tmp_path.glob(".anti-demo-gcp.removed-*"))
+
+
+def test_all_gone_needs_the_databricks_side_gone_too(tmp_path, monkeypatch) -> None:
+    manifest = gcp_manifest(status="provisioning", round_environments=None,
+                            coordination_environment=None)
+    generation, _, _ = _removal_fakes(tmp_path, monkeypatch, manifest, projects_stand=True)
+    with pytest.raises(GcpSetupError, match="7 resources of run .* survive: not ALL GONE"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    # Not archived: the next run finds the installation and asks again.
+    assert generation.manifest.exists()
+    assert not list(tmp_path.glob(".anti-demo-gcp.removed-*"))
+
+
+def test_a_google_leftover_blocks_all_gone_and_is_named(tmp_path, monkeypatch) -> None:
+    generation, _, _ = _removal_fakes(tmp_path, monkeypatch, gcp_manifest(), projects_stand=False)
+    survivor = Standing(R2_COPY, "alloydb.googleapis.com/Cluster", "copy name")
+    monkeypatch.setattr(gcp_uninstall, "inventory", lambda _api, _scope: [survivor])
+    monkeypatch.setattr(gcp_uninstall, "ALL_GONE_SETTLE_SECONDS", 0.0)
+    with pytest.raises(GcpSetupError, match="1 resources of run .* survive"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert generation.manifest.exists()
+
+
+def test_all_gone_lets_the_search_index_catch_up_with_a_finished_delete(monkeypatch) -> None:
+    cluster_left = Standing("r2-src", "alloydb.googleapis.com/Cluster", "run label")
+    answers = [[cluster_left], [cluster_left], []]
+    monkeypatch.setattr(gcp_uninstall, "inventory", lambda _api, _scope: answers.pop(0))
+    now = [0.0]
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    scope = InventoryScope("gcp-20260101-0000-0000", "us-west1")
+    assert gcp_uninstall.standing_after_destroy(object(), scope, sleep=sleep,  # type: ignore[arg-type]
+                                                clock=lambda: now[0]) == []
+    assert slept == [gcp_uninstall.ALL_GONE_POLL_SECONDS] * 2
+    # One that really stands is reported once the bound has passed.
+    monkeypatch.setattr(gcp_uninstall, "inventory", lambda _api, _scope: [cluster_left])
+    now[0] = 0.0
+    assert gcp_uninstall.standing_after_destroy(object(), scope, sleep=sleep,  # type: ignore[arg-type]
+                                                clock=lambda: now[0]) == [cluster_left]
+    assert now[0] >= gcp_uninstall.ALL_GONE_SETTLE_SECONDS
+
+
+def test_what_only_the_search_still_lists_counts_only_if_a_direct_read_finds_it() -> None:
+    # Cloud Asset's index lags a delete by minutes; the resource's own API is the answer.
+    gone = Standing("automated-bkp-1", BACKUP_TYPE, "run label",
+                    f"//alloydb.googleapis.com/{HOME}/backups/automated-bkp-1")
+    here = Standing("adr4-bout", "dataproc.googleapis.com/Batch", "run label",
+                    f"//dataproc.googleapis.com/{HOME}/batches/adr4-bout")
+    unread = Standing("r5-control", "secretmanager.googleapis.com/Secret", "run label",
+                      "//secretmanager.googleapis.com/projects/123456789012/secrets/r5-control")
+    # AlloyDB's own list and a read by sealed name are direct reads already: never asked again.
+    listed = Standing("r2-src", CLUSTER_TYPE, "run label", f"{HOME}/clusters/r2-src")
+    named = Standing("anti-demo-test-net", "network", "resource name")
+    api, transport, _ = client([
+        ("GET", "/backups/automated-bkp-1", Response(404, None, {})),
+        ("GET", "/batches/adr4-bout", ok({"state": "SUCCEEDED"})),
+        ("GET", "/secrets/r5-control", error(403, "PERMISSION_DENIED", "denied")),
+    ])
+    # A read that fails is never taken for gone.
+    assert still_standing(api, [gone, here, unread, listed, named]) == [here, unread, listed, named]
+    assert len(transport.calls) == 3
+
+
+def test_all_gone_waits_on_no_index_once_the_deletes_have_finished(monkeypatch) -> None:
+    gone = Standing("automated-bkp-1", BACKUP_TYPE, "run label",
+                    f"//alloydb.googleapis.com/{HOME}/backups/automated-bkp-1")
+    monkeypatch.setattr(gcp_uninstall, "inventory", lambda _api, _scope: [gone])
+    api, _, _ = client([("GET", "/backups/automated-bkp-1", Response(404, None, {}))])
+    now = [0.0]
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    assert gcp_uninstall.standing_after_destroy(api, InventoryScope(RUN, REGION), sleep=sleep,
+                                                clock=lambda: now[0]) == []
+    assert slept == []
+
+
+def test_an_app_whose_create_never_confirmed_is_removed_only_on_the_installers_proof(
+    tmp_path, monkeypatch,
+) -> None:
+    manifest = gcp_manifest()
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    _record(generation, name="lakebase-anti-demo", creation_pending=True)
+    live = {"name": "lakebase-anti-demo", "service_principal_client_id": "app-client"}
+    monkeypatch.setattr(gcp_uninstall, "_databricks", lambda _profile, *args, **_k: (
+        subprocess.CompletedProcess(list(args), 0, json.dumps(live), "")))
+    uninstall = GcpUninstall(INPUTS, generation)
+    # The proof is the installer's (`gcp_lifecycle.app_made_by_installation`); without it the App
+    # is left alone, never guessed to be ours.
+    monkeypatch.delattr(gcp_uninstall.gcp_lifecycle, "app_made_by_installation", raising=False)
+    assert uninstall._app(manifest) is None
+    monkeypatch.setattr(gcp_uninstall.gcp_lifecycle, "app_made_by_installation",
+                        lambda _live, _manifest: True, raising=False)
+    assert uninstall._app(manifest) == ("lakebase-anti-demo", "app-client")
+    monkeypatch.setattr(gcp_uninstall.gcp_lifecycle, "app_made_by_installation",
+                        lambda _live, _manifest: False, raising=False)
+    assert uninstall._app(manifest) is None
+    # A confirmed record needs no proof.
+    _record(generation, name="lakebase-anti-demo", created=True, client_id="app-client")
+    assert uninstall._app(manifest) == ("lakebase-anti-demo", "app-client")
+
+
+# --- An installation with no manifest -------------------------------------------------------------
+#
+# The installer writes the manifest only once its first apply has finished. A run that stopped
+# before (a zone out of a machine type, a quota) has a provision record, the two Unity Catalog
+# credentials, Terraform's variables and, once the apply began, Terraform's state.
+
+#: The placeholder run of an install that stopped before its manifest was written, and what it
+#: made in the workspace before its apply: the two credentials named for it.
+STOPPED_RUN = "gcp-20260101-0000-abcd"
+STORAGE_CREDENTIAL = "anti_demo_gcp_20260101_0000_abcd_uc"
+SERVICE_CREDENTIAL = "anti_demo_gcp_20260101_0000_abcd_app"
+#: The Databricks-generated accounts behind those credentials, as Terraform's variables hold them.
+STORAGE_ACCOUNT = "db-uc-storage@uc-example.iam.gserviceaccount.com"
+APP_ACCOUNT = "db-uc-app@uc-example.iam.gserviceaccount.com"
+#: What Terraform 1.12 made of infra/gcp/locals.tf for STOPPED_RUN and INSTALLATION (`terraform
+#: console` over a copy of the file, 2026-11-11): the Python mirror is held to these, never to
+#: itself.
+TERRAFORM_INSTALLATION_NAME = "lakebase-ant-gcp-2026-ibd270528a0be09bbf958-app"
+TERRAFORM_IDENTITY_SLUG = "i3de3dbd5e08c746b1b67"
+TERRAFORM_CLUSTERS = {
+    "r2": "lakebase-ant-gcp-2026-i0d091892236a4527d562-r2",
+    "r3": "lakebase-ant-gcp-2026-id2c286c7dd7090179242-r3",
+    "r4": "lakebase-ant-gcp-2026-i9de02ba9728a9b55be50-r4",
+    "r5": "lakebase-ant-gcp-2026-ib3beef6697cc1d6dce31-r5",
+    "r6": "lakebase-ant-gcp-2026-i0ccb91ef60b60827c0f9-r6",
+}
+RUNNER_ACCOUNT = f"{TERRAFORM_IDENTITY_SLUG}-runner@{PROJECT}.iam.gserviceaccount.com"
+SPARK_ACCOUNT = f"{TERRAFORM_IDENTITY_SLUG}-spark@{PROJECT}.iam.gserviceaccount.com"
+STOPPED_INPUTS = GcpInputs(databricks_profile="anti-demo-gcp-test", project_id=PROJECT, owner="",
+                           operator_cidr="")
+#: The env file `./antidemo` would read, absent unless a test writes it.
+ENV_FILE = "stopped.env"
+#: The real backup deletion, which the fakes record and then call.
+DELETE_LISTED_BACKUPS = gcp_uninstall.delete_listed_backups
+
+
+def _stopped_record() -> ProvisionRecord:
+    return new_provision_record(
+        INPUTS, databricks_user="operator@example.com", principal="operator@example.com",
+        region=REGION, egress=(("198.51.100.0/24",), 1_790_000_000), run_id=STOPPED_RUN,
+        installation_id=INSTALLATION, now=datetime(2026, 1, 1, tzinfo=UTC))
+
+
+def _stopped(tmp_path: Path, *, variables: bool = True,
+             state: dict[str, Any] | None = None) -> Generation:
+    """A generation whose install stopped before its manifest was written: its password and its
+    provision record, Terraform's variables unless `variables` is False, and `state` as
+    Terraform's state."""
+
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    generation.admin_password.write_text("correct-horse-battery-staple\n", encoding="utf-8")
+    record = _stopped_record()
+    record.write(generation.provision_record)
+    if variables:
+        generation.tfvars.write_text(json.dumps(terraform_vars(
+            record, INPUTS, storage_credential_service_account=STORAGE_ACCOUNT,
+            service_credential_service_account=APP_ACCOUNT)), encoding="utf-8")
+    if state is not None:
+        generation.state.write_text(json.dumps(state), encoding="utf-8")
+    return generation
+
+
+def _resource(kind: str, *attributes: dict[str, Any], mode: str = "managed") -> dict[str, Any]:
+    return {"mode": mode, "type": kind, "name": "installation",
+            "instances": [{"attributes": values} for values in attributes]}
+
+
+def _first_apply_state(*extra: dict[str, Any]) -> dict[str, Any]:
+    """Terraform's state as a first apply that stopped part way leaves it: the network, the
+    runner's account and Round 2's cluster made (and a data source, which is no resource)."""
+
+    return {"version": 4, "resources": [
+        _resource("google_compute_network", {"name": TERRAFORM_INSTALLATION_NAME}),
+        _resource("google_service_account", {"email": RUNNER_ACCOUNT}),
+        _resource("google_alloydb_cluster", {"cluster_id": TERRAFORM_CLUSTERS["r2"]}),
+        _resource("google_project", {"name": "example"}, mode="data"),
+        *extra,
+    ]}
+
+
+class StoppedWorkspace:
+    """A workspace holding what a stopped provision makes there: the run's credentials named in
+    `standing`, each there until deleted. Everything else reads absent."""
+
+    def __init__(self, order: list[str], *standing: str) -> None:
+        self.standing = set(standing)
+
+        def get(name: str) -> dict[str, str]:
+            if name not in self.standing:
+                raise Missing("does not exist")
+            return {"name": name}
+
+        def delete(name: str, **options: Any) -> None:
+            assert options == {"force": True}
+            order.append(f"delete {name}")
+            self.standing.discard(name)
+
+        self.storage_credentials = SimpleNamespace(get=get, delete=delete)
+        self.credentials = SimpleNamespace(get_credential=get, delete_credential=delete)
+        self.catalogs = SimpleNamespace(get=_absent)
+        self.external_locations = SimpleNamespace(get=_absent)
+        self.secrets = SimpleNamespace(list_secrets=_absent)
+
+
+def _unsealed_fakes(
+    monkeypatch, api: Any, workspace: Any, order: list[str], *,
+    standing: tuple[Standing, ...] = (), destroy: Any = None,
+) -> list[InventoryScope]:
+    """Fakes for a removal from a provision record: the operator signs in as the record's user, no
+    Lakebase project of the run stands, the inventory answers `standing` until the destroy and
+    nothing after, and `destroy` (by default a recorded success) stands for Terraform. Returns
+    each scope the inventory was asked about."""
+
+    scopes: list[InventoryScope] = []
+    destroyed = [False]
+
+    def listing(_api: Any, scope: InventoryScope) -> list[Standing]:
+        scopes.append(scope)
+        return [] if destroyed[0] else list(standing)
+
+    def recorded_destroy(self: GcpUninstall) -> bool:
+        order.append("destroy")
+        result = destroy(self) if destroy is not None else True
+        destroyed[0] = True
+        return result
+
+    def backups(*args: Any, **kwargs: Any) -> list[str]:
+        order.append("backups")
+        return DELETE_LISTED_BACKUPS(*args, **kwargs)
+
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda **_k: workspace)
+    monkeypatch.setattr(gcp_lifecycle, "gcp_client", lambda _inputs: api)
+    monkeypatch.setattr("server.lifecycle._verify_databricks_identity",
+                        lambda _profile: "operator@example.com")
+    monkeypatch.setattr("server.lifecycle._get_lakebase_project_or_none",
+                        lambda _identity, project_id, profile=None: None)
+    monkeypatch.setattr(gcp_uninstall, "inventory", listing)
+    monkeypatch.setattr(gcp_uninstall, "delete_listed_backups", backups)
+    monkeypatch.setattr(GcpUninstall, "_destroy", recorded_destroy)
+    return scopes
+
+
+def _no_backups() -> tuple[str, str, Response]:
+    return ("GET", "/backups?", ok({}))
+
+
+def test_an_install_stopped_in_its_first_apply_is_destroyed_from_its_generation_and_proved_gone(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    # Without this, `gcp-cleanup` said "No owned demo manifest exists" here, and the installer's
+    # own zone remedy (remove the installation and install again) could not be followed.
+    generation = _stopped(tmp_path, state=_first_apply_state())
+    order: list[str] = []
+    workspace = StoppedWorkspace(order, STORAGE_CREDENTIAL, SERVICE_CREDENTIAL)
+    listing = ok({"backups": [
+        # Round 2's cluster stood until its first backups: a continuous one carries no label.
+        backup("contin-bkp-r2", TERRAFORM_CLUSTERS["r2"], "2026-01-01T03:00:00Z",
+               kind="CONTINUOUS"),
+        backup("contin-bkp-theirs", "someone-elses", "2026-01-01T03:00:00Z", kind="CONTINUOUS"),
+    ]})
+    api, transport, _ = client([("GET", "/backups?", listing), ("GET", "/backups?", listing),
+                                *_deleted("contin-bkp-r2")])
+    run, calls = _terraform([None])
+    scopes = _unsealed_fakes(
+        monkeypatch, api, workspace, order,
+        standing=(Standing(TERRAFORM_CLUSTERS["r2"], CLUSTER_TYPE, "run label"),),
+        destroy=lambda self: destroy_infra(self.generation, run=run, sleep=lambda _s: None,
+                                           echo=lambda _l: None))
+    report = GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
+
+    assert report.found == [
+        "infra/gcp's Terraform state: 3 resources",
+        f"storage credential {STORAGE_CREDENTIAL}", f"service credential {SERVICE_CREDENTIAL}",
+        f"GCP {CLUSTER_TYPE} {TERRAFORM_CLUSTERS['r2']}",
+        f"GCP {BACKUP_TYPE} contin-bkp-r2",
+    ]
+    # Terraform first, while the accounts its bindings name exist; the backups once no cluster
+    # stands to take another; the credentials last.
+    assert order == ["destroy", "backups", f"delete {SERVICE_CREDENTIAL}",
+                     f"delete {STORAGE_CREDENTIAL}"]
+    assert report.removed == ["infra/gcp", "AlloyDB backup contin-bkp-r2",
+                              f"service credential {SERVICE_CREDENTIAL}",
+                              f"storage credential {STORAGE_CREDENTIAL}"]
+    # The destroy the sealed path uses: the generation's own state, variables and password.
+    (init, _), (destroy, options) = calls
+    assert f"-backend-config=path={generation.state}" in init
+    assert destroy[:2] == ["terraform", "destroy"] and f"-var-file={generation.tfvars}" in destroy
+    assert options["env"]["TF_VAR_alloydb_password"] == "correct-horse-battery-staple"
+    # ALL GONE over the scope read before the destroy: the run's label, what infra/gcp names from
+    # the record, what the state named, and the four accounts' IAM bindings.
+    assert len(scopes) == 2 and scopes[0] is scopes[1]
+    scope = scopes[0]
+    assert (scope.run_id, scope.region) == (STOPPED_RUN, REGION)
+    assert {("network", TERRAFORM_INSTALLATION_NAME), ("bucket", TERRAFORM_INSTALLATION_NAME),
+            ("service_account", RUNNER_ACCOUNT), ("service_account", SPARK_ACCOUNT)} <= {
+        (item.kind, item.name) for item in scope.named}
+    assert set(scope.members) == {f"serviceAccount:{account}" for account in (
+        RUNNER_ACCOUNT, SPARK_ACCOUNT, APP_ACCOUNT, STORAGE_ACCOUNT)}
+    assert report.survivors == [] and not transport.script
+    # Archived, never deleted, as a sealed installation's generation is.
+    assert not generation.root.exists()
+    (archive,) = tmp_path.glob(".anti-demo-gcp.removed-*")
+    assert (archive / "provision.json").exists() and (archive / "terraform.tfstate").exists()
+    assert f"ALL GONE: run {STOPPED_RUN}." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("standing", [
+    (STORAGE_CREDENTIAL, SERVICE_CREDENTIAL),
+    # One the run made, and one an earlier removal already deleted: absent is fine.
+    (STORAGE_CREDENTIAL,),
+    (),
+])
+def test_with_no_state_only_the_credentials_are_removed_and_one_already_gone_is_skipped(
+    tmp_path, monkeypatch, standing,
+) -> None:
+    # The install stopped after making the two credentials and before Terraform recorded anything.
+    generation = _stopped(tmp_path, variables=False)
+    order: list[str] = []
+    workspace = StoppedWorkspace(order, *standing)
+    api, transport, _ = client([_no_backups(), _no_backups()])
+
+    def no_terraform(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("no state: Terraform has nothing to destroy")
+
+    _unsealed_fakes(monkeypatch, api, workspace, order, destroy=lambda self: destroy_infra(
+        self.generation, run=no_terraform, sleep=lambda _s: None, echo=lambda _l: None))
+    report = GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
+    deleted = [name for name in (SERVICE_CREDENTIAL, STORAGE_CREDENTIAL) if name in standing]
+    assert order == ["destroy", "backups", *(f"delete {name}" for name in deleted)]
+    assert "infra/gcp" not in report.removed and not workspace.standing
+    assert report.survivors == [] and not transport.script
+    assert list(tmp_path.glob(".anti-demo-gcp.removed-*")) and not generation.root.exists()
+
+
+def test_a_destroy_that_fails_stops_the_removal_and_keeps_the_generation_for_a_rerun(
+    tmp_path, monkeypatch,
+) -> None:
+    generation = _stopped(tmp_path, state=_first_apply_state())
+    order: list[str] = []
+    workspace = StoppedWorkspace(order, STORAGE_CREDENTIAL, SERVICE_CREDENTIAL)
+    refused = subprocess.CompletedProcess(
+        ["terraform"], 1, "", "│ Error: googleapi: Error 403: Permission denied on resource\n")
+    run, _ = _terraform([refused])
+    api, _, _ = client([_no_backups()])
+    _unsealed_fakes(monkeypatch, api, workspace, order, destroy=lambda self: destroy_infra(
+        self.generation, run=run, sleep=lambda _s: None, echo=lambda _l: None))
+    with pytest.raises(GcpSetupError, match="terraform destroy failed"):
+        GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
+    # Nothing after the destroy ran: the credentials Terraform's bindings name are kept, and so is
+    # every file a rerun of the removal, or of the install, reads.
+    assert order == ["destroy"]
+    assert workspace.standing == {STORAGE_CREDENTIAL, SERVICE_CREDENTIAL}
+    assert all(path.exists() for path in (generation.provision_record, generation.tfvars,
+                                          generation.state, generation.admin_password))
+    assert not list(tmp_path.glob(".anti-demo-gcp.removed-*"))
+
+    # Run again once Google lets the destroy through: it picks up where it stopped.
+    api, _, _ = client([_no_backups(), _no_backups()])
+    _unsealed_fakes(monkeypatch, api, workspace, order)
+    GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
+    assert list(tmp_path.glob(".anti-demo-gcp.removed-*"))
+
+
+@pytest.mark.parametrize("state", [_first_apply_state(), None], ids=["state", "no state"])
+def test_a_dry_run_with_no_manifest_lists_what_it_found_and_removes_nothing(
+    tmp_path, monkeypatch, capsys, state,
+) -> None:
+    generation = _stopped(tmp_path, state=state)
+    before = sorted(path.name for path in generation.root.iterdir())
+    order: list[str] = []
+    workspace = StoppedWorkspace(order, STORAGE_CREDENTIAL, SERVICE_CREDENTIAL)
+    api, transport, _ = client([_no_backups()])
+    _unsealed_fakes(monkeypatch, api, workspace, order)
+    report = GcpUninstall(STOPPED_INPUTS, generation).run(yes=False)
+    assert report.found == [
+        *(["infra/gcp's Terraform state: 3 resources"] if state else []),
+        f"storage credential {STORAGE_CREDENTIAL}", f"service credential {SERVICE_CREDENTIAL}"]
+    assert report.removed == [] and order == []
+    assert [method for method, _, _ in transport.calls] == ["GET"]  # the backups' one read
+    assert sorted(path.name for path in generation.root.iterdir()) == before
+    out = capsys.readouterr().out
+    assert f"FOUND storage credential {STORAGE_CREDENTIAL}" in out
+    assert "DRY RUN: nothing was removed." in out
+
+
+def test_with_neither_a_manifest_nor_a_record_there_is_nothing_to_remove(
+    tmp_path, capsys,
+) -> None:
+    # Only the password: the install stopped in its preflight, before it named its run.
+    generation = Generation(tmp_path / ".anti-demo-gcp")
+    generation.ensure()
+    generation.admin_password.write_text("correct-horse-battery-staple\n", encoding="utf-8")
+    for yes in (False, True):
+        report = GcpUninstall(STOPPED_INPUTS, generation).run(yes=yes)
+        assert (report.found, report.removed) == ([], [])
+    assert [path.name for path in generation.root.iterdir()] == ["admin-password"]
+    assert "NOTHING TO REMOVE" in capsys.readouterr().out
+
+
+def test_a_run_with_no_manifest_that_went_past_its_first_apply_is_refused_before_any_removal(
+    tmp_path, monkeypatch,
+) -> None:
+    # A Lakebase project of the run means its manifest was lost, not left unwritten: only the
+    # manifest seals what the later stages made, and removing Google's half alone would orphan
+    # Databricks'.
+    generation = _stopped(tmp_path, state=_first_apply_state())
+    order: list[str] = []
+    workspace = StoppedWorkspace(order, STORAGE_CREDENTIAL, SERVICE_CREDENTIAL)
+    project = f"anti-demo-{INSTALLATION.replace('-', '')}-r1"
+    for yes in (False, True):
+        api, _, _ = client([_no_backups()])
+        _unsealed_fakes(monkeypatch, api, workspace, order)
+        monkeypatch.setattr("server.lifecycle._get_lakebase_project_or_none",
+                            lambda _identity, project_id, profile=None: (
+                                {"name": project_id} if project_id == project else None))
+        with pytest.raises(GcpSetupError, match=f"Lakebase project {project} is made only once a "
+                                                "manifest exists.*put it back at"):
+            GcpUninstall(STOPPED_INPUTS, generation).run(yes=yes)
+    assert order == [] and workspace.standing == {STORAGE_CREDENTIAL, SERVICE_CREDENTIAL}
+    # So is a generation holding a file the installer writes only once its manifest exists.
+    generation.app_record.write_text(json.dumps({"name": "lakebase-anti-demo"}), encoding="utf-8")
+    api, _, _ = client([_no_backups()])
+    _unsealed_fakes(monkeypatch, api, workspace, order)
+    with pytest.raises(GcpSetupError, match="the App's record app.json is made only once"):
+        GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
+    assert order == [] and generation.root.exists()
+
+
+def test_a_removal_with_no_manifest_runs_as_the_databricks_user_its_record_sealed(
+    tmp_path, monkeypatch,
+) -> None:
+    # The profile is read from outside the generation, so it is held to the record, as every
+    # resumed install is: a profile signed in as someone else is refused before any read.
+    generation = _stopped(tmp_path, state=_first_apply_state())
+    order: list[str] = []
+    api, transport, _ = client([])
+    _unsealed_fakes(monkeypatch, api, StoppedWorkspace(order), order)
+    monkeypatch.setattr("server.lifecycle._verify_databricks_identity",
+                        lambda _profile: "someone@example.com")
+    with pytest.raises(GcpSetupError, match="set up by operator@example.com, not "
+                                            "someone@example.com: set DATABRICKS_PROFILE"):
+        GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
+    assert order == [] and transport.calls == []
+
+
+def test_terraforms_state_without_its_variables_is_refused_before_anything_is_read(
+    tmp_path, monkeypatch,
+) -> None:
+    # The installer writes the variables before the apply, so a state without them was edited by
+    # hand; a destroy could not evaluate infra/gcp, and the removal must not get half way.
+    generation = _stopped(tmp_path, variables=False, state=_first_apply_state())
+    order: list[str] = []
+    api, transport, _ = client([])
+    _unsealed_fakes(monkeypatch, api, StoppedWorkspace(order), order)
+    with pytest.raises(GcpSetupError, match="state is in .* but its variables "
+                                            r"\(terraform.tfvars.json\) are not"):
+        GcpUninstall(STOPPED_INPUTS, generation).run(yes=False)
+    assert order == [] and transport.calls == []
+
+
+@pytest.mark.parametrize("written", ["", '{"version": 4, "resour', "[]"],
+                         ids=["empty", "cut short", "not a state"])
+@pytest.mark.parametrize("file", ["terraform.tfstate", "terraform.tfstate.backup"])
+def test_a_state_an_apply_left_unreadable_is_named_before_anything_is_read(
+    tmp_path, monkeypatch, file, written,
+) -> None:
+    # An apply killed while it wrote its state can leave the file cut short. The removal names the
+    # file rather than stopping on a JSON error, or worse, half way.
+    generation = _stopped(tmp_path, state=_first_apply_state())
+    (generation.root / file).write_text(written, encoding="utf-8")
+    order: list[str] = []
+    api, transport, _ = client([])
+    _unsealed_fakes(monkeypatch, api, StoppedWorkspace(order, STORAGE_CREDENTIAL), order)
+    with pytest.raises(GcpSetupError, match=f"Terraform's state .*{re.escape(file)} can't be "
+                                            "read .* Nothing was removed"):
+        GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
+    assert order == [] and transport.calls == [] and generation.root.exists()
+
+
+def test_the_names_a_stopped_run_is_found_by_are_the_ones_terraform_gives_it() -> None:
+    assert infra_cluster_names(STOPPED_RUN, INSTALLATION) == TERRAFORM_CLUSTERS
+    assert infra_named_resources(STOPPED_RUN, INSTALLATION, project=PROJECT, region=REGION) == (
+        NamedResource("network", TERRAFORM_INSTALLATION_NAME),
+        NamedResource("subnetwork", f"{TERRAFORM_INSTALLATION_NAME}-subnet", REGION),
+        NamedResource("global_address", f"{TERRAFORM_INSTALLATION_NAME}-psa"),
+        NamedResource("firewall", f"{TERRAFORM_INSTALLATION_NAME}-internal"),
+        NamedResource("router", f"{TERRAFORM_INSTALLATION_NAME}-router", REGION),
+        NamedResource("address", f"{TERRAFORM_INSTALLATION_NAME}-nat", REGION),
+        NamedResource("bucket", TERRAFORM_INSTALLATION_NAME),
+        NamedResource("service_account", RUNNER_ACCOUNT),
+        NamedResource("service_account", SPARK_ACCOUNT),
+    )
+    # The prefix the installer never sets, and every round locals.tf names a cluster for.
+    variables = _terraform_text("variables.tf")
+    prefix = re.search(r'variable "name_prefix" \{.*?default = "([^"]+)"', variables)
+    assert prefix is not None and prefix.group(1) == INFRA_NAME_PREFIX
+    assert 'all_round_keys = toset(["r2", "r3", "r4", "r5", "r6"])' in _terraform_text("locals.tf")
+    assert set(TERRAFORM_CLUSTERS) == set(INFRA_ROUND_KEYS)
+
+
+def _terraform_text(name: str) -> str:
+    """One of infra/gcp's files with its whitespace collapsed, so `terraform fmt`'s alignment
+    never reads as a change."""
+
+    return " ".join((TERRAFORM_ROOT / name).read_text(encoding="utf-8").split())
+
+
+@pytest.mark.parametrize(("file", "expressions"), [
+    ("locals.tf", (
+        'stable_id_base = var.installation_id != null ? var.installation_id : var.run_id',
+        'round => "i${substr(sha256("${trimspace(local.stable_id_base)}:${round}"), 0, 20)}'
+        '-${round}"',
+        'app_slug = "i${substr(sha256("${trimspace(local.stable_id_base)}:app"), 0, 20)}-app"',
+        'identity_slug = "i${substr(sha256("${trimspace(local.stable_id_base)}:identity"), 0, '
+        '20)}"',
+        'name_stem = "${substr(var.name_prefix, 0, 12)}-${substr(var.run_id, 0, 8)}"',
+        'round => "${local.name_stem}-${slug}"',
+        'installation_name = "${local.name_stem}-${local.app_slug}"',
+        'runner_service_account_id = "${local.identity_slug}-runner"',
+        'spark_service_account_id = "${local.identity_slug}-spark"')),
+    ("network.tf", (
+        "name = local.installation_name", 'name = "${local.installation_name}-subnet"',
+        'name = "${local.installation_name}-psa"', 'name = "${local.installation_name}-internal"',
+        'name = "${local.installation_name}-nat"', 'name = "${local.installation_name}-router"')),
+    ("storage.tf", ("name = local.installation_name",)),
+    ("identity.tf", ("account_id = local.runner_service_account_id",
+                     "account_id = local.spark_service_account_id")),
+    ("alloydb.tf", ("cluster_id = local.v7_round_resource_names[each.key]",)),
+])
+def test_the_name_mirror_still_matches_infra_gcps_own_expressions(file, expressions) -> None:
+    # The mirror finds what a stopped run left without its outputs. If infra/gcp names a resource
+    # another way, this fails before a removal looks in the wrong place: update the mirror and the
+    # Terraform-evaluated names above together.
+    text = _terraform_text(file)
+    assert [expression for expression in expressions if expression not in text] == []
+
+
+def test_the_scope_and_the_backups_also_take_what_terraforms_state_names(tmp_path) -> None:
+    # Names a state holds are asked for even where they part from the mirror, from the state and
+    # from the copy Terraform keeps beside it, which still names what a destroy removed.
+    renamed = _resource("google_alloydb_cluster", {"cluster_id": "renamed-by-hand-r3"})
+    firewall = _resource("google_compute_firewall", {"name": "added-by-hand-fw"})
+    generation = _stopped(tmp_path, state=_first_apply_state(renamed))
+    (generation.root / "terraform.tfstate.backup").write_text(
+        json.dumps({"version": 4, "resources": [firewall]}), encoding="utf-8")
+    record = ProvisionRecord.read(generation.provision_record)
+    scope = unsealed_scope(record, generation, PROJECT)
+    assert NamedResource("firewall", "added-by-hand-fw") in scope.named
+    assert unsealed_clusters(record, generation) == {*TERRAFORM_CLUSTERS.values(),
+                                                     "renamed-by-hand-r3"}
+
+
+def _env_file(tmp_path: Path, text: str) -> dict[str, str]:
+    path = tmp_path / ENV_FILE
+    path.write_text(text, encoding="utf-8")
+    return {"ANTI_DEMO_ENV_FILE": str(path)}
+
+
+def test_with_no_manifest_the_settings_come_from_the_generation_then_where_the_installer_got_them(
+    tmp_path,
+) -> None:
+    generation = _stopped(tmp_path)
+    # The project is Terraform's own, where its state is, whatever is exported since.
+    environ = {**_env_file(tmp_path, 'export DATABRICKS_PROFILE="anti-demo-gcp-test"\n'
+                                     "GCP_PROJECT=another-project  # moved since\n"),
+               "GCP_PROJECT": "exported-project", "DATABRICKS_PROFILE": "exported-profile"}
+    inputs = inputs_from_provision_record(generation, environ)
+    assert inputs.project_id == PROJECT
+    # The profile is the env file's: bootstrap.sh sources it over the shell for the installer.
+    assert inputs.databricks_profile == "anti-demo-gcp-test"
+    assert (inputs.zone, inputs.app_name) == (f"{REGION}-b", "lakebase-anti-demo")
+    # Before Terraform's variables, the project is the env file's, then the environment's.
+    generation.tfvars.unlink()
+    assert inputs_from_provision_record(generation, environ).project_id == "another-project"
+    exported = {**_env_file(tmp_path, "# GCP_PROJECT=commented-out\nDATABRICKS_PROFILE=\n"),
+                "GCP_PROJECT": "exported-project", "DATABRICKS_PROFILE": "exported-profile"}
+    filled = inputs_from_provision_record(generation, exported)
+    assert (filled.project_id, filled.databricks_profile) == ("exported-project",
+                                                              "exported-profile")
+
+
+def test_with_no_manifest_a_setting_in_neither_place_is_named_and_nothing_is_read(tmp_path) -> None:
+    generation = _stopped(tmp_path, variables=False)
+    environ = {"ANTI_DEMO_ENV_FILE": str(tmp_path / "absent.env")}
+    with pytest.raises(GcpSetupError, match="holds DATABRICKS_PROFILE and GCP_PROJECT, which the "
+                                            "manifest would have sealed: set them in"):
+        inputs_from_provision_record(generation, environ)
+    with pytest.raises(GcpSetupError, match="holds DATABRICKS_PROFILE, which"):
+        inputs_from_provision_record(generation, {**environ, "GCP_PROJECT": PROJECT})
+    # A value the shell would expand is never read as its letters.
+    shell = _env_file(tmp_path, "DATABRICKS_PROFILE=${PROFILE:-anti-demo}\n")
+    with pytest.raises(GcpSetupError, match="DATABRICKS_PROFILE in .* is a shell expression"):
+        inputs_from_provision_record(generation, {**shell, "GCP_PROJECT": PROJECT})
+    quoted = _env_file(tmp_path, "DATABRICKS_PROFILE='anti-demo $literal'\n")
+    assert inputs_from_provision_record(generation, {**quoted, "GCP_PROJECT": PROJECT}
+                                        ).databricks_profile == "anti-demo $literal"
+
+
+def _cleanup(monkeypatch, generation_root: Path, *, yes: bool = True) -> int:
+    """`./antidemo gcp-cleanup` against a generation at `generation_root`."""
+
+    monkeypatch.setattr(gcp_lifecycle, "GENERATION", generation_root)
+    monkeypatch.setattr("sys.argv", ["antidemo", "gcp-cleanup", *(["--yes"] if yes else [])])
+    return cli_module.main()
+
+
+def test_the_command_says_there_is_nothing_to_remove_and_makes_no_generation(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    root = tmp_path / ".anti-demo-gcp"
+    assert _cleanup(monkeypatch, root) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("NOTHING TO REMOVE: there is no GCP installation here")
+    assert not root.exists()  # the generation's lock would have made it
+    # Only the password: a preflight that stopped. Left as it is, nothing archived.
+    root.mkdir()
+    (root / "admin-password").write_text("correct-horse-battery-staple\n", encoding="utf-8")
+    assert _cleanup(monkeypatch, root, yes=False) == 0
+    assert "holds no manifest and no provision record" in capsys.readouterr().out
+    assert [path.name for path in root.iterdir()] == ["admin-password"]
+    assert not list(tmp_path.glob(".anti-demo-gcp.removed-*"))
+
+
+def test_the_command_removes_a_stopped_run_with_the_settings_launched_from_its_folder(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    # `./antidemo` carries no installation setting out of .env.bootstrap, and nothing in the
+    # generation holds the profile: launched from the installation's folder, the command reads it.
+    generation = _stopped(tmp_path, variables=False)
+    for name in ("DATABRICKS_PROFILE", "GCP_PROJECT", "DATABRICKS_APP_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    env = _env_file(tmp_path, f"DATABRICKS_PROFILE=anti-demo-gcp-test\nGCP_PROJECT={PROJECT}\n")
+    monkeypatch.setenv("ANTI_DEMO_ENV_FILE", env["ANTI_DEMO_ENV_FILE"])
+    seen: list[tuple[GcpInputs, bool, bool]] = []
+
+    def removal(self: GcpUninstall, *, yes: bool) -> gcp_uninstall.Removal:
+        seen.append((self.inputs, yes,
+                     lock_is_held(generation_lock_path(self.generation.manifest))))
+        return gcp_uninstall.Removal()
+
+    monkeypatch.setattr(GcpUninstall, "run", removal)
+    assert _cleanup(monkeypatch, generation.root) == 0
+    ((inputs, yes, locked),) = seen
+    assert (inputs.databricks_profile, inputs.project_id, yes, locked) == (
+        "anti-demo-gcp-test", PROJECT, True, True)
+    assert f"from {env['ANTI_DEMO_ENV_FILE']}" in capsys.readouterr().out
+    assert not lock_is_held(generation_lock_path(generation.manifest))
+
+    # Neither the file nor the environment naming the profile: the command names it and stops.
+    _env_file(tmp_path, f"GCP_PROJECT={PROJECT}\n")
+    seen.clear()
+    assert _cleanup(monkeypatch, generation.root) == 1
+    assert seen == []
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR run gcp-20260101-0000-abcd has no manifest")
+    assert "holds DATABRICKS_PROFILE" in err

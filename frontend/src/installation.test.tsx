@@ -307,6 +307,34 @@ describe('the deployed app, read by its own operator', () => {
     expect(screen.getByText(/RECOVERY CANNOT RUN HERE/)).toBeInTheDocument()
   })
 
+  it('gives the GCP edition’s operator its own cloud’s diagnosis', async () => {
+    // The first deployed GCP App's banner (2026-11-10) folded an AWS remedy: no aws binary,
+    // and './antidemo setup'. The server now words its refusal for the installation's cloud,
+    // and this screen keeps both halves in that cloud's words.
+    const user = userEvent.setup()
+    stubApi(deployedOperator({
+      cloud: 'gcp',
+      reason: 'the project could not be read (GcpError: PERMISSION_DENIED)',
+      recovery: {
+        ...deployedOperator().recovery,
+        refusal:
+          'RECOVERY CANNOT RUN HERE. This is the deployed Databricks App, and its '
+          + 'inability to re-create anything is physical rather than a policy: it has no '
+          + 'Terraform state, no terraform, gcloud or databricks binaries, and no manifest '
+          + "path at all. Run './antidemo gcp-setup' from a checkout on the operator's machine.",
+      },
+    }))
+    render(<InstallationBanner />)
+
+    const lede = await screen.findByText(/could not read the Google Cloud project/)
+    expect(lede.textContent).not.toMatch(/\b(AWS|Azure)\b/)
+    await user.click(screen.getByText('Show the operator diagnosis'))
+    const diagnosis = screen.getByText(/RECOVERY CANNOT RUN HERE/)
+    expect(diagnosis.textContent).toContain('no terraform, gcloud or databricks binaries')
+    expect(diagnosis.textContent).toContain("Run './antidemo gcp-setup'")
+    expect(diagnosis.textContent).not.toMatch(/aws or databricks|'\.\/antidemo setup'/)
+  })
+
   it('never offers a spend, because nothing deployed can spend', async () => {
     stubApi(deployedOperator({ state: 'verified_missing', absent_resources: 7 }))
     render(<InstallationBanner />)
@@ -481,6 +509,14 @@ it('names the installation\u2019s own cloud when the server says which', () => {
   expect(copy?.instead).toContain('az login')
   expect(copy?.instead).not.toContain('aws sso login')
   expect(copy?.lede).not.toContain('AWS')
+})
+
+it('names the GCP edition’s project, sign-in and engine when the server says so', () => {
+  const copy = bannerCopy(status({ state: 'unverified', checked: true, reason: 'The sweep failed', cloud: 'gcp' }))
+  expect(copy?.instead).toContain('gcloud auth login')
+  expect(copy?.instead).not.toContain('az login')
+  expect(copy?.instead).not.toContain('aws sso login')
+  expect(`${copy?.title} ${copy?.lede} ${copy?.instead}`).not.toMatch(/\b(AWS|Azure|IAM)\b/)
 })
 
 it('reads a server that predates the cloud field as the AWS edition', () => {

@@ -33,6 +33,7 @@ import psycopg
 from botocore.exceptions import ClientError
 from psycopg import sql
 
+from . import gcp_synced_table
 from .aws_auth import (
     AwsAuthMode,
     select_setup_auth,
@@ -51,6 +52,7 @@ from .capacity import (
     rds_lane_is_scored,
 )
 from .connection_fanin import RUNNER_INSTANCE_TYPE as ROUND5_RUNNER_INSTANCE_TYPE
+from .gcp_manifest import GcpManifest
 from .home_cloud import AWS as AWS_HOME
 from .home_cloud import HomeCloud, by_cloud, home_cloud_for_host, installation_cloud
 from .manifest import (
@@ -95,6 +97,7 @@ from .reconcile import (
     reconcile_live,
 )
 from .targets import (
+    AlloyDbCredentialProvider,
     AuroraCredentialProvider,
     AzurePostgresCredentialProvider,
     ConnectionMaterial,
@@ -270,8 +273,9 @@ def _coordination_lakebase_binding(manifest: DemoManifest) -> _LakebaseBinding:
 def _installation_region(manifest: DemoManifest) -> str:
     """The installation's one region, which its Lakebase endpoints are held to.
 
-    The AWS region on AWS, and the Azure region on Azure (`westus2`, as Lakebase's Azure hosts
-    spell it). Lakebase's own steps are the same on both clouds, and read only this.
+    The AWS region on AWS, the Azure region on Azure (`westus2`, as Lakebase's Azure hosts spell
+    it), and Google's on GCP (`us-west1`). Lakebase's own steps are the same on every cloud, and
+    read only this.
     """
 
 
@@ -280,7 +284,10 @@ def _installation_region(manifest: DemoManifest) -> str:
         return manifest.aws.region
 
     return by_cloud(
-        installation_cloud(manifest), aws=aws_region, azure=lambda: manifest.azure.region
+        installation_cloud(manifest),
+        aws=aws_region,
+        azure=lambda: manifest.azure.region,
+        gcp=lambda: manifest.gcp.region,
     )()
 
 
@@ -800,11 +807,14 @@ def _validate_serverless_egress_cidrs(
     """
 
     normalised = tuple(str(ipaddress.ip_network(value, strict=True)) for value in values)
-    if home is AWS_HOME:
-        AwsManifest.require_narrow_serverless_egress(normalised)
-    else:
-        # Azure's floor is a /23, the width its feed publishes (design decision 1).
-        AzureManifest.require_published_azure_egress(normalised)
+    # Each cloud's floor is its manifest section's rule: a /24 on AWS and GCP, and a /23 on Azure,
+    # the width its feed publishes (Azure design decision 1).
+    by_cloud(
+        home.name,
+        aws=AwsManifest.require_narrow_serverless_egress,
+        azure=AzureManifest.require_published_azure_egress,
+        gcp=GcpManifest.require_published_gcp_egress,
+    )(normalised)
     return normalised
 
 
@@ -980,6 +990,19 @@ def deployed_aws_posture(*, manifest: DemoManifest | None = None) -> DeployedAws
                 round6_aws_sealed=azure.round6 is not None,
             )
 
+        def gcp_posture() -> DeployedAwsPosture:
+            # The GCP edition's, in the Azure edition's shape: its clusters' authorized networks
+            # admit the sealed egress, its Round 4 and Round 6 lanes are its Spark batch and
+            # stream, and the App reaches Google through its own UC service credential.
+            gcp = loaded.gcp
+            return DeployedAwsPosture(
+                egress_prefix_count=len(gcp.databricks_egress_cidrs or ()),
+                egress_published_at=gcp.databricks_egress_published_at,
+                runtime_role_sealed=getattr(loaded, "round5_gcp", None) is not None,
+                round4_aws_sealed=gcp.round4 is not None,
+                round6_aws_sealed=gcp.round6 is not None,
+            )
+
         def aws_posture() -> DeployedAwsPosture:
             aws = loaded.aws
             return DeployedAwsPosture(
@@ -990,7 +1013,9 @@ def deployed_aws_posture(*, manifest: DemoManifest | None = None) -> DeployedAws
                 round6_aws_sealed=getattr(loaded, "round6_aws", None) is not None,
             )
 
-        posture = by_cloud(installation_cloud(loaded), aws=aws_posture, azure=azure_posture)()
+        posture = by_cloud(
+            installation_cloud(loaded), aws=aws_posture, azure=azure_posture, gcp=gcp_posture
+        )()
         ttl = OPERATOR_INGRESS_TTL_SECONDS
     except Exception:
         posture = DeployedAwsPosture()
@@ -1115,7 +1140,10 @@ def _observe_operator_ingress(
         return None, OPERATOR_INGRESS_FAILURE_TTL_SECONDS
     # The operator's /32 is sealed in the installation's own cloud's section.
     section = by_cloud(
-        installation_cloud(loaded), aws=lambda: loaded.aws, azure=lambda: loaded.azure
+        installation_cloud(loaded),
+        aws=lambda: loaded.aws,
+        azure=lambda: loaded.azure,
+        gcp=lambda: loaded.gcp,
     )()
     sealed = (getattr(section, "operator_cidr", "") or "").strip()
     if not sealed:
@@ -1295,8 +1323,18 @@ def _observe_installation_presence(
             None,
             INSTALLATION_PRESENCE_FAILURE_TTL_SECONDS,
         )
-    if getattr(resolved, "azure", None) is not None:
-        return _observe_azure_presence(resolved)
+    # Each edition sweeps its own cloud; only AWS's is the reconciliation below. The GCP edition's
+    # first deployed App fell through to it, and AWS's session builder read `manifest.aws`, which
+    # is None there: "AttributeError: 'NoneType' object has no attribute 'auth_mode'" under an AWS
+    # banner (2026-11-10).
+    other_cloud = by_cloud(
+        installation_cloud(resolved),
+        aws=None,
+        azure=_observe_azure_presence,
+        gcp=_observe_gcp_presence,
+    )
+    if other_cloud is not None:
+        return other_cloud(resolved)
     try:
         report = reconcile_live(resolved, _aws_session)
     except Exception as exc:
@@ -1349,8 +1387,51 @@ def _observe_azure_presence(
     return presence, None, INSTALLATION_PRESENCE_TTL_SECONDS
 
 
+def _observe_gcp_presence(
+    manifest: DemoManifest,
+) -> tuple[InstallationPresence, ReconciliationReport | None, float]:
+    """The GCP edition's sweep: is each sealed resident still in the project.
+
+    The Azure sweep's shape over Google's reads, through the App's own identity (its Unity Catalog
+    service credential; `gcloud` on the operator's laptop) and never a write. The residents are the
+    manifest's (`gcp_inventory.sealed_residents`), and the PSA reserved range once Compute's own
+    list confirms it; the absent ones are those neither the inventory nor a direct read past a
+    lagging search index can find (`gcp_inventory.absent_residents`). A read that fails is
+    `unverified`, never `missing`, on the same reasoning as the AWS and Azure sweeps', and it
+    names what failed, as the AWS sweep's does.
+    """
+
+    from .gcp_inventory import SealedResident, absent_residents, sealed_residents
+    from .gcp_runtime import app_gcp_client
+
+    residents: tuple[SealedResident, ...] = ()
+    try:
+        residents = sealed_residents(manifest)
+        api = app_gcp_client(manifest)
+        absent = absent_residents(api, manifest)
+        # The PSA reserved range counts once Compute's own list shows it. The manifest seals its
+        # range, not its name, so it is never absent: a refused list only leaves it out.
+        residents = sealed_residents(manifest, api)
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        return (
+            InstallationPresence(
+                PRESENCE_UNVERIFIED,
+                sealed=len(residents),
+                reason=f"the project could not be read ({failure})",
+                cloud="gcp",
+            ),
+            None,
+            INSTALLATION_PRESENCE_FAILURE_TTL_SECONDS,
+        )
+    state = PRESENCE_MISSING if absent else PRESENCE_PRESENT
+    presence = InstallationPresence(state, sealed=len(residents), absent=len(absent), cloud="gcp")
+    return presence, None, INSTALLATION_PRESENCE_TTL_SECONDS
+
+
 def installation_presence(*, manifest: DemoManifest | None = None) -> InstallationPresence:
-    """Whether the sealed AWS residents are still in the account.
+    """Whether the sealed residents are still in the installation's AWS account, Azure resource
+    group or Google Cloud project.
 
     Safe to call from anywhere, including a request path: at most one sweep per
     `INSTALLATION_PRESENCE_TTL_SECONDS`, and it cannot raise. Reads only --
@@ -3371,10 +3452,65 @@ def _round4_get_synced_table(
 def _round4_get_database_synced_table(
     manifest: DemoManifest, names: dict[str, str]
 ) -> dict[str, Any] | None:
+    """Round 4's synced table in the legacy `/database` shape the validators read.
+
+    AWS and Azure read the legacy API itself. A GCP workspace has retired it ("The Lakebase
+    Database API is deprecated. Use the Postgres APIs instead", the first live install,
+    2026-11-09), so there the view is built from the Postgres read and the project's and branch's
+    UIDs (`gcp_synced_table.legacy_view`); the validators stay the same on every cloud.
+    """
+
+    read = by_cloud(
+        installation_cloud(manifest),
+        aws=_round4_get_legacy_database_synced_table,
+        azure=_round4_get_legacy_database_synced_table,
+        gcp=_round4_get_gcp_database_view,
+    )
+    return read(manifest, names)
+
+
+def _round4_get_legacy_database_synced_table(
+    manifest: DemoManifest, names: dict[str, str]
+) -> dict[str, Any] | None:
     synced_table_id = quote(names["synced_table_id"], safe="")
     return _databricks_api_optional(
         manifest.databricks.profile,
         f"/api/2.0/database/synced_tables/{synced_table_id}",
+    )
+
+
+#: The Lakebase project and branch UIDs a GCP installation's Round 4 view carries, by profile, run
+#: and branch. A sealed installation's UIDs never change, and the view is read in polling loops.
+_ROUND4_GCP_UIDS: dict[tuple[str, str, str], tuple[str, str]] = {}
+
+
+def _round4_gcp_uids(manifest: DemoManifest, names: dict[str, str]) -> tuple[str, str]:
+    key = (manifest.databricks.profile, str(manifest.run_id), names["branch"])
+    cached = _ROUND4_GCP_UIDS.get(key)
+    if cached is not None:
+        return cached
+    project = _get_lakebase_project_or_none(
+        manifest, project_id=names["project"].removeprefix("projects/")
+    )
+    branch = _round4_get_branch(manifest, names)
+    if project is None or branch is None:
+        raise RuntimeError("Round 4 Lakebase project or production branch does not exist")
+    uids = (str(project.get("uid") or ""), str(branch.get("uid") or ""))
+    if not all(uids):
+        raise RuntimeError("Round 4 Lakebase project or branch returned no UID")
+    _ROUND4_GCP_UIDS[key] = uids
+    return uids
+
+
+def _round4_get_gcp_database_view(
+    manifest: DemoManifest, names: dict[str, str]
+) -> dict[str, Any] | None:
+    postgres = _round4_get_synced_table(manifest, names)
+    if postgres is None:
+        return None
+    project_uid, branch_uid = _round4_gcp_uids(manifest, names)
+    return gcp_synced_table.legacy_view(
+        postgres, names, project_uid=project_uid, branch_uid=branch_uid
     )
 
 
@@ -7350,8 +7486,58 @@ def _ensure_round4_source_repair_job(
             '            spark.sql(f"ALTER TABLE {TABLE} DROP FEATURE {feature}")\n'
         )
 
+    def gcp_source_table() -> tuple[str, str]:
+        from .gcp_lifecycle import OPEN_DELTA_UNREADABLE_FEATURES, ROUND4_SOURCE_PROPERTIES
+
+        # Rebuilt as the installer first made it (`gcp_lifecycle.prepare_round4_source`), a table
+        # the Spark lane's open-source Delta 3.3.2 reader can read: run 7 of the first install
+        # (2026-11-10) lost its proof batch to a source that carried `catalogManaged`.
+        return ROUND4_SOURCE_PROPERTIES, (
+            "    present = {row.key for row in "
+            'spark.sql(f"SHOW TBLPROPERTIES {TABLE}").collect()}\n'
+            f"    for feature in {OPEN_DELTA_UNREADABLE_FEATURES!r}:\n"
+            '        if f"delta.feature.{feature}" in present:\n'
+            '            spark.sql(f"ALTER TABLE {TABLE} DROP FEATURE {feature}")\n'
+        )
+
+    def gcp_source_location() -> str:
+        # The path Unity Catalog holds for the EXTERNAL source, which is the path the lane reads.
+        # The installer's own path (`gcp_lifecycle.round4_source_location`) needs the bucket's
+        # prefixes, which only Terraform's outputs carry, so a source that is gone, or stands
+        # anywhere but the installation's bucket, is refused rather than given a path. Plain path
+        # characters only, because the path is written into the notebook's SQL.
+        item = _round4_get_uc_object(manifest, "tables", table)
+        if item is None:
+            raise RuntimeError(
+                f"Round 4's source {table} does not exist, so its repair job has no location "
+                "to rebuild it at"
+            )
+        location = str(item.get("storage_location") or "")
+        if item.get("table_type") != "EXTERNAL" or not re.fullmatch(
+            rf"gs://{re.escape(manifest.gcp.bucket)}/[A-Za-z0-9._/-]+", location
+        ):
+            raise RuntimeError(
+                f"Round 4's source {table} is not an EXTERNAL table in the installation's bucket "
+                f"({item.get('table_type') or 'no type'} at {location or 'no location'}), so its "
+                "repair job has no location to rebuild it at"
+            )
+        return f"LOCATION {_sql_string(location)} "
+
     properties, readable = by_cloud(
-        installation_cloud(manifest), aws=aws_source_table, azure=azure_source_table
+        installation_cloud(manifest),
+        aws=aws_source_table,
+        azure=azure_source_table,
+        gcp=gcp_source_table,
+    )()
+    # MANAGED on AWS and Azure, in the catalog's own storage; EXTERNAL on GCP, rebuilt where it
+    # stands. The installer makes GCP's with CREATE TABLE IF NOT EXISTS, but the notebook replaces
+    # on every cloud: it rebuilds a table whose catalog entry is still there (it has just
+    # described it), which IF NOT EXISTS would leave as it is.
+    table_type, location = by_cloud(
+        installation_cloud(manifest),
+        aws=lambda: ("MANAGED", ""),
+        azure=lambda: ("MANAGED", ""),
+        gcp=lambda: ("EXTERNAL", gcp_source_location()),
     )()
     source = f'''# Databricks notebook source
 # Fixed, no-parameter Round 4 source repair. Do not add widgets or runtime inputs.
@@ -7376,7 +7562,7 @@ if (
     actual_columns != EXPECTED_COLUMNS
     or fields.get("Owner") != EXPECTED_OWNER
     or fields.get("Provider", "").lower() != "delta"
-    or fields.get("Type") != "MANAGED"
+    or fields.get("Type") != "{table_type}"
 ):
     raise RuntimeError(f"Refusing Round 4 repair: exact metadata contract changed for {{TABLE}}")
 source_missing = False
@@ -7394,7 +7580,7 @@ if source_missing:
     spark.sql(f"""CREATE OR REPLACE TABLE {{TABLE}} (
       entity_id STRING NOT NULL, score DOUBLE NOT NULL, model_version STRING NOT NULL,
       proof_nonce STRING NOT NULL, updated_at TIMESTAMP NOT NULL
-    ) USING DELTA TBLPROPERTIES ({properties})""")
+    ) USING DELTA {location}TBLPROPERTIES ({properties})""")
 {readable}    spark.sql(f"""INSERT INTO {{TABLE}} VALUES
     ('customer-0001', 0.25D, 'risk-v0', 'round4-baseline', current_timestamp())""")
     spark.sql(f"GRANT SELECT, MODIFY ON TABLE {{TABLE}} TO `{app_client_id}`")
@@ -9964,9 +10150,9 @@ def _ensure_round4(manifest: DemoManifest, *, timeout: float) -> DemoManifest:
 
 def _commit_round4_reseal(manifest: DemoManifest, resealed_round4: Round4Resources) -> None:
     # Exhaustive by cloud: an edition whose manifest version never moves takes the short path.
-    if by_cloud(installation_cloud(manifest), aws=False, azure=True):
-        # Version 8 is the Azure edition's for life, and its Round 5 and Round 6 seals hold
-        # nothing of Round 4's, so a new Round 4 seal leaves them as they are.
+    if by_cloud(installation_cloud(manifest), aws=False, azure=True, gcp=True):
+        # Version 8 is the Azure edition's for life and 9 the GCP edition's, and their Round 5 and
+        # Round 6 seals hold nothing of Round 4's, so a new Round 4 seal leaves them as they are.
         manifest.round4 = resealed_round4
         return
     preserve_round6 = manifest.round6_ready and manifest.round4 == resealed_round4
@@ -10928,8 +11114,11 @@ def ensure_coordination(manifest: DemoManifest) -> DemoManifest:
                     VersionStages=["AWSCURRENT"],
                 )
         azure_round5 = getattr(manifest, "round5_azure", None)
-        azure_edition = by_cloud(installation_cloud(manifest), aws=False, azure=True)
-        if azure_round5 is not None and azure_edition:
+        gcp_round5 = getattr(manifest, "round5_gcp", None)
+        # The other editions publish the same lane-scoped logins to their own secret stores:
+        # Azure's to Key Vault, GCP's to Secret Manager (server/gcp_round5_setup.py).
+        other_edition = by_cloud(installation_cloud(manifest), aws=None, azure="azure", gcp="gcp")
+        if azure_round5 is not None and other_edition == "azure":
             # The Azure edition's resident logins: the same roles, their DSNs in Key Vault.
             from .azure_identity import az_cli_token_source
             from .azure_key_vault import KEY_VAULT_SCOPE, KeyVault
@@ -10938,6 +11127,11 @@ def ensure_coordination(manifest: DemoManifest) -> DemoManifest:
             vault = KeyVault(azure_round5.key_vault_uri,
                              az_cli_token_source(manifest.azure.tenant_id, scope=KEY_VAULT_SCOPE))
             await publish_resident_logins(manifest, store, host, vault)
+        elif gcp_round5 is not None and other_edition == "gcp":
+            from .gcp_round5_setup import operator_gcp_client
+            from .gcp_round5_setup import publish_resident_logins as publish_gcp_logins
+
+            await publish_gcp_logins(manifest, store, host, operator_gcp_client(manifest))
         await store.close()
 
         ledger = LakebaseCostLedgerStore(
@@ -11531,12 +11725,14 @@ def _write_round6_clean_receipt(manifest: DemoManifest) -> None:
 
 async def wait_for_scale_zero(manifest: DemoManifest, timeout_seconds: float) -> None:
     apply_manifest_environment(manifest)
-    # Round 1's competitor at zero: Aurora on AWS. The Azure edition stands no Round 1 server, so
-    # its lane is the engine's structural refusal, which asks Azure nothing (design 6.1).
+    # Round 1's competitor at zero: Aurora on AWS. The Azure and GCP editions stand no Round 1
+    # server, so each lane is the engine's structural refusal, which asks its cloud nothing
+    # (design 6.1).
     competitor = by_cloud(
         installation_cloud(manifest),
         aws=AuroraCredentialProvider,
         azure=AzurePostgresCredentialProvider,
+        gcp=AlloyDbCredentialProvider,
     )()
     targets = (LakebaseCredentialProvider(), competitor)
     loop = asyncio.get_running_loop()
@@ -14032,8 +14228,9 @@ def _prepare_and_reseal_round6(manifest: DemoManifest, *, timeout: float) -> Dem
         ),
     )
     manifest.round6 = sealed
-    # The Azure edition's manifest version is 8 for life; only AWS's moves with its seals.
-    if by_cloud(installation_cloud(manifest), aws=True, azure=False):
+    # The Azure edition's manifest version is 8 for life and the GCP edition's 9; only AWS's
+    # moves with its seals.
+    if by_cloud(installation_cloud(manifest), aws=True, azure=False, gcp=False):
         manifest.manifest_version = (
             7
             if manifest.installation_id is not None

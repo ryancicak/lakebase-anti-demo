@@ -1120,6 +1120,45 @@ class AzurePostgresCredentialProvider:
         raise TargetNotArmedError(_AZURE_NO_SCALE_TO_ZERO_REASON)
 
 
+_ALLOYDB_NO_SCALE_TO_ZERO_REASON = (
+    "AlloyDB for PostgreSQL has no automatic connection-triggered scale-to-zero and wake state; "
+    "an instance stopped by its activation policy measured 412 s to start (2026-11-09), and only "
+    "an operator's command brings it back."
+)
+
+
+class AlloyDbCredentialProvider:
+    """Round 1's AlloyDB lane: refused on the engine's capability, with no cluster and no call.
+
+    RDS's and Azure's rule exactly (GCP design 6.1): an AlloyDB instance is stopped and started by
+    its activation policy, never by a connection, so Round 1 times Lakebase alone and the GCP
+    edition stands no Round 1 cluster up. The refusal is a property of the engine, returned before
+    anything is asked of Google, so it can't depend on a cluster that does not exist.
+    """
+
+    round_id = RoundId.WAKE_IDLE_APP
+
+    async def assert_armed(
+        self,
+        *,
+        not_before: datetime | None = None,
+    ) -> dict[str, object]:
+        del not_before
+        return {
+            "eligible": False,
+            "state": "NO_SCALE_TO_ZERO",
+            "reason": _ALLOYDB_NO_SCALE_TO_ZERO_REASON,
+            "engine": "postgres",
+            "basis": "engine_capability",
+            "round_id": str(self.round_id),
+            "gcp_calls": 0,
+        }
+
+    async def connection_material(self) -> ConnectionMaterial:
+        # Only an eligible lane is prepared, so this is never reached by a bout.
+        raise TargetNotArmedError(_ALLOYDB_NO_SCALE_TO_ZERO_REASON)
+
+
 @dataclass(frozen=True)
 class LiveTarget:
     id: str
@@ -1162,6 +1201,12 @@ class TargetResolver:
                 id="competitor",
                 name="Azure PostgreSQL",
                 provider=AzurePostgresCredentialProvider(),
+            )
+        elif competitor == CompetitorId.ALLOYDB_POSTGRES:
+            challenger = LiveTarget(
+                id="competitor",
+                name="AlloyDB",
+                provider=AlloyDbCredentialProvider(),
             )
         else:
             # Never "anything else is RDS": a third competitor gets its own provider.

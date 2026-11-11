@@ -2818,6 +2818,21 @@ def build_safe_change_engine(
     """
 
     owned = manifest or load_manifest()
+    if getattr(owned, "gcp", None) is not None:
+        # The GCP edition's lanes, on Google's APIs: nothing below is reached, and no boto3 client
+        # made. The adapter is the installer track's (Phase 2 wave 2); the builder says so by name.
+        from .gcp_runtime import build_gcp_safe_change_engine
+
+        return build_gcp_safe_change_engine(
+            owned,
+            cleanup_only=cleanup_only,
+            round_number=round_number,
+            environment=environment,
+            databricks_runner=databricks_runner,
+            connector=connector,
+            sleep=sleep,
+            clock=clock,
+        )
     if getattr(owned, "azure", None) is not None:
         # The Azure edition's lanes, on ARM: nothing below is reached, and no boto3 client made.
         from .azure_runtime import build_azure_safe_change_engine

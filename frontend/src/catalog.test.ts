@@ -53,6 +53,71 @@ describe('deterministic fight-card recommendation', () => {
     expect(copy).not.toMatch(/64 verification samples per lane with zero retries/)
   })
 
+  it('words each stop condition for the GCP edition: AlloyDB untimed in Round 1, Google’s movers in 4 and 6, the managed pool in 5', () => {
+    expect(stopCondition('wake_idle_app', 'alloydb_postgres'))
+      .toBe('Lakebase stops after commit + read-back; AlloyDB eligibility is checked before the bell and not timed.')
+    expect(stopCondition('make_schema_change_safely', 'alloydb_postgres')).toBe(stopCondition('make_schema_change_safely', 'rds_postgres'))
+    expect(stopCondition('recover_deleted_order', 'alloydb_postgres')).toBe(stopCondition('recover_deleted_order', 'rds_postgres'))
+    // Round 4's words are the shared ones: both integrations cold start, each lane's clock.
+    expect(stopCondition('put_model_score_in_app', 'alloydb_postgres')).toBe(stopCondition('put_model_score_in_app', 'rds_postgres'))
+    expect(stopCondition('survive_connection_spike', 'alloydb_postgres', true))
+      .toContain('the AlloyDB path must first switch on its managed connection pool and raise its client limit, which is most of its clock')
+    expect(stopCondition('survive_connection_spike', 'alloydb_postgres')).toContain('the AlloyDB path switches on its managed connection pool')
+    expect(stopCondition('analyze_live_orders_without_slowing_checkout', 'alloydb_postgres')).toContain('cold starts the Datastream stream and its Spark batch')
+    for (const roundId of ['put_model_score_in_app', 'survive_connection_spike', 'analyze_live_orders_without_slowing_checkout'] as const) {
+      expect(stopCondition(roundId, 'alloydb_postgres')).not.toMatch(/\b(AWS|Aurora|RDS|Glue|DMS|Proxy|Azure|PgBouncer|Data Factory|not installed|not executable)\b/)
+      expect(stopCondition(roundId, 'alloydb_postgres', true)).not.toMatch(/\b(AWS|Aurora|RDS|Glue|DMS|Proxy|Azure|PgBouncer|Data Factory|not installed|not executable)\b/)
+    }
+    // The AWS Round 5 words are what they were; Azure's are its own (the next test).
+    expect(stopCondition('survive_connection_spike', 'rds_postgres', true)).toContain('must first provision an RDS Proxy')
+    expect(stopCondition('survive_connection_spike', 'azure_postgres')).not.toBe(stopCondition('survive_connection_spike', 'rds_postgres'))
+    // Azure's Round 6 names its own mover; the AWS edition's words are what they were.
+    expect(stopCondition('analyze_live_orders_without_slowing_checkout', 'azure_postgres')).toContain('cold starts Azure’s Data Factory data flow')
+    expect(stopCondition('analyze_live_orders_without_slowing_checkout', 'rds_postgres')).toContain('cold starts AWS DMS and Glue')
+    expect(stopCondition('analyze_live_orders_without_slowing_checkout', 'rds_postgres')).toBe(stopCondition('analyze_live_orders_without_slowing_checkout'))
+    expect(stopCondition('put_model_score_in_app', 'azure_postgres')).toBe(stopCondition('put_model_score_in_app'))
+  })
+
+  it('words Round 5’s pooled-path setup for each competitor, so no edition’s card describes another cloud’s product', () => {
+    const fanInTail = ` Each lane then holds exactly 10,000 authenticated client connections from a shared start, keeps them for a 30-second hold, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 verification samples must succeed with no sample retries. 9,999 fails.`
+    const head = 'Each pooled-path setup clock stops at an exact application transaction from the database-only declared start. '
+    const tail = ' The 128-attempt, maximum-64-concurrent check and separate 64-client witness must then pass.'
+    const setups = {
+      aws: [
+        'Lakebase verifies its included pool; the selected AWS path must first provision an RDS Proxy, which is most of its clock.',
+        'Lakebase verifies its included pool; the selected AWS managed pooling path provisions a new RDS Proxy.',
+      ],
+      azure: [
+        'Lakebase verifies its included pool; the Azure path must first switch on its built-in PgBouncer and raise its client limit in 2 timed server-parameter changes.',
+        'Lakebase verifies its included pool; the Azure path switches on its built-in PgBouncer and raises its client limit in 2 timed server-parameter changes.',
+      ],
+      alloydb: [
+        'Lakebase verifies its included pool; the AlloyDB path must first switch on its managed connection pool and raise its client limit, which is most of its clock.',
+        'Lakebase verifies its included pool; the AlloyDB path switches on its managed connection pool.',
+      ],
+    }
+    const byId = {
+      aurora_serverless_v2: setups.aws,
+      rds_postgres: setups.aws,
+      azure_postgres: setups.azure,
+      alloydb_postgres: setups.alloydb,
+    } as const
+    for (const [competitor, [fanInSetup, setup]] of Object.entries(byId) as Array<[keyof typeof byId, readonly string[]]>) {
+      expect(stopCondition('survive_connection_spike', competitor, true)).toBe(`${fanInSetup}${fanInTail}`)
+      expect(stopCondition('survive_connection_spike', competitor, false)).toBe(`${head}${setup}${tail}`)
+    }
+    // A stop condition asked for no competitor keeps AWS's words, byte for byte.
+    expect(stopCondition('survive_connection_spike', undefined, true)).toBe(`${setups.aws[0]}${fanInTail}`)
+    expect(stopCondition('survive_connection_spike')).toBe(`${head}${setups.aws[1]}${tail}`)
+    // Azure's card says what its lane does, and neither Azure's nor AlloyDB's names an AWS product.
+    expect(stopCondition('survive_connection_spike', 'azure_postgres', true)).toContain('built-in PgBouncer')
+    for (const competitor of ['azure_postgres', 'alloydb_postgres'] as const) {
+      for (const fanIn of [true, false]) {
+        expect(stopCondition('survive_connection_spike', competitor, fanIn)).not.toMatch(/AWS|RDS|Aurora|Proxy/)
+      }
+    }
+  })
+
   it('mirrors server/catalog.py for Round 6: a measured race, AWS cold at the bell', () => {
     const round = FALLBACK_CATALOG.rounds.find((item) => item.id === 'analyze_live_orders_without_slowing_checkout')!
     expect(round.comparison_kind).toBe('measured')

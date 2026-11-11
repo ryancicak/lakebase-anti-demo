@@ -30,6 +30,7 @@ from server.aws_credential_probe import (
 from server.coordination import (
     INMEMORY_COORDINATION_LOSSES,
     ROUND5_RING_KEY,
+    ReusedConnections,
     build_lease_store,
     is_transient_coordination_error,
     round_ring_key,
@@ -266,8 +267,8 @@ def _coordination_lakebase_endpoint(manifest: DemoManifest) -> str:
 
 
 def _round_isolation_config(manifest: DemoManifest | None) -> tuple[bool, str]:
-    """Enable independent ring fences only for a fully identified per-round install (v7, v8)."""
-    if manifest is None or manifest.manifest_version not in (7, 8):
+    """Enable independent ring fences only for a fully identified per-round install (v7, v8, v9)."""
+    if manifest is None or manifest.manifest_version not in (7, 8, 9):
         return False, ""
     if manifest.installation_id is None:
         raise InvalidStateError("Manifest v7 is missing its installation identity")
@@ -283,6 +284,29 @@ def _round5_lease_ring_key(manifest: DemoManifest | None) -> str:
         RoundId.SURVIVE_CONNECTION_SPIKE.value,
         cleanup=True,
     )
+
+
+#: The most idle coordination connections the deployed GCP App holds. ``GET /api/bout/all``
+#: reads the six round rings at once (`RunManager.all_bout_statuses`), and the release bar and
+#: an open fight card each poll it every two seconds, so twelve lets two of those reads overlap
+#: without opening a connection. A ceiling, not a target: no more are held than have been in
+#: use at once, and those a lighter load stops needing age out and close.
+GCP_COORDINATION_CONNECTIONS = 12
+
+
+def _shared_coordination_connections(manifest: DemoManifest) -> ReusedConnections | None:
+    """The open connections a deployed App's ring stores share, or None for one per operation.
+
+    Google Cloud's alone (FINDINGS 65): there, opening a connection to a Lakebase endpoint
+    stalls for seconds every few minutes while an open one stays fast, and the App's stores
+    opened one per operation, so its fight cards froze and its idle Round 5 card read
+    temporarily unavailable. AWS and Azure have not shown the stall and keep a connection per
+    operation, whose failure handling is proven on both.
+    """
+
+    if by_cloud(installation_cloud(manifest), aws=False, azure=False, gcp=True):
+        return ReusedConnections(size=GCP_COORDINATION_CONNECTIONS)
+    return None
 
 
 def _bind_deployed_runtime(manifest: DemoManifest) -> None:
@@ -319,8 +343,14 @@ def _bind_deployed_runtime(manifest: DemoManifest) -> None:
     ):
         raise InvalidStateError("Sealed Databricks runtime targets are not exact")
 
-    if by_cloud(installation_cloud(manifest), aws=False, azure=True):
-        _bind_azure_runtime(manifest, sealed_client_id, expected_production, expected_coordination)
+    binder = by_cloud(
+        installation_cloud(manifest),
+        aws=None,  # the AWS bindings follow inline
+        azure=_bind_azure_runtime,
+        gcp=_bind_gcp_runtime,
+    )
+    if binder is not None:
+        binder(manifest, sealed_client_id, expected_production, expected_coordination)
         return
     resources = manifest.aws.resources
     bindings = {
@@ -376,7 +406,7 @@ def _bind_deployed_runtime(manifest: DemoManifest) -> None:
     os.environ.update(bindings)
 
 
-#: What a deployed Azure App must not inherit, whatever the container was started with.
+#: What a deployed Azure or GCP App must not inherit, whatever the container was started with.
 _AWS_RUNTIME_NAMES = (
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
@@ -387,6 +417,50 @@ _AWS_RUNTIME_NAMES = (
     "AWS_EXPECTED_ACCOUNT_ID",
     "ANTI_DEMO_RUNTIME_ROLE_ARN",
 )
+#: What a deployed GCP App must not inherit of the Azure edition's.
+_AZURE_RUNTIME_NAMES = (
+    "AZURE_TENANT_ID",
+    "AZURE_SUBSCRIPTION_ID",
+    "AZURE_POSTGRES_ADMIN_PASSWORD",
+)
+
+
+def _bind_gcp_runtime(
+    manifest: DemoManifest,
+    sealed_client_id: str,
+    expected_production: str,
+    expected_coordination: str,
+) -> None:
+    """The GCP edition's runtime bindings: Lakebase's, as on AWS, and nothing of AWS's or Azure's.
+
+    The App reaches Google's APIs through its own Unity Catalog service credential, named in the
+    manifest, so nothing Google's is bound here: there is no Google key to bind.
+    """
+
+    assert getattr(manifest, "gcp", None) is not None
+    for name in _AWS_RUNTIME_NAMES + _AZURE_RUNTIME_NAMES:
+        os.environ.pop(name, None)
+    bindings = {
+        "LAKEBASE_ENDPOINT_NAME": expected_production,
+        "ANTI_DEMO_ROUND2_LAKEBASE_ENDPOINT_NAME": _round_lakebase_endpoint(manifest, 2),
+        "ANTI_DEMO_ROUND3_LAKEBASE_ENDPOINT_NAME": _round_lakebase_endpoint(manifest, 3),
+        "LAKEBASE_DATABASE": manifest.databricks.database,
+        "LAKEBASE_EXPECTED_REGION": manifest.gcp.region,
+        "LAKEBASE_USER": sealed_client_id,
+        "ANTI_DEMO_COORDINATION_ENDPOINT_NAME": expected_coordination,
+        "ANTI_DEMO_COORDINATION_DATABASE": manifest.databricks.database,
+        "ANTI_DEMO_COORDINATION_USER": sealed_client_id,
+        "GCP_PROJECT": manifest.gcp.project_id,
+        "GCP_REGION": manifest.gcp.region,
+        "GCP_ZONE": manifest.gcp.zone,
+        "EXPECTED_POSTGRES_MAJOR": "17",
+    }
+    missing = [name for name, value in bindings.items() if not value]
+    if missing:
+        raise InvalidStateError(
+            "Sealed runtime manifest is missing bindings: " + ", ".join(missing)
+        )
+    os.environ.update(bindings)
 
 
 def _bind_azure_runtime(
@@ -526,11 +600,12 @@ def delta_storage_probe_from_manifest(
     live_orders_factory = live_orders_factory_from_manifest(manifest)
     if model_score_factory is None:
         return None
-    # The Azure edition has one matchup, and its builders refuse AWS's competitors.
+    # The Azure and GCP editions have one matchup each, and their builders refuse AWS's competitors.
     competitor = by_cloud(
         installation_cloud(manifest),
         aws=CompetitorId.RDS_POSTGRES,
         azure=CompetitorId.AZURE_POSTGRES,
+        gcp=CompetitorId.ALLOYDB_POSTGRES,
     )
 
     async def probe() -> None:
@@ -772,9 +847,73 @@ def connection_spike_factory_from_manifest(
             resident_transport=resident_transport,
         )
 
+    def gcp_build() -> Callable[[CompetitorId], object] | None:
+        # The GCP edition: AWS's engine with Google's setup and lane adapters, from the GCP seal
+        # (server/gcp_round5.py). No seal means the round is not executable here, and the card
+        # says so, as on Azure.
+        if not manifest.round5_available:
+            return None
+        refusal = _round5_coordination_refusal(manifest, lease_store)
+        if refusal is not None:
+            round_unavailable(5, RoundId.SURVIVE_CONNECTION_SPIKE, refusal)
+            return None
+        from server.gcp_round5 import gcp_lane_config, gcp_setup_config
+
+        for lane in ("lakebase", "competitor"):
+            gcp_lane_config(manifest, lane)
+        gcp_setup_config(manifest)
+        return gcp_factory
+
+    def gcp_factory(competitor: CompetitorId) -> object:
+        nonlocal resident_transport
+        from server.connection_spike_live import LakebaseCreationJournalStore
+        from server.gcp_round5 import build_gcp_round5_engine, gcp_round5_publisher
+        from server.round5_control import (
+            LakebaseRound5ControlStore,
+            Round5ControlDispatcher,
+            Round5ResidentTransport,
+        )
+
+        del competitor  # one competitor on GCP: whatever a reconcile asks for, it's this one
+        if resident_transport is None:
+            control_store = LakebaseRound5ControlStore(lease_store._run)
+            dispatcher = Round5ControlDispatcher(
+                control_store,
+                gcp_round5_publisher(manifest),
+                on_persistent_failure=resident_delivery_failure_handler,
+            )
+            resident_transport = Round5ResidentTransport(control_store, dispatcher)
+        workspace = (
+            WorkspaceClient()
+            if os.environ.get("ANTI_DEMO_ENV") == "databricks-app"
+            or os.environ.get("DATABRICKS_APP_NAME")
+            else WorkspaceClient(profile=manifest.databricks.profile)
+        )
+
+        async def fresh_lakebase_host() -> str:
+            endpoint = await asyncio.to_thread(
+                workspace.postgres.get_endpoint, _round_lakebase_endpoint(manifest, 5)
+            )
+            hosts = getattr(getattr(endpoint, "status", None), "hosts", None)
+            host = str(getattr(hosts, "read_write_pooled_host", None) or "")
+            if not host:
+                raise InvalidStateError("Fresh Lakebase pooled host is unavailable")
+            return host
+
+        return build_gcp_round5_engine(
+            manifest,
+            journal=LakebaseCreationJournalStore(
+                lease_store._run, authority_ring_key=lease_store.ring_key
+            ),
+            fence=_Round5ArtifactCleanupFence(lease_store),
+            fresh_lakebase_host=fresh_lakebase_host,
+            resident_transport=resident_transport,
+        )
+
     def build() -> Callable[[CompetitorId], object] | None:
-        if by_cloud(installation_cloud(manifest), aws=False, azure=True):
-            return azure_build()
+        other = by_cloud(installation_cloud(manifest), aws=None, azure=azure_build, gcp=gcp_build)
+        if other is not None:
+            return other()
         if not manifest.round5_ready:
             return None
         refusal = _round5_coordination_refusal(manifest, lease_store)
@@ -928,6 +1067,72 @@ def connection_spike_factory_from_manifest(
             set_resident_delivery_failure_handler
         )
     return built
+
+
+@dataclass(frozen=True)
+class _EditionRound5Warm:
+    """What the Azure or GCP edition's Round 5 warm coordinator is built from.
+
+    AWS's coordinator reads AWS's seal (`require_round5_resources`). The other two editions warm
+    their one competitor variant through their own provider, and digest their own seal's control
+    channel into the warm contract, so a READY slot left by another channel is rewarmed rather
+    than claimed.
+    """
+
+    provider: Callable[..., Any]
+    baseline_sha256: str
+    config_sha256: str
+    #: The control channel, in the order the warm contract digests it.
+    control_channel: tuple[str, ...]
+
+
+def _edition_round5_warm(manifest: DemoManifest) -> _EditionRound5Warm:
+    """The Azure or GCP edition's warm provider, and the seal its warm contract digests.
+
+    Azure's channel is each lane's Service Bus queue, then each lane's control secret, in the
+    order its contract has always digested them. Google's is each lane's Pub/Sub topic (where the
+    App publishes), each lane's pull subscription (where the runner reads), then each lane's
+    control secret.
+    """
+
+    def aws() -> _EditionRound5Warm:
+        raise InvalidStateError("AWS's Round 5 warm coordinator is built from AWS's own seal")
+
+    def azure() -> _EditionRound5Warm:
+        from server.azure_round5_engine import AzureRound5WarmProvider
+
+        sealed = manifest.require_azure_round5_resources()
+        return _EditionRound5Warm(
+            provider=AzureRound5WarmProvider,
+            baseline_sha256=sealed.baseline_sha256,
+            config_sha256=sealed.config_sha256,
+            control_channel=(
+                sealed.lakebase_control_queue,
+                sealed.competitor_control_queue,
+                sealed.lakebase_control_secret,
+                sealed.competitor_control_secret,
+            ),
+        )
+
+    def gcp() -> _EditionRound5Warm:
+        from server.gcp_round5 import GcpRound5WarmProvider
+
+        sealed = manifest.require_gcp_round5_resources()
+        return _EditionRound5Warm(
+            provider=GcpRound5WarmProvider,
+            baseline_sha256=sealed.baseline_sha256,
+            config_sha256=sealed.config_sha256,
+            control_channel=(
+                sealed.lakebase_control_topic,
+                sealed.competitor_control_topic,
+                sealed.lakebase_control_subscription,
+                sealed.competitor_control_subscription,
+                sealed.lakebase_control_secret,
+                sealed.competitor_control_secret,
+            ),
+        )
+
+    return by_cloud(installation_cloud(manifest), aws=aws, azure=azure, gcp=gcp)()
 
 
 def live_orders_factory_from_manifest(
@@ -1147,6 +1352,8 @@ class _Runtime:
     round5_resident_transport_closer: Any | None = None
     lease_task: asyncio.Task[None] | None = None
     round4_warm_task: asyncio.Task[None] | None = None
+    # The open connections the ring stores share on Google Cloud; None elsewhere.
+    coordination_connections: ReusedConnections | None = None
 
 
 async def _open_receipt_store(lease_store: Any) -> DurableReceiptStore | None:
@@ -1344,11 +1551,13 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
     lease_store: Any | None = None
     round5_lease_store: Any | None = None
     cost_ledger_store: Any | None = None
+    coordination_connections: ReusedConnections | None = None
     startup_credential_verdict: CredentialVerdict | None = None
     for attempt in range(1, STARTUP_ATTEMPTS + 1):
         candidate_store: Any | None = None
         candidate_round5_store: Any | None = None
         candidate_cost_store: Any | None = None
+        candidate_connections: ReusedConnections | None = None
         try:
             if deployed:
                 manifest = _load_ready_manifest(require_v2=True)
@@ -1356,17 +1565,25 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
                 # Ask about the app's service credentials and exact account before
                 # the lease store or RunManager can accept an end-user request.
                 # Reported rather than raised: see `_deployed_credential_preflight`.
-                # The Azure edition holds no AWS credential to ask about.
-                if by_cloud(installation_cloud(manifest), aws=True, azure=False):
+                # The Azure and GCP editions hold no AWS credential to ask about.
+                if by_cloud(installation_cloud(manifest), aws=True, azure=False, gcp=False):
                     startup_credential_verdict = _deployed_credential_preflight()
-            candidate_store = build_lease_store()
+                candidate_connections = _shared_coordination_connections(manifest)
+            # Only the deployed GCP App's ring stores are handed connections to share; every
+            # other start builds them exactly as before, each operation on its own connection.
+            shared = {} if candidate_connections is None else {"reuse": candidate_connections}
+            candidate_store = build_lease_store(**shared)
             # A profile-bound localhost process can use the same durable Lakebase
             # fence as the deployed app. It must also reconcile crash residue before
             # reopening the ring; the in-memory developer fallback remains lightweight.
             if not deployed and candidate_store.mode == "lakebase":
                 manifest = _load_ready_manifest(require_v2=True)
-            candidate_round5_store = build_lease_store(ring_key=_round5_lease_ring_key(manifest))
+            candidate_round5_store = build_lease_store(
+                ring_key=_round5_lease_ring_key(manifest), **shared
+            )
             if manifest is not None and manifest.manifest_version == 7:
+                # Never handed the ring stores' connections, which are autocommit while the
+                # ledger's are not; a manifest v7 is AWS's in any case.
                 candidate_cost_store = build_cost_ledger_store()
                 if candidate_cost_store.mode != "lakebase":
                     raise InvalidStateError(
@@ -1379,6 +1596,7 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
             lease_store = candidate_store
             round5_lease_store = candidate_round5_store
             cost_ledger_store = candidate_cost_store
+            coordination_connections = candidate_connections
             break
         except Exception as exc:
             if candidate_cost_store is not None:
@@ -1396,6 +1614,12 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
                     await candidate_store.close()
                 except Exception:
                     LOGGER.warning("Failed startup store cleanup", exc_info=True)
+            if candidate_connections is not None:
+                # After the stores: an initialize that succeeded may have left one held.
+                try:
+                    await candidate_connections.close()
+                except Exception:
+                    LOGGER.warning("Failed coordination connection startup cleanup", exc_info=True)
             if attempt >= STARTUP_ATTEMPTS or not is_transient_coordination_error(exc):
                 raise
             delay = 0.5 * (2 ** (attempt - 1))
@@ -1497,12 +1721,13 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
             round5_resource_reader = getattr(
                 manifest, "require_round5_resources", None
             )
-            # AWS's reader refuses the Azure edition, whose Round 5 seal is its own
-            # (`require_azure_round5_resources`, read by the warm coordinator below).
+            # AWS's reader refuses the Azure and GCP editions, whose Round 5 seals are their own
+            # (`require_azure_round5_resources` and `require_gcp_round5_resources`, read by the
+            # warm coordinator below).
             round5_resources = (
                 round5_resource_reader()
                 if callable(round5_resource_reader)
-                and by_cloud(installation_cloud(manifest), aws=True, azure=False)
+                and by_cloud(installation_cloud(manifest), aws=True, azure=False, gcp=False)
                 else None
             )
             round5_cleanup_delegated = bool(
@@ -1511,8 +1736,9 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
                 and getattr(round5_resources, "v3_factory_ready", False)
             ) or bool(
                 # The Azure edition's Round 5 is warm-coordinator owned from the start, as
-                # AWS's v3 is: its cleanup is the coordinator's, never this gate's.
-                by_cloud(installation_cloud(manifest), aws=False, azure=True)
+                # AWS's v3 is: its cleanup is the coordinator's, never this gate's. The GCP
+                # edition's follows that shape once its seal exists (`round5_available`).
+                by_cloud(installation_cloud(manifest), aws=False, azure=True, gcp=True)
                 and getattr(manifest, "round5_available", False)
                 and getattr(round5_lease_store, "mode", None) == "lakebase"
             )
@@ -1645,13 +1871,15 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
                 set_delivery_failure_handler(round5_warm_coordinator.invalidate_readiness)
         elif (
             manifest is not None
-            and by_cloud(installation_cloud(manifest), aws=False, azure=True)
+            and by_cloud(installation_cloud(manifest), aws=False, azure=True, gcp=True)
             and manifest.round5_available
             and getattr(round5_lease_store, "mode", None) == "lakebase"
             and connection_spike_factory is not None
         ):
-            # The Azure edition's warm coordinator: AWS's, over Azure's one competitor variant.
-            from server.azure_round5_engine import AzureRound5WarmProvider
+            # The Azure and GCP editions' warm coordinator: AWS's, over the edition's one
+            # competitor variant. It is what warms the launch context an arm binds: the GCP App
+            # once started its Round 5 factory without it, and every arm then failed at once
+            # with "Round 5 automatic warm launch context is unavailable" (2026-11-10).
             from server.connection_fanin import (
                 capacity_model_sha256,
                 fanin_config_sha256,
@@ -1665,27 +1893,24 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
                 stable_round5_id,
             )
 
-            azure_resources = manifest.require_azure_round5_resources()
+            edition = _edition_round5_warm(manifest)
             round5_warm_coordinator = Round5WarmCoordinator(
                 installation_id=manifest.installation_id or manifest.run_id,
                 warm_contract_sha256=stable_round5_id(
                     ROUND5_WARM_PROTOCOL,
-                    azure_resources.baseline_sha256,
-                    azure_resources.config_sha256,
+                    edition.baseline_sha256,
+                    edition.config_sha256,
                     fanin_config_sha256(),
                     fanin_generator_sha256(),
                     capacity_model_sha256(),
                     ROUND5_CONTROL_PROTOCOL,
-                    azure_resources.lakebase_control_queue,
-                    azure_resources.competitor_control_queue,
-                    azure_resources.lakebase_control_secret,
-                    azure_resources.competitor_control_secret,
+                    *edition.control_channel,
                 ),
                 store=LakebaseRound5WarmStore(
                     round5_lease_store._run,
                     database=manifest.databricks.database,
                 ),
-                provider=AzureRound5WarmProvider(manifest, connection_spike_factory),
+                provider=edition.provider(manifest, connection_spike_factory),
             )
             set_delivery_failure_handler = getattr(
                 connection_spike_factory, "set_resident_delivery_failure_handler", None
@@ -1770,16 +1995,22 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
         # `exited` record and its leaked per-bout clones; a live one leaves a `live`
         # record and the sweep declines. Deliberately not a shutdown hook: the
         # dying process is the worst place to run destructive AWS calls.
-        # The reaper sweeps AWS's per-bout clones. The Azure edition's copies are settled by
-        # each round's own reset, as its readiness gate does at startup.
-        if manifest is not None and by_cloud(installation_cloud(manifest), aws=False, azure=True):
+        # The reaper sweeps AWS's per-bout clones. The Azure and GCP editions' copies are settled
+        # by each round's own reset, as their readiness gates do at startup.
+        settles_its_own = (
+            by_cloud(installation_cloud(manifest), aws=None, azure="Azure", gcp="GCP")
+            if manifest is not None
+            else None
+        )
+        if settles_its_own is not None:
             from server.reap import MODE_REPORT, ReapReport
 
             app.state.startup_reap = ReapReport(
                 mode=MODE_REPORT,
                 run_id=manifest.run_id,
                 unavailable=(
-                    "the Azure edition settles its copies through each round's own reset"
+                    f"the {settles_its_own} edition settles its copies through each round's "
+                    "own reset"
                 ),
             )
         else:
@@ -1827,6 +2058,7 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
             round5_resident_transport_closer=round5_resident_transport_closer,
             lease_task=lease_task,
             round4_warm_task=round4_warm_task,
+            coordination_connections=coordination_connections,
         )
     except BaseException:
         # Uninstalled before the stores below are closed: the write hooks are
@@ -1864,6 +2096,14 @@ async def _open_runtime(app: FastAPI, *, deployed: bool) -> _Runtime:
                     "Failed to close a coordinator after a startup failure",
                     exc_info=True,
                 )
+        if coordination_connections is not None:
+            try:
+                await coordination_connections.close()
+            except Exception:
+                LOGGER.warning(
+                    "Failed to close coordination connections after a startup failure",
+                    exc_info=True,
+                )
         raise
 
 
@@ -1898,8 +2138,9 @@ def _start_credential_sentry(
     """
 
     app.state.credential_sentry = None
-    if manifest is None or by_cloud(installation_cloud(manifest), aws=False, azure=True):
-        # Nothing to probe: a local start has no manifest, and the Azure edition no AWS credential.
+    if manifest is None or by_cloud(installation_cloud(manifest), aws=False, azure=True, gcp=True):
+        # Nothing to probe: a local start has no manifest, and the Azure and GCP editions no AWS
+        # credential.
         return None
     gate = getattr(app.state, "readiness_gate", None)
     notify = getattr(gate, "notify_credentials_recovered", None)
@@ -1936,7 +2177,23 @@ def _start_lease_keeper(
     if manifest is None:
         return None
     try:
-        if by_cloud(installation_cloud(manifest), aws=False, azure=True):
+        cloud = installation_cloud(manifest)
+        if by_cloud(cloud, aws=False, azure=False, gcp=True):
+            # The GCP edition's keeper writes the lease as epoch seconds in a label (GCP design
+            # decision 13) through the App's own Google API client, never another cloud's.
+            from server.gcp_lease import GcpLeaseScope, gcp_lease_keeper
+            from server.gcp_runtime import app_gcp_client
+
+            keeper = gcp_lease_keeper(
+                manifest,
+                GcpLeaseScope(manifest.gcp.project_id, manifest.gcp.region, manifest.gcp.zone,
+                              manifest.run_id, manifest.gcp.lease_date_label),
+                lambda: app_gcp_client(manifest),
+                # An AlloyDB cluster's label update would queue a bout's own operation on it, so
+                # the clusters wait while any bout here holds the ring or is still cleaning up.
+                hold=lambda: _ring_in_use(app),
+            )
+        elif by_cloud(cloud, aws=False, azure=True, gcp=False):
             from server.azure_lease import AzureLeaseScope, azure_lease_keeper
             from server.azure_runtime import app_arm_client
 
@@ -1978,6 +2235,20 @@ def _lease_session(manifest: DemoManifest) -> Any:
     from server.lifecycle import _aws_session
 
     return _aws_session(manifest)
+
+
+def _ring_in_use(app: FastAPI) -> bool:
+    """Whether a bout this process runs holds a ring or is still cleaning up: the GCP lease's hold.
+
+    Asked from the keeper's worker thread, so it reads the manager's memory and nothing else. No
+    manager, or one that cannot answer, is not in use, and the lease moves as it always did.
+    """
+
+    try:
+        run_manager = getattr(app.state, "run_manager", None)
+        return run_manager is not None and bool(run_manager.ring_in_use())
+    except Exception:  # noqa: BLE001 - an observer may never break the lease
+        return False
 
 
 async def _close_runtime(app: FastAPI, runtime: _Runtime) -> None:
@@ -2054,7 +2325,12 @@ async def _close_runtime(app: FastAPI, runtime: _Runtime) -> None:
                 if runtime.cost_ledger_store is not None:
                     await runtime.cost_ledger_store.close()
             finally:
-                await runtime.lease_store.close()
+                try:
+                    await runtime.lease_store.close()
+                finally:
+                    # Last, once nothing that borrows them is left open.
+                    if runtime.coordination_connections is not None:
+                        await runtime.coordination_connections.close()
 
 
 class _MutationWaitGate:

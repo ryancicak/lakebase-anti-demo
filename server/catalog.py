@@ -4,7 +4,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from .capacity import AZURE_ROUND5_RUNNER_SIZE
+from .capacity import AZURE_ROUND5_RUNNER_SIZE, GCP_ROUND5_RUNNER_SIZE
 from .connection_fanin import MAX_RETRIES
 from .home_cloud import by_cloud
 from .models import (
@@ -67,6 +67,20 @@ AZURE_COMPETITORS = [
         edition="AZURE DATABASE FOR POSTGRESQL EDITION",
     ),
 ]
+
+#: The GCP edition's competitors (GCP design section 12, decision 10): AlloyDB for PostgreSQL,
+#: "AlloyDB" in the big type.
+GCP_COMPETITORS = [
+    Competitor(
+        id=CompetitorId.ALLOYDB_POSTGRES,
+        name="AlloyDB for PostgreSQL",
+        short_name="AlloyDB",
+        edition="ALLOYDB FOR POSTGRESQL EDITION",
+    ),
+]
+#: The card's sizing line for the AlloyDB lane, every round (GCP design section 12): AlloyDB's
+#: smallest production primary, a basic (zonal) 2 vCPU / 16 GiB.
+ALLOYDB_SIZING = "AlloyDB 2 vCPU · 16 GiB · basic"
 
 
 MODEL_SCORE_METRICS = [
@@ -591,16 +605,203 @@ AZURE_ROUNDS = [
 ]
 
 
+def _gcp_round(round_id: RoundId, **update: object) -> RoundDefinition:
+    """An AWS round's definition with GCP's competitor, and GCP's words where they differ."""
+
+    item = next(item for item in ROUNDS if item.id == round_id)
+    return item.model_copy(
+        update={"competitors": [CompetitorId.ALLOYDB_POSTGRES], **update}, deep=True
+    )
+
+
+#: The GCP edition's rounds: the same rounds, clocks and verifiers, raced against AlloyDB for
+#: PostgreSQL with Google's own movers (GCP design section 6). Rounds 1-3 say nothing about AWS,
+#: so only their competitor changes. Round 4 races a Serverless for Apache Spark batch, Round 6 a
+#: Datastream stream and a Spark batch, Round 5 AlloyDB's managed connection pool; an
+#: installation without a lane's seal races Lakebase alone and says the lane is not installed.
+GCP_ROUNDS = [
+    _gcp_round(RoundId.WAKE_IDLE_APP),
+    _gcp_round(RoundId.MAKE_SCHEMA_CHANGE_SAFELY),
+    _gcp_round(RoundId.RECOVER_DELETED_ORDER),
+    _gcp_round(
+        RoundId.PUT_MODEL_SCORE_IN_APP,
+        capability=(
+            "Managed reverse ETL from Unity Catalog Delta to operational Lakebase Postgres, "
+            "raced against a Serverless for Apache Spark batch writing the same change into "
+            "AlloyDB for PostgreSQL"
+        ),
+        scorecard_by_corner={
+            Corner.COST: (
+                "Published rates: the synced-table pipeline and the Spark batch each bill only "
+                "while a bout runs"
+            ),
+            Corner.SIMPLICITY: (
+                "One synced table against a Spark batch, its job file and JDBC driver in the "
+                "bucket, a staging table and ledger"
+            ),
+            Corner.PERFORMANCE: (
+                "Bell to the exact row in the app, with both integrations cold starting at "
+                "the bell"
+            ),
+        },
+        non_claims=[
+            (
+                "Both integrations cold start at the bell, and each lane's clock "
+                "contains its own start. Neither is warmed for the audience."
+            ),
+            (
+                "Google moves the AlloyDB lane's data: a Serverless for Apache Spark batch reads "
+                "the Delta table's files straight from the installation's bucket, around Unity "
+                "Catalog's permissions, lineage and audit, and writes them into AlloyDB for "
+                "PostgreSQL over its public address, through the installation's Cloud NAT. The "
+                "supported routes for an outside engine (credential vending, Iceberg REST, Delta "
+                "Sharing) would each put Databricks back in the lane."
+            ),
+            (
+                "One change, one verifier: one Delta commit feeds both lanes, and each lane is "
+                "read by the same query on the same client every 250 ms."
+            ),
+            (
+                "Nothing stands between bouts: the batch's job file and driver live in the "
+                "bucket, and the batch is submitted at the bell."
+            ),
+            "This is one live proof session, not a benchmark.",
+            "No dollar savings are claimed.",
+            "No full model-serving capability is claimed.",
+        ],
+    ),
+    _gcp_round(
+        RoundId.SURVIVE_CONNECTION_SPIKE,
+        capability=(
+            "Included pooling compared with AlloyDB for PostgreSQL's managed connection pooling"
+        ),
+        scorecard_by_corner={
+            Corner.COST: (
+                "Published rates include the 2 vCPU primary AlloyDB's managed pool runs on"
+            ),
+            Corner.SIMPLICITY: (
+                "Included Lakebase pooled endpoint versus 1 timed instance update that turns on "
+                "AlloyDB's managed connection pool"
+            ),
+            Corner.PERFORMANCE: (
+                "One server bell to observed exact 10,000 held client connections per lane; "
+                "runner-local ramp time and peak backend sessions are supporting evidence"
+            ),
+        },
+        non_claims=[
+            (
+                "Lakebase dispatches its first retained pooled client immediately at the "
+                "bell. Native login, ordinary roles, capacity, credentials, and endpoint "
+                "bindings are prepared automatically backstage."
+            ),
+            (
+                "The AlloyDB path performs 1 timed instance update: its managed connection pool "
+                "on, with its client limit raised to 10,100 in the same call. The cluster stands "
+                "warm, and its pool is proved off before the bell."
+            ),
+            (
+                "AlloyDB's managed pool answers on the instance's private address only, so its "
+                "lane's pooled-path gate and bout clients run from the lane's runner. AlloyDB's "
+                "smallest production primary has 16 GiB, twice Lakebase's memory. Direct "
+                "connections, a self-managed PgBouncer, the AlloyDB Auth Proxy and application "
+                "pooling were not compared."
+            ),
+            (
+                "AlloyDB's direct TLS encrypts without authenticating the server: its port "
+                "presents a certificate no root verifies, so the AlloyDB lane's clients require "
+                "TLS and verify no certificate. Lakebase's lane verifies its endpoint's "
+                "certificate against the public roots. AlloyDB's managed pool asks each client "
+                "for its password inside that TLS channel, and the AlloyDB lane's clients send it."
+            ),
+            (
+                "Each independent lane opens exactly 10,000 authenticated retained clients, "
+                "holds them for 30 seconds, and may spend up to "
+                f"{MAX_RETRIES} retried logins during establishment. "
+                "All 64 sampled queries must succeed with no sample retries. "
+                "9,999 fails. Each lane owns a distinct physical "
+                f"{GCP_ROUND5_RUNNER_SIZE} runner."
+            ),
+            (
+                "Multiplexing is read during the hold by a second database role on its own "
+                "direct connection, never inferred from the client count. Connect latency "
+                "p50, p95 and p99 are nearest-rank over raw, unrounded per-client "
+                "measurements. Runner-local ramp time is supporting evidence; the large "
+                "comparison clock is always server-observed bell to exact 10,000 held."
+            ),
+            (
+                "Lakebase's built-in PgBouncer product limit is up to 10,000 client "
+                "connections, not PostgreSQL backend sessions or simultaneous transactions. "
+                "The bout holds exactly that many per lane and proves multiplexing while "
+                "they are held. Direct AlloyDB connections, sustained throughput, and storm "
+                "resilience remain outside this comparison."
+            ),
+            "This is one live proof session, not a benchmark.",
+        ],
+    ),
+    _gcp_round(
+        RoundId.ANALYZE_LIVE_ORDERS,
+        capability=(
+            "Lakebase's built-in change feed into Delta, raced against a Datastream stream "
+            "reading the same checkout from AlloyDB for PostgreSQL and a Spark batch appending it "
+            "to Delta"
+        ),
+        scorecard_by_corner={
+            Corner.COST: (
+                "Published rates: the Datastream stream and the Spark batch bill only while a "
+                "bout runs"
+            ),
+            Corner.SIMPLICITY: (
+                "One built-in change feed against a Datastream stream, its two connection "
+                "profiles, a publication and replication slot, and a Spark batch merging its files"
+            ),
+            Corner.PERFORMANCE: (
+                "Bell to the exact order in the lakehouse, with the Datastream stream and the "
+                "Spark batch cold starting at the bell"
+            ),
+        },
+        non_claims=[
+            (
+                "The Datastream stream and the Spark batch cold start at the bell, and the "
+                "AlloyDB lane's clock contains both starts. Lakebase's change feed is built into "
+                "the database and always on, so its side has nothing to start."
+            ),
+            (
+                "Datastream is Google's log-based change capture for PostgreSQL: it reads "
+                "AlloyDB's logical replication slot and writes each change as a file in the "
+                "installation's bucket, and a Spark batch merges those files into a Delta table "
+                "Unity Catalog reads as an external table."
+            ),
+            (
+                "One checkout, one verifier: the bell commits the same order on both sources, "
+                "and each lane's Delta history is read by the same query on the same SQL "
+                "warehouse every second."
+            ),
+            (
+                "Each history keeps its own shape: Lakebase's feed writes a change type and "
+                "LSN, and the AlloyDB lane writes the order as Datastream captured it, with its "
+                "source metadata. The claim is the order's delivery, not identical tables."
+            ),
+            (
+                "The stream, its connection profiles, publication and slot are installed once "
+                "and standing, paused between bouts; the batch is submitted at the bell."
+            ),
+            "This is one live proof session, not a benchmark.",
+            "No dollar savings are claimed.",
+        ],
+    ),
+]
+
+
 def competitors_for(cloud: InstallationCloud) -> list[Competitor]:
     """The competitors an installation in `cloud` offers."""
 
-    return by_cloud(cloud, aws=COMPETITORS, azure=AZURE_COMPETITORS)
+    return by_cloud(cloud, aws=COMPETITORS, azure=AZURE_COMPETITORS, gcp=GCP_COMPETITORS)
 
 
 def rounds_for(cloud: InstallationCloud) -> list[RoundDefinition]:
     """The round definitions an installation in `cloud` offers."""
 
-    return by_cloud(cloud, aws=ROUNDS, azure=AZURE_ROUNDS)
+    return by_cloud(cloud, aws=ROUNDS, azure=AZURE_ROUNDS, gcp=GCP_ROUNDS)
 
 
 @lru_cache(maxsize=1)
@@ -616,6 +817,12 @@ _AZURE_PERSONA_PRESENTER = {
         "Azure Database for PostgreSQL also restores any point in time to a new server."
     ),
 }
+#: The same lines in GCP's words.
+_GCP_PERSONA_PRESENTER = {
+    ("software_engineer", "objection"): (
+        "AlloyDB for PostgreSQL also restores any point in time to a new cluster."
+    ),
+}
 
 
 def personas_for(cloud: InstallationCloud) -> tuple[Persona, ...]:
@@ -623,7 +830,9 @@ def personas_for(cloud: InstallationCloud) -> tuple[Persona, ...]:
 
     personas = load_personas()
     # The file's lines are AWS's own; another cloud's edition overrides the ones that name products.
-    overrides: dict[tuple[str, str], str] = by_cloud(cloud, aws={}, azure=_AZURE_PERSONA_PRESENTER)
+    overrides: dict[tuple[str, str], str] = by_cloud(
+        cloud, aws={}, azure=_AZURE_PERSONA_PRESENTER, gcp=_GCP_PERSONA_PRESENTER
+    )
     if not overrides:
         return personas
     return tuple(
@@ -675,7 +884,11 @@ def persona_by_id(persona_id: str, cloud: InstallationCloud = "aws") -> Persona:
 
 
 def competitor_by_id(competitor_id: CompetitorId) -> Competitor:
-    return next(item for item in (*COMPETITORS, *AZURE_COMPETITORS) if item.id == competitor_id)
+    return next(
+        item
+        for item in (*COMPETITORS, *AZURE_COMPETITORS, *GCP_COMPETITORS)
+        if item.id == competitor_id
+    )
 
 
 def round_by_id(
@@ -731,6 +944,14 @@ def round_by_id(
 _NO_SCALE_TO_ZERO = {
     CompetitorId.RDS_POSTGRES: "RDS PostgreSQL",
     CompetitorId.AZURE_POSTGRES: "Azure Database for PostgreSQL",
+    CompetitorId.ALLOYDB_POSTGRES: "AlloyDB for PostgreSQL",
+}
+#: What a competitor's reason adds after the rule, where a measurement is worth the room's time.
+_NO_SCALE_TO_ZERO_NOTE = {
+    CompetitorId.ALLOYDB_POSTGRES: (
+        " An AlloyDB instance stopped by its activation policy measured 412 s to start "
+        "(2026-11-09), and only an operator's command brings it back."
+    ),
 }
 
 
@@ -738,6 +959,7 @@ def _untimed_wake_reason(competitor: CompetitorId) -> str:
     return (
         f"{_NO_SCALE_TO_ZERO[competitor]} has no automatic scale-to-zero wake path; its "
         "capability is checked before the bell and only Lakebase is timed."
+        f"{_NO_SCALE_TO_ZERO_NOTE.get(competitor, '')}"
     )
 
 
@@ -804,7 +1026,20 @@ def build_presenter_pack(
 
     discovery_question = primary.questions.get("why") or next(iter(primary.questions.values()))
     cloud = competitor_cloud(competitor)
-    azure = by_cloud(cloud, aws=False, azure=True)
+    # The words that name the competitor's cloud's mover, where a round's differ by cloud.
+    live_orders_mover = by_cloud(
+        cloud,
+        aws="AWS DMS and Glue",
+        azure="the Azure Data Factory data flow",
+        gcp="the Datastream stream and its Spark batch",
+    )
+    # Round 1's untimed eligibility check, for a competitor with no scale-to-zero (design 6.1).
+    wake_check = by_cloud(
+        cloud,
+        aws=None,  # Aurora is timed; RDS has its own line below
+        azure="Azure PostgreSQL eligibility is checked before the bell and not timed.",
+        gcp="AlloyDB eligibility is checked before the bell and not timed.",
+    )
     if len(corners) == 1:
         remembered_metric = selected_round.scorecard_by_corner[corners[0]]
     else:
@@ -831,14 +1066,9 @@ def build_presenter_pack(
             "start; secondary pooled-path setup time, peak backend sessions, and "
             "nearest-rank connect p99"
         )
-    elif selected_round.id == RoundId.ANALYZE_LIVE_ORDERS and azure:
-        remembered_metric = (
-            "Bell to the exact order in the lakehouse on each lane, the Azure Data Factory "
-            "data flow cold starting at the bell"
-        )
     elif selected_round.id == RoundId.ANALYZE_LIVE_ORDERS:
         remembered_metric = (
-            "Bell to the exact order in the lakehouse on each lane, AWS DMS and Glue cold "
+            f"Bell to the exact order in the lakehouse on each lane, {live_orders_mover} cold "
             "starting at the bell"
         )
     if (
@@ -849,11 +1079,8 @@ def build_presenter_pack(
             "Lakebase stops after commit + read-back; RDS eligibility is checked before "
             "the bell and not timed."
         )
-    elif selected_round.id == RoundId.WAKE_IDLE_APP and azure:
-        stop_condition = (
-            "Lakebase stops after commit + read-back; Azure PostgreSQL eligibility is checked "
-            "before the bell and not timed."
-        )
+    elif selected_round.id == RoundId.WAKE_IDLE_APP and wake_check is not None:
+        stop_condition = f"Lakebase stops after commit + read-back; {wake_check}"
     elif selected_round.id == RoundId.WAKE_IDLE_APP:
         stop_condition = (
             "Each clock stops after commit and read-back of its run-unique value."
@@ -885,6 +1112,10 @@ def build_presenter_pack(
                 "Azure's path stops only after its built-in PgBouncer is on and an exact "
                 "transaction verifies through it."
             ),
+            gcp=(
+                "AlloyDB's path stops only after its managed connection pool is on and an exact "
+                "transaction verifies through it."
+            ),
         )
         stop_condition = (
             "Lakebase stops after its included pooled endpoint verifies an exact transaction. "
@@ -896,12 +1127,9 @@ def build_presenter_pack(
             "winner or margin is declared."
         )
     elif selected_round.id == RoundId.ANALYZE_LIVE_ORDERS:
-        integration = by_cloud(
-            cloud, aws="AWS DMS and Glue", azure="the Azure Data Factory data flow"
-        )
         stop_condition = (
             "The bell commits the same checkout on both sources and cold starts "
-            f"{integration}. Each lane's clock stops at its first read of the exact order, "
+            f"{live_orders_mover}. Each lane's clock stops at its first read of the exact order, "
             "once, in its own Delta history, polled every second on both lanes. A separate "
             "checkout must "
             "commit on each source."

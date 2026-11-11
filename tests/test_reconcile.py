@@ -13,6 +13,8 @@ from __future__ import annotations
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
+
 from server.cost_model import RateCard
 from server.manifest import DemoManifest
 from server.models import RoundId
@@ -20,17 +22,22 @@ from server.reconcile import (
     AURORA_CLUSTER,
     AURORA_WRITER,
     EC2_RUNNER,
+    INSTALLATION_REPAIR_COMMAND,
     IPV4_DRIFT,
     MISSING_RESIDENT,
     ORPHAN_EPHEMERAL,
     ORPHAN_FOREIGN_RUN,
     ORPHAN_UNEXPECTED,
+    PRESENCE_MISSING,
+    PRESENCE_UNVERIFIED,
     RDS_INSTANCE,
     RESIDENT,
+    InstallationPresence,
     ObservedResource,
     _carrying_cost,
     ephemeral_artifact_ids,
     expected_resources,
+    installation_repair_command,
     observed_from_descriptions,
     reconcile,
     reconcile_live,
@@ -522,3 +529,38 @@ def test_rates_are_taken_from_the_shared_card_not_reinvented() -> None:
     )
     expected = (rates.ec2_c7i_2xlarge_hour.usd + rates.public_ipv4_hour.usd) * Decimal(24)
     assert orphan.usd_per_day == expected
+
+
+def test_the_presence_sentences_are_each_installations_own_clouds() -> None:
+    """The banner's words follow `InstallationPresence.cloud`: AWS's are the ones they always were,
+    and a GCP installation's name GCP, AlloyDB, its project and its own installer."""
+
+    def gone(cloud: str) -> InstallationPresence:
+        return InstallationPresence(PRESENCE_MISSING, sealed=9, absent=2, cloud=cloud)
+
+    assert gone("aws").detail == (
+        "THE SEALED AWS INFRASTRUCTURE IS GONE: the account was read and 2 of 9 sealed resources "
+        "are absent from it. Every round that connects to Aurora or RDS will fail until they are "
+        "re-created. Run './antidemo setup', which re-applies Terraform and reseeds. Nothing "
+        "re-creates them from inside the server, by design."
+    )
+    assert InstallationPresence(PRESENCE_MISSING, sealed=9, absent=2) == gone("aws")
+    assert gone("gcp").detail == (
+        "THE SEALED GCP INFRASTRUCTURE IS GONE: the project was read and 2 of 9 sealed resources "
+        "are absent from it. Every round that connects to AlloyDB for PostgreSQL will fail until "
+        "they are re-created. Run './antidemo gcp-setup', which re-applies Terraform and reseeds. "
+        "Nothing re-creates them from inside the server, by design."
+    )
+    assert gone("gcp").capabilities == (
+        "every round backed by AlloyDB for PostgreSQL -- 2 of 9 sealed GCP resources are absent "
+        "from the project, so there is nothing for those rounds to connect to",
+    )
+    assert "the resource group was read" in gone("azure").detail
+    assert "Run './antidemo azure-setup'" in gone("azure").detail
+    blind = InstallationPresence(PRESENCE_UNVERIFIED, sealed=9, reason="why", cloud="gcp")
+    assert blind.detail.startswith("THE SEALED GCP INFRASTRUCTURE COULD NOT BE CHECKED: why.")
+    assert "the project was never read" in blind.detail
+    assert [installation_repair_command(cloud) for cloud in ("aws", "azure", "gcp")] == [
+        INSTALLATION_REPAIR_COMMAND, "./antidemo azure-setup", "./antidemo gcp-setup"]
+    with pytest.raises(ValueError, match="unknown installation cloud"):
+        installation_repair_command("oci")

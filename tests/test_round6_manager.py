@@ -207,6 +207,55 @@ async def test_lakebase_races_alone_where_the_aws_lane_is_not_installed() -> Non
     await manager.close()
 
 
+#: The other editions' competitors, and the cloud word each one's line names it by. The line said
+#: AWS on every cloud: a GCP Round 4 that AlloyDB won ended "AWS WINS · MARGIN 25.8S" (2026-11-10),
+#: and Round 6's line was built the same way.
+OTHER_CLOUDS = [
+    pytest.param("gcp", CompetitorId.ALLOYDB_POSTGRES, "AlloyDB", "GCP", id="gcp"),
+    pytest.param("azure", CompetitorId.AZURE_POSTGRES, "Azure PostgreSQL", "AZURE", id="azure"),
+]
+
+
+@pytest.mark.parametrize(("cloud", "competitor", "label", "word"), OTHER_CLOUDS)
+async def test_another_clouds_competitor_wins_under_its_clouds_name(
+    cloud: str, competitor: CompetitorId, label: str, word: str,
+) -> None:
+    engine = _engine(
+        FakeLane(LAKEBASE_LANE, "Lakebase", arrives_on_read=20),
+        FakeLane(COMPETITOR_LANE, label, arrives_on_read=1),
+    )
+    manager = RunManager(cloud=cloud, live_orders_factory=lambda _competitor: engine)
+    finished = await _bout(manager, competitor)
+
+    assert finished.state == SessionState.VERIFIED
+    assert finished.comparison is not None
+    assert finished.comparison.winner_lane_id == COMPETITOR_LANE
+    assert finished.remembered_result is not None
+    assert finished.remembered_result.startswith(f"{word} WINS · MARGIN ")
+    assert "AWS" not in finished.remembered_result
+    await manager.close()
+
+
+@pytest.mark.parametrize(("cloud", "competitor", "label", "word"), OTHER_CLOUDS)
+async def test_lakebase_races_alone_where_another_clouds_lane_is_not_installed(
+    cloud: str, competitor: CompetitorId, label: str, word: str,
+) -> None:
+    engine = _engine(FakeLane(LAKEBASE_LANE, "Lakebase", arrives_on_read=2))
+    manager = RunManager(cloud=cloud, live_orders_factory=lambda _competitor: engine)
+    created = await manager.create(_round_six(competitor))
+    await manager.start_arm(created.id)
+    armed = await _reach(manager, created.id, SessionState.ARMED)
+    assert armed.lanes[COMPETITOR_LANE].state == LaneState.NOT_SUPPORTED
+    await manager.start_run(created.id)
+    finished = await _reach(manager, created.id, SessionState.VERIFIED, SessionState.FAILED)
+
+    assert finished.state == SessionState.VERIFIED
+    assert finished.remembered_result is not None
+    assert finished.remembered_result.startswith("LAKEBASE ")
+    assert finished.remembered_result.endswith(f" · {word} LANE NOT INSTALLED")
+    await manager.close()
+
+
 async def test_prepare_decides_the_aws_lane_and_both_clocks_start_at_the_bell() -> None:
     """Nothing before Prepare's answer says the AWS lane is not installed.
 

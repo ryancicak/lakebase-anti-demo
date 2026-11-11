@@ -5,9 +5,11 @@ import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from math import ceil, floor
 from typing import Any, Protocol, TypeVar
 from uuid import uuid4
@@ -833,6 +835,171 @@ class InMemoryBoutLeaseStore:
 T = TypeVar("T")
 
 
+class ReusedConnections:
+    """A few open connections to one coordination endpoint, each lent to one operation at a time.
+
+    The GCP edition's alone (FINDINGS 65). On Google Cloud, opening a connection to a Lakebase
+    endpoint stalls for seconds every few minutes while an open one stays fast: on the live
+    installation a probe opening a new connection every second met a 7.9 s connect while a held
+    connection beside it answered at once, and the App's ``GET /api/bout/all`` took 5 to 16 s
+    some thirty times in ninety minutes with nothing in Postgres waiting, suspended or restarted.
+    A store that opens a connection per operation hands that stall to whichever operation meets
+    it, so the GCP App's coordination stores borrow open ones from here instead. AWS and Azure
+    have not shown the stall and keep a connection per operation, whose failure handling is
+    proven on both.
+
+    A borrowed connection has to be as good as a new one, and these rules are what make it so:
+
+    * Nobody waits on somebody else's operation: when every held connection is lent out, the
+      next caller opens one of its own.
+    * One is kept only if its operation ended without an exception and left it open, unbroken
+      and idle, younger than ``max_age_seconds``, and only while fewer than ``size`` are held.
+      Any exception closes it, a cancellation included: psycopg meets a cancel by waiting on the
+      same socket, so nothing can say what that socket holds afterwards. Stores here run explicit
+      transactions and transaction-scoped advisory locks, so a connection is never lent on from
+      inside a transaction; one an operation returned from mid-transaction is committed, as
+      ``async with connection:`` commits it, and then closed.
+    * Nothing tends the held connections in the background and no query checks them. A
+      connection that went stale while held is found by the operation that meets it, and the
+      store retries that operation once on a connection opened for the retry (``fresh=True``).
+
+    Every connection lent through one instance must be the same kind of connection -- one
+    endpoint, database and role, and the same session settings -- because any held one may be
+    lent to any caller. The ring-lease stores' connections are autocommit; the cost ledger's are
+    not, and must never be held in the same instance as theirs.
+    """
+
+    def __init__(
+        self,
+        *,
+        size: int = 4,
+        max_age_seconds: float = 1500.0,
+        close_timeout_seconds: float = 5.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if size < 1:
+            raise ValueError("ReusedConnections must be able to hold at least one connection")
+        self.size = size
+        # Twenty-five minutes. The store reuses an OAuth credential for 45 minutes and each one
+        # lasts an hour, so no connection is lent more than ten minutes past the credential it
+        # was opened with; one the endpoint ends sooner is found and replaced like any stale one.
+        self.max_age_seconds = max_age_seconds
+        self._close_timeout_seconds = close_timeout_seconds
+        self._clock = clock
+        # Each held connection with the clock reading when it was opened. The last one given
+        # back is the first one lent again, so the ones a lighter load stops needing go unlent
+        # and age out (`_take`).
+        self._idle: list[tuple[Any, float]] = []
+        # Closes still under way, each in a task of its own.
+        self._closing: set[asyncio.Future[Any]] = set()
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` has run. From then on, no connection is held."""
+        return self._closed
+
+    @asynccontextmanager
+    async def lend(
+        self,
+        open_connection: Callable[[], Awaitable[Any]],
+        *,
+        fresh: bool = False,
+    ) -> AsyncIterator[Any]:
+        """Lend one connection for one operation: an idle held one if usable, else a new one.
+
+        ``fresh=True`` always opens a new one. It is the retry after a failure, which must not
+        be handed another held connection that may have gone stale the same way.
+        """
+
+        held = None if fresh else self._take()
+        if held is None:
+            connection = await open_connection()
+            opened_at = self._clock()
+        else:
+            connection, opened_at = held
+        try:
+            yield connection
+        except BaseException:
+            self._retire(connection)
+            raise
+        await self._give_back(connection, opened_at)
+
+    async def close(self) -> None:
+        """Close every held connection; from here on, each lend opens one and closes it after.
+
+        Waits up to ``close_timeout_seconds`` for every close still under way, and never cancels
+        one: a close that outlasts the wait goes on in its own task.
+        """
+
+        self._closed = True
+        idle, self._idle = self._idle, []
+        for connection, _opened_at in idle:
+            self._retire(connection)
+        if self._closing:
+            await asyncio.wait(set(self._closing), timeout=self._close_timeout_seconds)
+
+    def _usable(self, connection: Any, opened_at: float) -> bool:
+        return (
+            not connection.closed
+            and not connection.broken
+            and connection.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+            and self._clock() - opened_at < self.max_age_seconds
+        )
+
+    def _take(self) -> tuple[Any, float] | None:
+        # Every held connection that can no longer be lent is closed here, not only one met on
+        # the way to a usable one: the most recent is lent first, so those a lighter load stops
+        # needing sit unlent at the bottom, and this is where they age out and close.
+        usable = []
+        for connection, opened_at in self._idle:
+            if self._usable(connection, opened_at):
+                usable.append((connection, opened_at))
+            else:
+                self._retire(connection)
+        self._idle = usable
+        return self._idle.pop() if self._idle else None
+
+    async def _give_back(self, connection: Any, opened_at: float) -> None:
+        if not self._closed and len(self._idle) < self.size and self._usable(connection, opened_at):
+            self._idle.append((connection, opened_at))
+            return
+        try:
+            if (
+                not connection.closed
+                and connection.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            ):
+                # What the operation left open is committed, as `async with connection:`
+                # commits it on a clean exit; the connection is then closed, not lent on.
+                await connection.commit()
+        finally:
+            self._retire(connection)
+
+    def _retire(self, connection: Any) -> None:
+        """Close ``connection`` in a task of its own, which never raises into the caller.
+
+        A task of its own because a close is often the cleanup after a cancellation: no
+        cancellation of the caller can cut it short, and the caller's own exception leaves at
+        once and unchanged. :meth:`close` waits for any still under way.
+        """
+
+        try:
+            closing = asyncio.ensure_future(connection.close())
+        except Exception:  # noqa: BLE001 - a connection being dropped must not fail its caller
+            LOGGER.debug("A coordination connection could not be closed", exc_info=True)
+            return
+        self._closing.add(closing)
+        closing.add_done_callback(self._close_finished)
+
+    def _close_finished(self, closing: asyncio.Future[Any]) -> None:
+        self._closing.discard(closing)
+        if not closing.cancelled() and closing.exception() is not None:
+            LOGGER.debug(
+                "A coordination connection did not close cleanly",
+                exc_info=closing.exception(),
+            )
+
+
 class LakebaseBoutLeaseStore:
     """A single-row, fenced lease shared by every Databricks App replica."""
 
@@ -850,6 +1017,7 @@ class LakebaseBoutLeaseStore:
         ring_key: str = RING_KEY,
         connector: Callable[..., Awaitable[Any]] = psycopg.AsyncConnection.connect,
         workspace_client: WorkspaceClient | None = None,
+        reuse: ReusedConnections | None = None,
     ) -> None:
         if not endpoint_name:
             raise ValueError("A dedicated Lakebase coordination endpoint is required")
@@ -867,6 +1035,10 @@ class LakebaseBoutLeaseStore:
         self._material_lock = asyncio.Lock()
         self._cached_token = ""
         self._token_refresh_at = 0.0
+        # The deployed GCP App's held connections, shared by every ring store it builds
+        # (`ReusedConnections`, FINDINGS 65). None on AWS and Azure, where each operation
+        # opens its own connection and closes it.
+        self._reuse = reuse
 
     async def _connection_material(self, *, force_refresh: bool = False) -> tuple[str, str, str]:
         async with self._material_lock:
@@ -897,6 +1069,28 @@ class LakebaseBoutLeaseStore:
                 raise RuntimeError("Lakebase coordination host, user, or credential is missing")
             return self.host, self.user, self._cached_token
 
+    async def _open_connection(self, *, force_refresh: bool) -> Any:
+        host, user, token = await self._connection_material(force_refresh=force_refresh)
+        return await self._connector(
+            host=host,
+            port=self.port,
+            dbname=self.database,
+            user=user,
+            password=token,
+            sslmode="require",
+            application_name="lakebase-anti-demo-coordination",
+            connect_timeout=15,
+            # A caller's timeout cannot end a call on a black-holed socket:
+            # psycopg waits on it again after cancelling. These bound a silent
+            # peer, never a slow statement, which the server still answers.
+            keepalives=1,
+            keepalives_idle=5,
+            keepalives_interval=5,
+            keepalives_count=3,
+            tcp_user_timeout=20_000,
+            autocommit=True,
+        )
+
     async def _run(self, operation: Callable[[Any], Awaitable[T]]) -> T:
         task = asyncio.current_task()
         # A cleanup that runs in an already-cancelled task enters with its count raised.
@@ -904,26 +1098,16 @@ class LakebaseBoutLeaseStore:
         last_error: BaseException | None = None
         for attempt in range(2):
             try:
-                host, user, token = await self._connection_material(force_refresh=attempt > 0)
-                connection = await self._connector(
-                    host=host,
-                    port=self.port,
-                    dbname=self.database,
-                    user=user,
-                    password=token,
-                    sslmode="require",
-                    application_name="lakebase-anti-demo-coordination",
-                    connect_timeout=15,
-                    # A caller's timeout cannot end a call on a black-holed socket:
-                    # psycopg waits on it again after cancelling. These bound a silent
-                    # peer, never a slow statement, which the server still answers.
-                    keepalives=1,
-                    keepalives_idle=5,
-                    keepalives_interval=5,
-                    keepalives_count=3,
-                    tcp_user_timeout=20_000,
-                    autocommit=True,
-                )
+                if self._reuse is not None:
+                    # A held connection when one is free. The retry gets one opened for it: it
+                    # must not be handed another held one that may have gone stale the same way.
+                    async with self._reuse.lend(
+                        partial(self._open_connection, force_refresh=attempt > 0),
+                        fresh=attempt > 0,
+                    ) as connection:
+                        async with connection.cursor() as cursor:
+                            return await operation(cursor)
+                connection = await self._open_connection(force_refresh=attempt > 0)
                 async with connection:
                     async with connection.cursor() as cursor:
                         return await operation(cursor)
@@ -983,6 +1167,8 @@ class LakebaseBoutLeaseStore:
         await self._run(create_schema)
 
     async def close(self) -> None:
+        # Held connections are not this store's to close: every ring store shares them, and
+        # whoever built them closes them once, after the stores (`app._close_runtime`).
         self._cached_token = ""
         self._token_refresh_at = 0.0
 
@@ -997,6 +1183,7 @@ class LakebaseBoutLeaseStore:
             ring_key=validate_ring_key(ring_key),
             connector=self._connector,
             workspace_client=self._workspace,
+            reuse=self._reuse,
         )
 
     @staticmethod
@@ -1345,7 +1532,15 @@ def _warn_inmemory_coordination_once() -> None:
     )
 
 
-def build_lease_store(*, ring_key: str = RING_KEY) -> BoutLeaseStore:
+def build_lease_store(
+    *,
+    ring_key: str = RING_KEY,
+    reuse: ReusedConnections | None = None,
+) -> BoutLeaseStore:
+    """The ring store this environment names; ``reuse`` is the GCP App's held connections.
+
+    A process-local ring has no connections, so it ignores ``reuse``.
+    """
     ring_key = validate_ring_key(ring_key)
     endpoint_name = os.environ.get(COORDINATION_ENDPOINT_ENV, "").strip()
     if not endpoint_name:
@@ -1371,4 +1566,5 @@ def build_lease_store(*, ring_key: str = RING_KEY) -> BoutLeaseStore:
         user=os.environ.get("ANTI_DEMO_COORDINATION_USER", ""),
         port=int(os.environ.get("ANTI_DEMO_COORDINATION_PORT", "5432")),
         ring_key=ring_key,
+        reuse=reuse,
     )

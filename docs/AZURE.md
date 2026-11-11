@@ -3,7 +3,8 @@
 The same six rounds, raced on Azure: Lakebase on an Azure Databricks workspace against
 **Azure Database for PostgreSQL** (Flexible Server), with Azure's own integrations wherever a
 round moves data. An installation is AWS or Azure for life. The Azure edition takes no AWS
-account, key, CLI or API anywhere, and `./bootstrap.sh` refuses an AWS value in its inputs.
+account, key, CLI or API anywhere, and `./bootstrap.sh` refuses an AWS value in its inputs. The
+Google Cloud edition is [docs/GCP.md](GCP.md).
 
 | Round | Azure's lane |
 | --- | --- |
@@ -16,7 +17,7 @@ account, key, CLI or API anywhere, and `./bootstrap.sh` refuses an AWS value in 
 
 ## What you need
 
-- **Tools:** `uv`, Node.js and `npm`, the Databricks CLI, the Azure CLI (`az`), Terraform 1.11 or
+- **Tools:** `uv`, Node.js and `npm`, the Databricks CLI, the Azure CLI (`az`), Terraform 1.12 or
   newer, `python3` and `jq`. Not the AWS CLI.
 - **An Azure identity, signed in with `az login --tenant <tenant>`,** that holds Contributor and User
   Access Administrator on the subscription or on the resource group. Terraform makes role

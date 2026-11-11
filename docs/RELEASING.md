@@ -12,6 +12,15 @@ The bar is evidence for one build. Any code change after a step passes starts
 the bar again on the new build: `run.sh` refuses an app that is not serving the
 checkout's commit, and a pass on the previous commit says nothing about this one.
 
+Each edition is its own installation and its own bar. AWS, Azure
+([AZURE.md](AZURE.md)) and Google Cloud ([GCP.md](GCP.md)) each get a test
+installation of their own, and each runs the lifecycle below, the bar, and the
+last uninstall to `ALL GONE`: that is the edition's cycle. A release is every
+edition's cycle on the same commit. A fix found on any one of them is a new
+commit, and every edition's cycle runs again on it: one checkout serves all three
+editions, so a pass on the previous commit says nothing about this one on any
+cloud.
+
 ## What it costs
 
 The whole bar takes a working day. The one command alone runs about seven and a half
@@ -62,6 +71,41 @@ past a step hides the defect the step exists to find.
    Aurora has paused (`seconds_until_auto_pause` is 300 in `infra/aws/aurora.tf`;
    give it ten minutes), then run `./bootstrap.sh --apply --reset-ready --yes`.
    Setup racing Aurora's resume is a failure this step found just before v1.0.0.
+
+### On Azure and Google Cloud
+
+The same lifecycle, in the same order and with nothing done on the side, with
+each edition's own commands:
+
+1. **Fresh install** is the same `./bootstrap.sh --apply --deploy-app --yes`. It
+   hands the run to the edition's installer, which deploys the App last.
+2. **Uninstall** needs nothing exported. `./antidemo azure-cleanup` or
+   `./antidemo gcp-cleanup` lists what is there and removes nothing; with `--yes`
+   it removes it, proves ALL GONE itself, and only then archives the generation
+   (`.anti-demo-azure/` or `.anti-demo-gcp/`) rather than deleting it. On Google
+   Cloud, require `ALL GONE` a second time, from the independent check:
+
+   ```bash
+   .venv/bin/python scripts/release_bar/gcp_gone.py .
+   ```
+
+   `gcp_gone.py` reads the archived generation's manifest, App record and
+   Terraform state, and counts again, read-only, what is left of the
+   installation: what carries the run's label, each answer of Cloud Asset's search
+   read again directly, because its index lags a delete by minutes; every AlloyDB
+   backup that carries the run's label or was taken of one of its clusters,
+   which AlloyDB keeps after the cluster is gone; the unlabeled resources, by
+   name; any IAM binding that names the installation's service accounts; and the
+   App, the Lakebase projects, the Unity Catalog objects and the secret scope.
+   Its last line is `ALL GONE` or `LEFT: <n> resources`, and a read that failed
+   makes it exit 2, never pass. The Azure edition has no such script: its
+   uninstall's own ALL GONE is the proof, and it does not read the App again, so
+   check the App is gone by hand, as on AWS.
+3. **Reinstall into the same directory** is the same command again.
+4. **Re-run the installer on an idle installation** has no counterpart on
+   either edition. It exists for Aurora's resume, and neither Flexible Server nor
+   AlloyDB pauses by itself. Running the one command again on a ready
+   installation is the restart step's redeploy on both (below).
 
 ## 3. The one command
 
@@ -119,6 +163,44 @@ example. The install's own policies in [docs/iam](iam/) do not grant all of thos
 listings, so the AWS key in `.env.bootstrap` needs account-wide read access for
 the bar.
 
+### On Azure and Google Cloud
+
+`run.sh` is the AWS edition's one command. Its waves race Aurora and RDS, and its
+restart step redeploys with `./bootstrap.sh --deploy-only`, which the Azure and
+Google Cloud editions refuse: they install and redeploy with `--apply` alone. On
+those two editions the same steps run in the same order, one at a time, from the
+root of the test installation's checkout (the `.` below), each script run as
+`.venv/bin/python scripts/release_bar/<script>`, with `ANTI_DEMO_APP_URL` and
+`ANTI_DEMO_PROFILE` set as above; on Azure that profile must be an OAuth one
+([Testing it](AZURE.md#testing-it)). Before each chaos phase, backup, restart,
+crash and the leak check, wait for `ready.py --wait 2400` to say every round is
+READY, as `run.sh` does. Each edition has one opponent, so every chaos phase
+runs once, against it, where `run.sh` runs each against Aurora and then RDS.
+`chaos.py` and `restart.py` judge a pass as they do on AWS.
+
+| Step | Azure | Google Cloud |
+|---|---|---|
+| preflight | The checkout has no uncommitted changes, and `ready.py --expect-commit <commit> --wait 2400` passes. The edition's deploy stamps the commit `/api/version` reports, as `bootstrap.sh` does. | The same. |
+| chaos | `chaos.py` with `CHAOS_COMPETITOR=azure_postgres`: the six waves with all six rounds at once, then each round alone. | `chaos.py` with `CHAOS_COMPETITOR=alloydb_postgres`, the same phases. |
+| backup | `azure_backup.py . ROUND OUT_DIR` for Rounds 2, 3 and 5; no server stands for Round 1. A `full-proof` bout runs while Azure takes an on-demand backup of the round's source, and the backup is deleted after. It passes when the bout passed and its bell rang while the backup was in progress. Azure takes no on-demand backup of a Burstable server, which Rounds 2 and 3's sources are, so on those two it reports inconclusive (exit 2); Round 5's server runs it. Unlike AWS's step, it runs no Round 5 seal check. | `gcp_backup.py . ROUND OUT_DIR` for Rounds 2, 3 and 5; no cluster stands for Round 1. The backup is asked for between making the bout's fight card and arming it, because a backup of a nearly empty cluster can end before a bout started the usual way rings its bell. It passes when the bout passed with no isolation failure and the backup was still in progress once the bell rang. The backup carries the run's labels, so one a failed delete leaves is still found at ALL GONE. It runs no Round 5 seal check either. |
+| restart | `restart.py --after-bell 90 --competitor azure_postgres <evidence>/restart` over Rounds 2 to 6, Round 4 named first: on Azure it can take minutes to arm. When it writes `READY_FOR_RESTART`, run `./bootstrap.sh --apply --deploy-app --yes` in the checkout from a shell, and write `DEPLOY_FAILED` beside it if that fails, as `run.sh` does. The command resumes the ready installation and deploys only the App. | `restart.py --after-bell 90 --competitor alloydb_postgres <evidence>/restart` over Rounds 2 to 6, with the same redeploy. There it resumes the ready installation, applies `infra/gcp` again only if its files changed, reinstalls Round 5's runners only if theirs did, and deploys the App. |
+| crash | `restart.py --after-bell 20 --stop-start --competitor azure_postgres` for Rounds 2 and 3 as well as 4 and 6, each followed by one `full-proof` chaos bout of that round. A copy finishes before a redeploy lands, so only a stop and start lands inside one. | `restart.py --after-bell 20 --stop-start --competitor alloydb_postgres` for Rounds 4 and 6, each followed by one `full-proof` chaos bout of that round. |
+| leaks | `azure_leftovers.py . --wait 1800`: no Round 2 or 3 copy standing, no data flow run of Round 4 or 6 still going, and Round 5's PgBouncer off. | `gcp_leftovers.py . --wait 1800`: no Round 2 or 3 copy or its primary standing, no Spark batch of the run that has not ended, Round 6's stream not reading at rest, and Round 5's managed pool off with no update in flight. A read Google still refuses at the end fails it (exit 2). |
+| lease | `azure_lease_check.py .`: `lease_check.py`'s rules, over every resource Terraform made in the installation's resource group. It runs no Terraform: the plan half is a `terraform plan` of `infra/azure` by hand, which must propose nothing. | `gcp_lease_check.py . --plan`: `lease_check.py`'s rules, over what Terraform made in the project, and a `terraform plan` of `infra/gcp` through the installer's own code, which applies nothing and fails on any proposed change. Give it a `--wait`: the App's keeper leaves the clusters alone while a bout holds the ring and comes back to them ten minutes later. |
+
+Write the evidence where `run.sh` would, and `summarize.py` reads it as it reads
+`run.sh`'s: each chaos phase through `EVIDENCE_DIR=<evidence>/chaos/<phase>`, the
+restart into `<evidence>/restart`, each crash into `<evidence>/crash-<round>`, and
+one tab-separated line per step in `<evidence>/steps.tsv`: its name
+(`chaos-<phase>` for a chaos phase, `restart`, `crash-<round>`), its exit status,
+and when it started and finished. Then uninstall the test installation as
+section 2 says for its edition, and require `ALL GONE` once more.
+
+On Azure the step scripts read as `az login` in the installation's tenant. On
+Google Cloud they read as the operator signed in with `gcloud auth login`, the
+identity the installer and its removal use, and `gcp_lease_check.py --plan` also
+needs the application-default credentials Terraform uses.
+
 ## 4. Reading a failure
 
 `summary.md` names each failed scenario. Behind it:
@@ -164,14 +246,14 @@ off on its way back is. The app's own 503 still fails the scenario.
 
 ## 5. Tag
 
-With every step passed on one commit:
+With every edition's cycle passed on one commit:
 
 1. That commit already carries the new version in `pyproject.toml` and
    `frontend/package.json` (a test holds them equal). Bumping it afterwards is a
    change like any other, and the bar is evidence for one build.
 2. Tag it: `git tag -a v<version> <commit> -m "v<version>"` and push the tag.
 3. Publish a GitHub release whose notes say what changed, how it was verified
-   (from `summary.md`), and what is still known to be limited.
+   (from each edition's `summary.md`), and what is still known to be limited.
 4. Say in the upgrade notes what an existing installation must run before
    `./bootstrap.sh --deploy-only --yes`: `./antidemo runner refresh` if the
    Round 5 runner changed since the last release, and
@@ -180,4 +262,7 @@ With every step passed on one commit:
    creates nor grants coordination tables, and the app then refuses to boot;
    `--apply --reset-ready` is not the upgrade either, because it resets both
    database lanes. [Upgrading from v1.1.1](DEPLOY.md#upgrading-from-v111) is the
-   sequence.
+   sequence. An Azure or Google Cloud installation upgrades with its edition's
+   one command, `./bootstrap.sh --apply --deploy-app --yes`, run again in its
+   folder; say whether anything must come before it, as
+   [Upgrading from v1.3.1](DEPLOY.md#upgrading-from-v131) does.

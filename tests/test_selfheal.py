@@ -323,6 +323,74 @@ def test_the_deployed_refusal_never_names_a_superseded_generation(
     assert "state directory on the operator's machine" in described
 
 
+def test_the_deployed_refusal_is_the_aws_sentence_it_always_was(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTI_DEMO_MANIFEST", raising=False)
+    assert selfheal.deployed_refusal() == selfheal.deployed_refusal("aws") == (
+        "RECOVERY CANNOT RUN HERE. This is the deployed Databricks App, and its inability to "
+        "re-create anything is physical rather than a policy: it has no Terraform state (the "
+        "state file is a local file under the installation's state directory on the operator's "
+        "machine), no terraform, aws or databricks binaries, and no manifest path at all -- the "
+        "manifest arrives as a secret environment variable -- so it cannot even take the "
+        "mutation lock that guards a mutation. Run './antidemo setup' from a checkout on the "
+        "operator's machine. This screen will notice when it finishes."
+    )
+
+
+@pytest.mark.parametrize("cloud, cli, installer", [
+    ("azure", "az", "./antidemo azure-setup"),
+    ("gcp", "gcloud", "./antidemo gcp-setup"),
+])
+def test_the_deployed_refusal_names_the_editions_own_cli_and_installer(
+    monkeypatch: pytest.MonkeyPatch, cloud: str, cli: str, installer: str
+) -> None:
+    """The GCP edition's deployed App told its operator it had no aws binary and to run
+    './antidemo setup' (2026-11-10). Each edition names the CLI its installer needs and the
+    installer itself."""
+    monkeypatch.delenv("ANTI_DEMO_MANIFEST", raising=False)
+    text = selfheal.deployed_refusal(cloud)
+    assert f"no terraform, {cli} or databricks binaries" in text
+    assert f"Run '{installer}' from a checkout on the operator's machine." in text
+    assert "aws or databricks" not in text and "'./antidemo setup'" not in text
+    assert text == selfheal.deployed_refusal("aws").replace(
+        "no terraform, aws or", f"no terraform, {cli} or").replace(
+        "'./antidemo setup'", f"'{installer}'")
+
+
+async def test_the_deployed_gcp_app_tells_its_operator_gcps_own_remedy(
+    installation: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The backstage banner of the GCP edition's first deployed App (2026-11-10): an AWS
+    sweep's words over a Google Cloud project, and an AWS installer's remedy."""
+    from test_manifest_v9 import gcp_manifest
+
+    from server.reconcile import InstallationPresence as Presence
+
+    save_manifest(gcp_manifest(), installation)
+    _deployed(monkeypatch)
+    _presence(monkeypatch, Presence(
+        PRESENCE_UNVERIFIED, sealed=9, cloud="gcp",
+        reason="the project could not be read (GcpError: PERMISSION_DENIED)"))
+    app = FastAPI()
+    app.include_router(router)
+    app.state.run_manager = type("RunManager", (), {"cloud": "gcp"})()
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://anti-demo.test") as client:
+        rendered = (await client.get(
+            "/api/installation", headers={"x-forwarded-email": "operator@example.com"})).json()
+        refused = await client.post("/api/installation/recover", json={"confirm": "x"})
+
+    assert rendered["audience"] == selfheal.AUDIENCE_OPERATOR and rendered["cloud"] == "gcp"
+    assert rendered["detail"].startswith("THE SEALED GCP INFRASTRUCTURE COULD NOT BE CHECKED")
+    assert rendered["recovery"]["code"] == "deployed"
+    for text in (rendered["recovery"]["refusal"], refused.json()["detail"]):
+        assert "no terraform, gcloud or databricks binaries" in text
+        assert "Run './antidemo gcp-setup' from a checkout" in text
+        assert "aws or databricks" not in text and "'./antidemo setup'" not in text
+    assert refused.status_code == 403
+
+
 # ---------------------------------------------------------------------------
 # Who is reading this screen
 #

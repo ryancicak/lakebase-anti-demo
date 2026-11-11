@@ -270,6 +270,33 @@ table is missing or ungranted, startup refuses rather than installing no power
 store and serving anyway. `antidemo renew` is not the upgrade either: its
 Round 5 re-seal can create this table, but it never grants it to the app.
 
+### Upgrading from v1.3.1
+
+v1.4.0 adds the Google Cloud edition ([GCP.md](GCP.md)). For an AWS or Azure
+installation it changes neither the coordination schema nor the Round 5 runner's
+files, nor `infra/aws` or `infra/azure`, and an AWS or Azure manifest reads as it
+did: the schema grew a cloud, not a migration. So the usual redeploy is the
+whole upgrade. From the checkout the installation was made from, while nobody is
+presenting:
+
+```bash
+git pull                     # or check out the release tag
+uv sync --locked             # a no-op unless uv.lock changed
+./bootstrap.sh --deploy-only
+```
+
+An Azure installation takes the same first two steps in its own folder, then its
+edition's one command, `./bootstrap.sh --apply --deploy-app --yes`: the Azure and
+Google Cloud editions refuse `--deploy-only`. On a ready installation that
+command deploys only the App, and it reinstalls Round 5's runners only when their
+files differ from the ones they run, which v1.4.0 leaves as they were. An
+installation on v1.3.0, on either edition, takes the same steps.
+
+The Google Cloud edition is new in v1.4.0, so there is no earlier release of it
+to upgrade from. Its one command, run again in its folder, is its redeploy: it
+resumes the ready installation, applies `infra/gcp` again only if its files
+changed, reinstalls Round 5's runners only if theirs did, and deploys the App.
+
 ### Upgrading from v1.2.2
 
 v1.3.0 changes the Round 5 runner: a held client the server resets is now

@@ -125,7 +125,9 @@ describe('the fight card ring in costume', () => {
   it('puts the pumpkin and the same Frankenstein in the ring in every round, against either opponent', () => {
     halloweenClock.now = () => IN_SEASON
     let awayBoxers = 0
-    for (const competitor of ['aurora_serverless_v2', 'rds_postgres'] as const) {
+    // The offline catalog's rounds list the two AWS competitors, so only those put a boxer in the
+    // away corner; the other editions' ids still dress the home corner and index the palette.
+    for (const competitor of ['aurora_serverless_v2', 'rds_postgres', 'azure_postgres', 'alloydb_postgres'] as const) {
       for (const round of FALLBACK_CATALOG.rounds) {
         const { container, unmount } = renderRing(round.id, competitor)
         expect(container.querySelector('#ring-home')).toHaveAttribute('data-costume', 'pumpkin')

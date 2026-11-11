@@ -121,6 +121,7 @@ function copyKind(session: DemoSession, laneId: LaneId): string {
     aurora: 'a point-in-time clone',
     rds: 'a point-in-time restore',
     azure: 'a point-in-time restore',
+    alloydb: 'a point-in-time restore to a new cluster',
   })
 }
 
@@ -227,6 +228,7 @@ function liveOrdersCommentary(session: DemoSession): LiveCommentary {
     aurora: 'DMS and Glue are starting cold',
     rds: 'DMS and Glue are starting cold',
     azure: 'the data flow is starting cold',
+    alloydb: 'the Datastream stream and its Spark batch are starting cold',
   })
   const lanes = LANE_IDS.map((laneId) => {
     const lane = session.lanes[laneId]
@@ -284,6 +286,7 @@ function pooledPathCommentary(session: DemoSession, connected: boolean): LiveCom
     aurora: ['building an RDS Proxy', 'the Proxy is up', 'still building its Proxy'],
     rds: ['building an RDS Proxy', 'the Proxy is up', 'still building its Proxy'],
     azure: ['switching on PgBouncer and raising its client limit', 'PgBouncer is on', 'still switching on PgBouncer'],
+    alloydb: ['switching on AlloyDB’s managed connection pool and raising its client limit', 'the managed pool is on', 'still switching on the managed pool'],
   })
   const runtime = session.round5_runtime?.protocol === ROUND_FIVE_BELL_PROTOCOL ? session.round5_runtime : null
 

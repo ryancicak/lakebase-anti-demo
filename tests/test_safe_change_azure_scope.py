@@ -45,8 +45,10 @@ def test_a_scope_never_carries_the_other_clouds_identity() -> None:
     with pytest.raises(ValueError, match="no Azure subscription"):
         SafeChangeOwnershipScope(**COMMON, aws_account_id="123456789012", aws_region="us-west-2",
                                  azure_subscription_id=SUBSCRIPTION)
-    with pytest.raises(ValueError, match="cloud must be"):
-        SafeChangeOwnershipScope(**COMMON, cloud="gcp")
+    with pytest.raises(ValueError, match="no GCP project"):
+        azure_scope(gcp_project_id="someone-elses-project")
+    with pytest.raises(ValueError, match="cloud must be aws, azure or gcp"):
+        SafeChangeOwnershipScope(**COMMON, cloud="oci")
 
 
 def test_an_aws_scope_still_validates_exactly_as_before() -> None:
