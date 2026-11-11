@@ -11,7 +11,11 @@ guest-attribute key it writes is one segment (run 9, 2026-11-10: a key with a sl
 with 400 and crash-looped the watcher). And that each thread's control-plane connection is kept
 between the harness's calls, proved before it is lent again and replaced when dead, aged, rotated
 or opened by another process (FINDINGS 65, 2026-11-11: a new connection to a Lakebase endpoint on
-Google Cloud stalls now and then for seconds, and the harness opened one per heartbeat).
+Google Cloud stalls now and then for seconds, and the harness opened one per heartbeat). And that
+a login the server answers with an internal error (XX000) is retried in its slot like a refused
+one, inside the harness's own budgets, by the parent and by every spawned worker, and journaled in
+the server's words (FINDINGS 79, 2026-11-11: one such login failed a bout on an endpoint fixed at
+2 CU; Ryan: "Retry it, both lanes").
 """
 
 from __future__ import annotations
@@ -20,13 +24,17 @@ import asyncio
 import base64
 import inspect
 import json
+import os
 import random
 import re
 import socket
 import ssl
 import struct
+import subprocess
 import sys
+import textwrap
 import threading
+import time
 import urllib.error
 from collections.abc import Callable
 from io import BytesIO
@@ -204,14 +212,20 @@ PASSWORD = "correct horse battery staple"
 
 @pytest.fixture
 def fanin(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The sealed fan-in itself, as a VM imports it, with what `require_tls_for` replaces in it
+    """The sealed fan-in itself, as a VM imports it, with what the shims replace in it (the
+    client's TLS upgrade, login and message handling, a lane's diagnostics, the retried codes)
     put back after each test: every test that imports the module shares it."""
 
     client = round5_fanin.PostgresClient
-    for name in ("_start_tls", "_authentication_inner"):
+    for name in ("_start_tls", "_authentication_inner", "_handle_message", "connection_lost"):
         monkeypatch.setattr(client, name, vars(client)[name])
+    lane = round5_fanin.LaneRuntime
+    monkeypatch.setattr(lane, "record_connection_diagnostic",
+                        vars(lane)["record_connection_diagnostic"])
     monkeypatch.setattr(round5_fanin, "connect_runner_database",
                         round5_fanin.connect_runner_database)
+    monkeypatch.setattr(round5_fanin, "RETRYABLE_CONNECT_CODES",
+                        round5_fanin.RETRYABLE_CONNECT_CODES)
     return round5_fanin
 
 
@@ -470,6 +484,397 @@ async def test_the_flag_is_put_back_when_the_harness_refuses_a_malformed_challen
     assert refusal(client) == "sasl_challenge_malformed"
     assert client.tls_verified is False and client.tls_mode == "require"
     assert len(wire.writes) == 1 and wire.aborted
+
+
+# A login the server answers with an internal error, retried like a refused one (FINDINGS 79) -----
+
+#: The codes the harness retries as AWS seals it: a login a pooler or a front door refused or
+#: dropped (`round5_fanin.RETRYABLE_CONNECT_CODES`).
+SEALED_RETRYABLE_CODES = frozenset({
+    "postgres_error_08p01", "postgres_error_53300", "postgres_error_57p03",
+    "connection_lost_before_authentication", "connect_failed"})
+
+
+def server_error(sqlstate: str, text: str) -> bytes:
+    """The ErrorResponse a server fails a login with: its severity, SQLSTATE and message."""
+
+    return message(b"E", b"SFATAL\0VFATAL\0C%s\0M%s\0\0" % (sqlstate.encode(), text.encode()))
+
+
+#: One lost login each, bout 8 and the fresh installation's first bout (FINDINGS 69, 79). The
+#: message is made up: the harness kept no XX000's.
+INTERNAL_ERROR = server_error("XX000", "internal error: pooled login failed")
+REFUSED = server_error("08P01", "no more connections allowed (max_client_conn)")
+LOGGED_IN = authentication(3) + POOL_READY
+
+
+def scripted_logins(monkeypatch: pytest.MonkeyPatch, *answers: bytes) -> list[Any]:
+    """Every connect the harness makes, answered as a TLS server answers: 'S' to its SSLRequest,
+    the handshake, then the next of `answers` once the harness has written its startup message,
+    with no pause between the harness's tries. Returns the clients it made, in order."""
+
+    loop = asyncio.get_running_loop()
+    pending = list(answers)
+    made: list[Any] = []
+
+    async def start_tls(transport: Any, protocol: Any, context: ssl.SSLContext, *,
+                        server_side: bool, server_hostname: str,
+                        ssl_handshake_timeout: float) -> Wire:
+        # Delivered once the harness's upgrade has gone on to write the startup message.
+        loop.call_soon(protocol.data_received, pending.pop(0))
+        return Wire(tls=True)
+
+    async def create_connection(factory: Callable[[], Any], *_args: Any,
+                                **_kwargs: Any) -> tuple[Any, Any]:
+        client = factory()
+        made.append(client)
+        client.connection_made(Wire(tls=False))
+        client.data_received(b"S")
+        return client.transport, client
+
+    monkeypatch.setattr(loop, "start_tls", start_tls)
+    monkeypatch.setattr(loop, "create_connection", create_connection)
+    monkeypatch.setattr(round5_fanin, "CONNECT_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(round5_fanin, "RECONNECT_BACKOFF_SECONDS", (0.0,) * 6)
+    return made
+
+
+def lane_runtime(**changes: Any) -> Any:
+    """One shard of the Lakebase lane from its bell, as `execute_fanin` makes it, to hold one
+    client: its database binding, and the verify-full context every lane is handed."""
+
+    runtime = round5_fanin.LaneRuntime(
+        lane_id="lakebase",
+        database={"host": LAKEBASE_HOST, "port": 5432, "dbname": "anti_demo",
+                  "user": round5_fanin.CLIENT_ROLE, "password": PASSWORD,
+                  "credential_sha256": "c" * 64},
+        observer_database={},
+        application_name=f"{round5_fanin.APP_PREFIX}-test-lakebase",
+        ssl_context=ssl.create_default_context(),
+        target_clients=1,
+        hold_window=round5_fanin.HoldWindow.local(),
+        reconnect_enabled=True,
+        t0_ns=time.monotonic_ns())
+    for name, value in changes.items():
+        setattr(runtime, name, value)
+    return runtime
+
+
+def test_the_shim_takes_in_exactly_the_internal_error_code_and_once(fanin: Any) -> None:
+    # The harness as AWS runs it: XX000 is not a code it retries.
+    assert fanin.RETRYABLE_CONNECT_CODES == SEALED_RETRYABLE_CODES
+    sealed = (fanin.contract_sha256(), fanin.config_sha256(), fanin.generator_sha256(),
+              fanin.capacity_model_sha256())
+    gcp_runner.retry_internal_error_logins(fanin)
+    assert fanin.RETRYABLE_CONNECT_CODES == SEALED_RETRYABLE_CODES | {"postgres_error_xx000"}
+    assert isinstance(fanin.RETRYABLE_CONNECT_CODES, frozenset)
+    gcp_runner.retry_internal_error_logins(fanin)
+    assert fanin.RETRYABLE_CONNECT_CODES == SEALED_RETRYABLE_CODES | {"postgres_error_xx000"}
+    # No budget moves, and none of the digests the arm seals reads the set.
+    assert (fanin.MAX_RETRIES, fanin.PARTITION_RETRY_BUDGET, fanin.MAX_RETRIES_PER_CLIENT) == (
+        100, 25, 3)
+    assert (fanin.contract_sha256(), fanin.config_sha256(), fanin.generator_sha256(),
+            fanin.capacity_model_sha256()) == sealed
+
+
+async def test_a_login_answered_xx000_once_is_retried_and_the_lane_reaches_its_target(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The fresh installation's first bout (FINDINGS 79): one login Lakebase's pooled endpoint
+    # answered XX000, awake and fixed at 2 CU, failed the bout. Retried, it is one of the 100.
+    gcp_runner.retry_internal_error_logins(fanin)
+    made = scripted_logins(monkeypatch, INTERNAL_ERROR, LOGGED_IN)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    assert (runtime.initiated, runtime.authenticated, runtime.terminal_failures) == (1, 1, 0)
+    assert runtime.retries == 1 and runtime.failure_codes == {}
+    assert runtime.connection_diagnostics == [
+        {"ordinal": 0, "stage": "connect_retry", "code": "postgres_error_xx000"}]
+    # Retried in its slot: the lane keeps one client for it, the one that logged in.
+    assert len(made) == 2 and runtime.clients == [made[1]] and made[0].transport.aborted
+    assert made[1].ready and made[1].tls_verified
+    # At its target, every client held, its time counted from the bell through the retry.
+    assert runtime.held_now == runtime.target_clients == 1
+    assert runtime.target_elapsed_ns is not None and runtime.target_elapsed_ns > 0
+
+
+async def test_without_the_shim_the_same_login_is_terminal_as_aws_runs_it(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    made = scripted_logins(monkeypatch, INTERNAL_ERROR, LOGGED_IN)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    assert (runtime.authenticated, runtime.terminal_failures, runtime.retries) == (0, 1, 0)
+    assert runtime.failure_codes == {"postgres_error_xx000": 1}
+    assert runtime.connection_diagnostics == [
+        {"ordinal": 0, "stage": "connect", "code": "postgres_error_xx000"}]
+    assert len(made) == 1 and runtime.target_elapsed_ns is None
+
+
+async def test_a_login_that_keeps_getting_xx000_is_terminal_under_its_own_code(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    gcp_runner.retry_internal_error_logins(fanin)
+    # Past its slot's three tries, the fourth answer is terminal.
+    made = scripted_logins(monkeypatch, *[INTERNAL_ERROR] * 4)
+    runtime = lane_runtime()
+    await fanin._open_client(runtime, runtime.t0_ns)
+    assert len(made) == 4 and runtime.retries == fanin.MAX_RETRIES_PER_CLIENT == 3
+    assert (runtime.authenticated, runtime.terminal_failures) == (0, 1)
+    assert runtime.failure_codes == {"postgres_error_xx000": 1}
+    assert [item["stage"] for item in runtime.connection_diagnostics] == [
+        "connect_retry", "connect_retry", "connect_retry", "connect"]
+    assert {item["code"] for item in runtime.connection_diagnostics} == {"postgres_error_xx000"}
+    # With its shard's budget spent, the first answer is: XX000 has no budget of its own.
+    made = scripted_logins(monkeypatch, INTERNAL_ERROR, LOGGED_IN)
+    runtime = lane_runtime(retries=fanin.PARTITION_RETRY_BUDGET)
+    await fanin._open_client(runtime, runtime.t0_ns)
+    assert len(made) == 1 and runtime.retries == fanin.PARTITION_RETRY_BUDGET
+    assert (runtime.terminal_failures, runtime.failure_codes) == (1, {"postgres_error_xx000": 1})
+
+
+@pytest.mark.parametrize("shimmed", [True, False], ids=["gcp", "as-aws-runs-it"])
+async def test_a_reset_held_clients_reconnect_answered_xx000_is_tried_again_on_gcp(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch, shimmed: bool) -> None:
+    # The reconnect of a held client the server reset reads the same set (SERVER_RESET_RULE).
+    if shimmed:
+        gcp_runner.retry_internal_error_logins(fanin)
+    made = scripted_logins(monkeypatch, LOGGED_IN, INTERNAL_ERROR, LOGGED_IN)
+    runtime = lane_runtime()
+    await fanin._open_client(runtime, runtime.t0_ns)
+    made[0].connection_lost(ConnectionResetError("Connection reset by peer"))  # as the loop would
+    await fanin._settle_reconnects([runtime])
+
+    reconnects = [item for item in runtime.connection_diagnostics
+                  if item["stage"].startswith("reconnect")]
+    if shimmed:
+        # Every try is a retry from the shard's budget: the one answered XX000, the one that held.
+        assert (runtime.reconnected_after_reset, runtime.terminal_failures, runtime.retries) == (
+            1, 0, 2)
+        assert runtime.clients == [made[2]] and runtime.held_now == 1
+        assert reconnects == [
+            {"ordinal": 0, "stage": "reconnect_retry", "code": "postgres_error_xx000"},
+            {"ordinal": 0, "stage": "reconnect", "code": "server_reset_reconnected"}]
+    else:
+        assert (runtime.reconnected_after_reset, runtime.terminal_failures, runtime.retries) == (
+            0, 1, 1)
+        assert runtime.failure_codes == {"postgres_error_xx000": 1} and len(made) == 2
+        assert reconnects == [{"ordinal": 0, "stage": "reconnect", "code": "postgres_error_xx000"}]
+
+
+@pytest.mark.parametrize(("shimmed", "stage"), [(True, "connect_retry"), (False, "connect")],
+                         ids=["retried", "terminal"])
+async def test_each_login_answered_xx000_is_journaled_once_in_the_servers_words(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch, shimmed: bool, stage: str) -> None:
+    # FINDINGS 79: the harness keeps an ErrorResponse's SQLSTATE alone, so no XX000's message had
+    # been seen. One line for each such login, naming what the harness decided; none for another
+    # code; and the login's own record is the harness's, as without the journal.
+    if shimmed:
+        gcp_runner.retry_internal_error_logins(fanin)
+    lines: list[str] = []
+    gcp_runner.journal_internal_error_logins(fanin, report=lines.append)
+    scripted_logins(monkeypatch, server_error("XX000", "internal error:\n\tpooled login failed"),
+                    REFUSED, LOGGED_IN)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    assert lines == [
+        f"FANIN_LOGIN_INTERNAL_ERROR:lakebase:0:{stage}:internal error: pooled login failed"]
+    if shimmed:
+        assert (runtime.authenticated, runtime.retries) == (1, 2)
+        assert [item["code"] for item in runtime.connection_diagnostics] == [
+            "postgres_error_xx000", "postgres_error_08p01"]
+    else:
+        assert runtime.failure_codes == {"postgres_error_xx000": 1}
+        assert runtime.connection_diagnostics == [
+            {"ordinal": 0, "stage": "connect", "code": "postgres_error_xx000"}]
+
+
+async def test_only_an_xx000_that_fails_a_login_is_kept(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    lines: list[str] = []
+    gcp_runner.journal_internal_error_logins(fanin, report=lines.append)
+    handshakes(monkeypatch)
+    # A login refused under another code: nothing kept.
+    refused = bout_client(LAKEBASE_HOST, lane_id="lakebase")
+    await upgraded(refused)
+    refused.data_received(REFUSED)
+    assert refusal(refused) == "postgres_error_08p01"
+    assert not hasattr(refused, "internal_error_message")
+    # An XX000 to a client already logged in: the harness's handling, and nothing kept.
+    held = bout_client(LAKEBASE_HOST, lane_id="lakebase")
+    await upgraded(held)
+    held.data_received(LOGGED_IN)
+    await held.authenticated
+    held.data_received(INTERNAL_ERROR)
+    assert held.transport.aborted and not hasattr(held, "internal_error_message")
+    # A login's XX000: its message kept on the client, the login failed under the harness's code.
+    failed = bout_client(LAKEBASE_HOST, lane_id="lakebase")
+    await upgraded(failed)
+    failed.data_received(INTERNAL_ERROR)
+    assert refusal(failed) == "postgres_error_xx000"
+    assert failed.internal_error_message == "internal error: pooled login failed"
+    assert lines == []  # journaled when the harness records the failed login
+
+
+def test_a_journaled_message_is_one_line_of_at_most_200_characters() -> None:
+    assert gcp_runner.one_line("internal error:\n\tpooler\x1b[2J lost  it\r\n") == (
+        "internal error: pooler [2J lost it")
+    assert gcp_runner.one_line("x" * 300) == "x" * gcp_runner.JOURNALED_MESSAGE_CHARACTERS
+    assert gcp_runner.JOURNALED_MESSAGE_CHARACTERS == 200
+    assert gcp_runner.server_error_fields(b"SFATAL\0VFATAL\0CXX000\0Minternal error\0\0") == {
+        "S": "FATAL", "V": "FATAL", "C": "XX000", "M": "internal error"}
+
+
+@pytest.mark.parametrize("half", ["line", "message"])
+async def test_a_journal_that_fails_changes_nothing_about_the_login(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch, half: str) -> None:
+    gcp_runner.retry_internal_error_logins(fanin)
+    lines: list[str] = []
+
+    def journal(line: str) -> None:
+        if half == "line":
+            raise OSError("the journal's socket is gone")
+        lines.append(line)
+
+    def unreadable(body: bytes) -> dict[str, str]:
+        raise ValueError("an ErrorResponse the shim cannot read")
+
+    if half == "message":
+        monkeypatch.setattr(gcp_runner, "server_error_fields", unreadable)
+    gcp_runner.journal_internal_error_logins(fanin, report=journal)
+    scripted_logins(monkeypatch, INTERNAL_ERROR, LOGGED_IN)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    # The login's story is the harness's: retried under its own code, then logged in.
+    assert (runtime.authenticated, runtime.retries, runtime.terminal_failures) == (1, 1, 0)
+    assert runtime.connection_diagnostics == [
+        {"ordinal": 0, "stage": "connect_retry", "code": "postgres_error_xx000"}]
+    # A message the shim could not read still leaves its line, without the server's words.
+    assert lines == ([] if half == "line"
+                     else ["FANIN_LOGIN_INTERNAL_ERROR:lakebase:0:connect_retry:"])
+
+
+async def test_a_lane_whose_one_retry_was_an_internal_error_verifies_on_the_server(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The claim surfaces: the server's fan-in contract checks a diagnostic's shape and the lane's
+    # retries against its 100, and names no code, so the lane verifies; the App's verdict on the
+    # lane's public evidence agrees. Its evidence is the harness's own, from the retry above.
+    from test_connection_fanin import finalize, raw_lane
+
+    from server.manager import RunManager
+    from server.models import CompetitorId
+
+    gcp_runner.retry_internal_error_logins(fanin)
+    scripted_logins(monkeypatch, INTERNAL_ERROR, LOGGED_IN)
+    runtime = lane_runtime()
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    raw = raw_lane("lakebase")
+    raw["retries"] = runtime.retries
+    # As the parent's aggregate carries a shard's diagnostics: with the shard's index.
+    raw["connection_diagnostics"] = [
+        {"worker_index": 2, **item} for item in runtime.connection_diagnostics]
+    lane = finalize(raw)
+    assert lane.verified and lane.retries == 1 and lane.failure_codes == {}
+    assert lane.connection_diagnostics == ({
+        "worker_index": 2, "ordinal": 0, "stage": "connect_retry",
+        "code": "postgres_error_xx000"},)
+    evidence = RunManager._round_five_lane_evidence(
+        lane, lane_id="lakebase", competitor=CompetitorId.ALLOYDB_POSTGRES)
+    assert evidence["retries"] == 1
+    assert evidence["connection_diagnostics"] == lane.connection_diagnostics
+    assert RunManager._round_five_lane_valid(lane, evidence)
+
+
+def test_the_entry_point_takes_in_the_code_before_the_harness_runs(tmp_path: Path) -> None:
+    # In a fresh interpreter, as the runner starts: main() widens the set of the very module the
+    # harness reads it from, and wraps it for the journal, before the harness's own main() runs.
+    script = textwrap.dedent(f"""
+        import json, sys
+        sys.path.insert(0, {str(RUNNER)!r})
+        import connection_spike_runner, gcp_runner, round5_fanin
+        sealed = set(round5_fanin.RETRYABLE_CONNECT_CODES)
+
+        def the_harness():
+            codes = set(connection_spike_runner.fanin.RETRYABLE_CONNECT_CODES)
+            print(json.dumps({{
+                "added": sorted(codes - sealed),
+                "same_module": connection_spike_runner.fanin is round5_fanin,
+                "journaled": all(hasattr(item, "__wrapped__") for item in (
+                    round5_fanin.PostgresClient._handle_message,
+                    round5_fanin.LaneRuntime.record_connection_diagnostic)),
+            }}))
+            return 0
+
+        connection_spike_runner.main = the_harness
+        gcp_runner.raise_open_files = lambda limit=0: limit
+        sys.argv = ["gcp_runner.py", "QUJD"]
+        raise SystemExit(gcp_runner.main())
+    """)
+    environment = {**os.environ, gcp_runner.PROJECT_ENVIRONMENT: PROJECT,
+                   gcp_runner.POOLED_PORT_ENVIRONMENT: "6432"}
+    environment.pop(gcp_runner.REQUIRE_TLS_HOSTS_ENVIRONMENT, None)
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                            timeout=120, cwd=tmp_path, env=environment)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"added": ["postgres_error_xx000"], "same_module": True,
+                                         "journaled": True}
+
+
+def test_a_spawned_fan_in_worker_takes_in_the_code_too(tmp_path: Path) -> None:
+    # The bout's logins are made in the fan-in workers: spawned interpreters (multiprocessing's
+    # "spawn") that run gcp_runner.py again as __mp_main__ before they import the harness, as the
+    # Azure runner's test shows for its stand-ins. A worker that missed the shim would fail its
+    # lane on one XX000 however the parent was set up.
+    (tmp_path / "probe.py").write_text(textwrap.dedent("""
+        def what_the_worker_retries(results):
+            try:
+                import connection_spike_runner
+                import round5_fanin
+                results.put({
+                    "codes": sorted(round5_fanin.RETRYABLE_CONNECT_CODES),
+                    "same_module": connection_spike_runner.fanin is round5_fanin,
+                    "journaled": all(hasattr(item, "__wrapped__") for item in (
+                        round5_fanin.PostgresClient._handle_message,
+                        round5_fanin.LaneRuntime.record_connection_diagnostic)),
+                })
+            except Exception as error:
+                results.put({"error": type(error).__name__})
+    """))
+    driver = tmp_path / "driver.py"
+    driver.write_text(textwrap.dedent(f"""
+        import importlib.util, json, multiprocessing, sys, types
+        path = {str(RUNNER / "gcp_runner.py")!r}
+        spec = importlib.util.spec_from_file_location("gcp_runner", path)
+        runner = importlib.util.module_from_spec(spec)
+        sys.modules["gcp_runner"] = runner  # its dataclasses look their module up there
+        spec.loader.exec_module(runner)
+        # What `python3 -I gcp_runner.py` leaves as __main__, short of running the harness.
+        main = types.ModuleType("__main__")
+        main.__file__ = path
+        sys.modules["__main__"] = main
+        sys.path.append({str(tmp_path)!r})
+        import probe
+        context = multiprocessing.get_context("spawn")
+        results = context.Queue()
+        worker = context.Process(target=probe.what_the_worker_retries, args=(results,))
+        worker.start()
+        print(json.dumps(results.get(timeout=60)))
+        worker.join(60)
+    """))
+    environment = {**os.environ, gcp_runner.PROJECT_ENVIRONMENT: PROJECT}
+    environment.pop(gcp_runner.REQUIRE_TLS_HOSTS_ENVIRONMENT, None)
+    result = subprocess.run([sys.executable, "-I", str(driver)], capture_output=True, text=True,
+                            timeout=180, cwd=tmp_path, env=environment)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "codes": sorted(SEALED_RETRYABLE_CODES | {"postgres_error_xx000"}), "same_module": True,
+        "journaled": True}
 
 
 # The control plane's connections, kept between the harness's calls (FINDINGS 65) ----------------

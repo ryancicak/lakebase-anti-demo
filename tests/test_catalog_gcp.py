@@ -27,6 +27,7 @@ from server.catalog import (
     recommend_round,
     round_by_id,
 )
+from server.connection_fanin import MAX_RETRIES
 from server.models import CompetitorId, Corner, RoundId, competitor_cloud
 
 #: Words that name AWS's products, and Azure's. None may reach a GCP room.
@@ -124,15 +125,16 @@ def test_rounds_four_five_and_six_describe_googles_movers() -> None:
 
 
 def test_round_five_says_once_why_its_lakebase_endpoint_is_fixed_at_2_cu() -> None:
-    # FINDINGS 69: on Google a login that lands while the r5 endpoint's compute is resizing can be
-    # refused (XX000), so the installer fixes the endpoint at 2 CU. The card and the guide each say
-    # so once, with why; the AWS and Azure editions' cards say nothing of it.
+    # FINDINGS 69: the installer fixes the r5 endpoint at 2 CU so its compute does not resize under
+    # the ramp. FINDINGS 79: an endpoint fixed at 2 CU still answered one login XX000, so that is
+    # no longer the reason given (the next test's item says what is done about it). The card and
+    # the guide each say so once, with why; the AWS and Azure editions' cards say nothing of it.
     five = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud="gcp")
     fixed = [claim for claim in five.non_claims if "2 CU" in claim]
     assert fixed == [
         "Lakebase's endpoint for this round is fixed at 2 CU on Google Cloud rather than scaling "
-        "up from 0.5 CU, because a login that lands while its compute is resizing can be refused. "
-        "It still scales to zero when idle."]
+        "up from 0.5 CU, so its compute does not resize under the ramp. It still scales to zero "
+        "when idle."]
     # Beside the managed pool's and TLS's disclosures, before the bout's own rules.
     [tls] = [index for index, claim in enumerate(five.non_claims)
              if "encrypts without authenticating the server" in claim]
@@ -149,9 +151,45 @@ def test_round_five_says_once_why_its_lakebase_endpoint_is_fixed_at_2_cu() -> No
     bullet = " ".join(guide[start:guide.index("\n- **", start)].split())
     assert bullet.endswith(
         "The installer also fixes the endpoint at 2 CU, its minimum equal to its maximum, rather "
-        "than letting it scale up from 0.5 CU, because a login that lands while the compute is "
-        "resizing can be refused. It still scales to zero when idle.")
+        "than letting it scale up from 0.5 CU, so its compute does not resize under the ramp. It "
+        "still scales to zero when idle.")
     assert guide.count("2 CU") == 1
+
+
+def test_round_five_says_a_login_answered_with_an_internal_error_is_retried_on_gcp() -> None:
+    # FINDINGS 79 (Ryan, 2026-11-11: "Retry it, both lanes"): on Google Cloud the runner retries a
+    # login the server answers XX000 like a refused one, inside the lane's retry budget. The card
+    # says so right after the bout's own rules, whose 100 it spends; no other edition's card does.
+    five = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud="gcp")
+    [rules] = [index for index, claim in enumerate(five.non_claims)
+               if claim.startswith("Each independent lane opens exactly 10,000")]
+    assert f"may spend up to {MAX_RETRIES} retried logins" in five.non_claims[rules]
+    assert five.non_claims[rules + 1] == (
+        "On Google Cloud a login the server answers with an internal error (SQLSTATE XX000) is "
+        "retried like a refused one, on both lanes, inside those 100 retried logins.")
+    assert MAX_RETRIES == 100
+    assert [claim for claim in five.non_claims if "XX000" in claim] == [five.non_claims[rules + 1]]
+    others = [*ROUNDS, *AZURE_ROUNDS,
+              *(item for item in GCP_ROUNDS if item.id is not RoundId.SURVIVE_CONNECTION_SPIKE)]
+    for item in others:
+        assert "XX000" not in _words(item) and "internal error" not in _words(item), item.id
+
+    # The guide's bullet, right after the one that fixes the endpoint's size: what was seen, what
+    # the runner does, and that the harness is the AWS edition's.
+    guide = (Path(__file__).resolve().parents[1] / "docs" / "GCP.md").read_text(encoding="utf-8")
+    awake = guide.index("- **Round 5: Lakebase's endpoint is held awake from the arm.**")
+    start = guide.index("- **Round 5: a login answered with an internal error is tried again.**")
+    assert guide.index("\n- **", awake) + 1 == start
+    bullet = " ".join(guide[start:guide.index("\n- **", start)].split())
+    assert bullet == (
+        "- **Round 5: a login answered with an internal error is tried again.** In the edition's "
+        "first sixteen full Round 5 bouts, Lakebase's pooled endpoint twice answered one login "
+        "with an internal error (SQLSTATE `XX000`), once while the endpoint was scaling up and "
+        "once with it already fixed at that size, and each time that one login failed the bout. "
+        "So on Google Cloud the runner retries such a login in its slot like a refused one, on "
+        "both lanes and inside the lane's 100 retried logins, and each retry is counted in the "
+        "bout's evidence. The harness itself is the AWS edition's, unchanged: the runner's Google "
+        "shim adds that one code to the logins it retries, in its own process.")
 
 
 def test_round_four_says_the_batch_reaches_alloydb_by_its_public_address() -> None:

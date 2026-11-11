@@ -722,9 +722,9 @@ LAKEBASE_RANGE_LANE = {
 
 
 class TestGoogleRoundFiveLakebaseIsOneSize:
-    """GCP's installer fixes Round 5's Lakebase endpoint at its ceiling (FINDINGS 69 of the GCP
-    edition): a login that lands while the compute resizes can be answered XX000, which the sealed
-    harness counts as terminal. The card says "2 CU, fixed" there, and nowhere else."""
+    """GCP's installer fixes Round 5's Lakebase endpoint at its ceiling (FINDINGS 69 and 79 of the
+    GCP edition), so its compute does not resize under the ramp. The card says "2 CU, fixed" there,
+    and nowhere else."""
 
     def test_google_round_five_reads_one_fixed_size_and_still_scales_to_zero(self) -> None:
         disclosure = build_capacity_disclosure(RoundId.SURVIVE_CONNECTION_SPIKE, ALLOYDB)

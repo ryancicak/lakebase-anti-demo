@@ -250,8 +250,16 @@ take no labels, and removal finds them by name.
   untimed, and keeps one connection open to its direct host, with a `SELECT 1` every 15 seconds,
   until the bout's cleanup lets it go or 30 minutes pass. The lanes' clocks time only connections
   through the pooled host and the pool. The installer also fixes the endpoint at 2 CU, its minimum
-  equal to its maximum, rather than letting it scale up from 0.5 CU, because a login that lands
-  while the compute is resizing can be refused. It still scales to zero when idle.
+  equal to its maximum, rather than letting it scale up from 0.5 CU, so its compute does not resize
+  under the ramp. It still scales to zero when idle.
+- **Round 5: a login answered with an internal error is tried again.** In the edition's first
+  sixteen full Round 5 bouts, Lakebase's pooled endpoint twice answered one login with an internal
+  error (SQLSTATE `XX000`), once while the endpoint was scaling up and once with it already fixed
+  at that size, and each time that one login failed the bout. So on Google Cloud the runner
+  retries such a login in its slot like a refused one, on both lanes and inside the lane's 100
+  retried logins, and each retry is counted in the bout's evidence. The harness itself is the AWS
+  edition's, unchanged: the runner's Google shim adds that one code to the logins it retries, in
+  its own process.
 - **Round 6: Datastream plus a Spark merge, both cold at the bell.** Google has log-based change
   capture for PostgreSQL, so the AlloyDB lane uses it: Datastream reads the round's cluster's
   logical replication slot through a publication, both owned by a replication role because

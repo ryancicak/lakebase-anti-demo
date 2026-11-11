@@ -42,8 +42,10 @@ under the kind the inherited code looks up (``rds_proxy``: internal, never shown
 
 **The arm wakes Lakebase's r5 endpoint, untimed** (`LakebaseWake`). It scales to zero 60 s after its
 last query and wakes on connect in about 2 s (Phase 0 FINDINGS 3), and its pooler answered three of
-a bout's first 900 connections with XX000 inside that window, which the sealed harness counts as
-terminal (FINDINGS 54, 2026-11-10). Nothing else reaches the endpoint between warm and bell on
+a bout's first 900 connections with XX000 inside that window, which the sealed harness counted as
+terminal (FINDINGS 54, 2026-11-10; the GCP runner has since retried such a login, FINDINGS 79, and
+the wake still keeps a waking endpoint out of the bout). Nothing else reaches the endpoint between
+warm and bell on
 Google, so `prepare` (the arm) opens one connection to its direct host, runs ``SELECT 1`` through a
 wake in progress, waits for the Postgres API to read it ACTIVE, journals one line, and keeps that
 connection open with a ``SELECT 1`` every 15 s from the arm until the bout's cleanup lets it go

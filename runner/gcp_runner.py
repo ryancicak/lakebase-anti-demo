@@ -74,7 +74,11 @@ What this process wraps, the harness's files staying as sealed:
   control-plane call timed (`time_the_control_plane`) and its connect tried again
   (`retry_control_plane_connects`);
 - Google's alone, each thread's control-plane connection kept between calls
-  (`keep_control_plane_connections`).
+  (`keep_control_plane_connections`);
+- Google's alone too, a login the server answers with an internal error (SQLSTATE XX000) retried
+  in its slot like a refused one, on both lanes, inside the harness's own budgets
+  (`retry_internal_error_logins`), and each such login journaled in the server's own words
+  (`journal_internal_error_logins`).
 
 **The watcher** (``--watch``, Phase 0 FINDINGS 17): the App has no SSM or Run Command on Google, so
 each VM runs a resident watcher that reads a request from instance metadata (``anti-demo-request``,
@@ -700,6 +704,110 @@ def keep_control_plane_connections(harness: Any, *, clock: Callable[[], float] =
         setattr(harness, name, connections.marked(getattr(harness, name)))
 
 
+# --- A login the server answers with an internal error, tried again (Google's alone) ------------
+
+#: The fan-in's code for a login the server answered with SQLSTATE XX000 (internal_error): the
+#: harness names a login's ErrorResponse ``postgres_error_`` and its SQLSTATE, lowercased.
+INTERNAL_ERROR_LOGIN_CODE = "postgres_error_xx000"
+#: How many characters of the server's message for such a login its journal line carries.
+JOURNALED_MESSAGE_CHARACTERS = 200
+
+
+def retry_internal_error_logins(fanin: Any) -> None:
+    """Retry a login the server answers with an internal error (SQLSTATE XX000) as the harness
+    retries one the pooler refused: in its slot, inside the harness's own budgets.
+
+    The harness retries only a login the pooler or the front door refused or dropped
+    (`RETRYABLE_CONNECT_CODES`: 08P01, 53300, 57P03, a connection lost before authentication, a
+    failed connect), and on Google Cloud Lakebase's pooled endpoint now and then answers one login
+    of a lane's 10,000 with XX000, which the harness counted as terminal: that one login failed
+    the bout. It did twice in the edition's first sixteen or so full bouts, one login each time,
+    both on 2026-11-11: 81 s after the bell, with the endpoint scaling up from 0.5 CU (bout 8,
+    FINDINGS 69), and about 92 s after the bell in a fresh installation's first bout, with the
+    endpoint awake since the arm's one wake, fixed at 2 CU and never resized or suspended
+    (FINDINGS 79). Fixing the size did not prevent it. Ryan, 2026-11-11: "Retry it, both lanes".
+
+    So this process's fan-in takes that one code into the set. The harness reads the set when a
+    login fails, in a first login (`_open_client`) and in the reconnect of a held client the
+    server reset (`_reconnect_client`), so both read this one. Each such retry is the harness's
+    own: it pauses `CONNECT_RETRY_BACKOFF_SECONDS`, spends one of its slot's
+    `MAX_RETRIES_PER_CLIENT` (3) and of its shard's `PARTITION_RETRY_BUDGET` (25), so of the
+    lane's `MAX_RETRIES` (100), is recorded as a ``connect_retry`` diagnostic carrying the code
+    and counted in the lane's ``retries``, and its time is the lane's. A reconnect answered XX000
+    is tried again with the reconnect's own patience, each try a retry from the same budget. Both
+    lanes' runners run this file, so the AlloyDB lane's logins are under the same rule. The card
+    and the guide say so.
+
+    What it does not do: it adds no budget and takes in no other code. A login that keeps getting
+    XX000 past its slot's three tries, or once its shard's budget is spent, is terminal as before,
+    under its own code (``postgres_error_xx000``). None of the four digests the arm seals
+    (contract, config, generator, capacity model) reads the set, the harness's files stay as
+    sealed, and AWS's and Azure's runners never load this file. Applied twice, it changes nothing.
+    """
+
+    fanin.RETRYABLE_CONNECT_CODES = frozenset(
+        {*fanin.RETRYABLE_CONNECT_CODES, INTERNAL_ERROR_LOGIN_CODE})
+
+
+def server_error_fields(body: bytes) -> dict[str, str]:
+    """An ErrorResponse body's fields by their one-letter type: ``C`` is its SQLSTATE, ``M`` its
+    message (the protocol's: each field a type byte and a NUL-terminated string)."""
+
+    return {chr(field[0]): field[1:].decode("utf-8", errors="replace")
+            for field in body.split(b"\0") if field}
+
+
+def one_line(text: str, limit: int = JOURNALED_MESSAGE_CHARACTERS) -> str:
+    """`text` as one journal field: each run of whitespace or unprintable characters one space,
+    then its first `limit` characters."""
+
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:limit]
+
+
+def journal_internal_error_logins(fanin: Any, *,
+                                  report: Callable[[str], None] = report_slow) -> None:
+    """Journal each login the server answered with an internal error, in the server's own words.
+
+    The harness keeps an ErrorResponse's SQLSTATE and nothing else, so no XX000's message had been
+    seen (FINDINGS 79). Here a client's ErrorResponse, while the client is still logging in, is
+    read as the harness reads it (`PostgresClient._handle_message`): an XX000's message is kept on
+    that client, and the harness's own handling follows unchanged. When the harness records the
+    failed login (`LaneRuntime.record_connection_diagnostic`: once per failed login, the failed
+    client still in its slot on both paths), one line is journaled,
+    ``FANIN_LOGIN_INTERNAL_ERROR:<lane>:<ordinal>:<stage>:<message>``. The stage is the harness's
+    decision (``connect_retry`` retried in its slot, ``connect`` terminal, ``reconnect_retry`` or
+    ``reconnect`` for a reset client's reconnect), and the message is its first 200 characters on
+    one line. A journal that fails, in either half, changes nothing about the login.
+    """
+
+    client = fanin.PostgresClient
+    handle_message = client._handle_message
+
+    @functools.wraps(handle_message)
+    def keep_internal_error_message(self: Any, kind: bytes, body: bytes) -> None:
+        if kind == b"E" and not self.ready:
+            with contextlib.suppress(Exception):
+                fields = server_error_fields(body)
+                if f"postgres_error_{fields.get('C', '').lower()}" == INTERNAL_ERROR_LOGIN_CODE:
+                    self.internal_error_message = one_line(fields.get("M", ""))
+        handle_message(self, kind, body)
+
+    lane = fanin.LaneRuntime
+    record = lane.record_connection_diagnostic
+
+    @functools.wraps(record)
+    def record_journaled(self: Any, *, ordinal: int, stage: str, code: str) -> None:
+        if code == INTERNAL_ERROR_LOGIN_CODE:
+            with contextlib.suppress(Exception):
+                failed = self.clients[ordinal] if 0 <= ordinal < len(self.clients) else None
+                message = getattr(failed, "internal_error_message", "")
+                report(f"FANIN_LOGIN_INTERNAL_ERROR:{self.lane_id}:{ordinal}:{stage}:{message}")
+        record(self, ordinal=ordinal, stage=stage, code=code)
+
+    client._handle_message = keep_internal_error_message
+    lane.record_connection_diagnostic = record_journaled
+
+
 def pooled_port() -> int | None:
     value = os.environ.get(POOLED_PORT_ENVIRONMENT, "")
     return int(value) if value.isdigit() and 1 <= int(value) <= 65535 else None
@@ -1115,6 +1223,8 @@ def main() -> int:
 
     require_tls_for(connection_spike_runner, round5_fanin, require_tls_hosts())
     journal_held_client_losses(round5_fanin)
+    retry_internal_error_logins(round5_fanin)
+    journal_internal_error_logins(round5_fanin)
     return connection_spike_runner.main()
 
 
@@ -1123,11 +1233,15 @@ if __name__ == "__main__":
 if __name__ == "__mp_main__":
     # A fan-in worker, before it imports the harness. Its parent passed main()'s check on the same
     # environment, and a worker reads no secret: what it must not do is find a boto3 of its own,
-    # and its clients to the competitor's addresses take the same TLS mode as the parent's. It
-    # makes no control-plane call, so nothing here keeps a connection, and a spawned interpreter
-    # holds none of its parent's (nor would a forked one use it: `_ControlConnections._unfit`).
+    # and its clients to the competitor's addresses take the same TLS mode as the parent's. The
+    # workers make the bout's logins, so a login answered with an internal error is retried, and
+    # journaled, here above all. A worker makes no control-plane call, so nothing here keeps a
+    # connection, and a spawned interpreter holds none of its parent's (nor would a forked one use
+    # it: `_ControlConnections._unfit`).
     install(os.environ.get(PROJECT_ENVIRONMENT, ""), MetadataCredential())
     import round5_fanin
 
     require_tls_for(None, round5_fanin, require_tls_hosts())
     journal_held_client_losses(round5_fanin)
+    retry_internal_error_logins(round5_fanin)
+    journal_internal_error_logins(round5_fanin)

@@ -720,9 +720,8 @@ GCP_ROUNDS = [
             ),
             (
                 f"Lakebase's endpoint for this round is fixed at {GCP_ROUND5_LAKEBASE_MIN_CU:g} CU "
-                f"on Google Cloud rather than scaling up from {LAKEBASE_MIN_CU:g} CU, because a "
-                "login that lands while its compute is resizing can be refused. It still scales "
-                "to zero when idle."
+                f"on Google Cloud rather than scaling up from {LAKEBASE_MIN_CU:g} CU, so its "
+                "compute does not resize under the ramp. It still scales to zero when idle."
             ),
             (
                 "Each independent lane opens exactly 10,000 authenticated retained clients, "
@@ -731,6 +730,11 @@ GCP_ROUNDS = [
                 "All 64 sampled queries must succeed with no sample retries. "
                 "9,999 fails. Each lane owns a distinct physical "
                 f"{GCP_ROUND5_RUNNER_SIZE} runner."
+            ),
+            (
+                "On Google Cloud a login the server answers with an internal error (SQLSTATE "
+                "XX000) is retried like a refused one, on both lanes, inside those "
+                f"{MAX_RETRIES} retried logins."
             ),
             (
                 "Multiplexing is read during the hold by a second database role on its own "

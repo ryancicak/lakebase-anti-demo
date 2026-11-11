@@ -78,12 +78,15 @@ ALLOYDB_PRIMARY_2_VCPU = ("2 vCPU / 16 GiB basic primary", 16.0, 1000)
 GCP_ROUND5_RUNNER_SIZE = "c3-highcpu-8"
 #: Round 5's Lakebase endpoint on GCP holds one size while it is awake: the installer sets its floor
 #: to its ceiling (`gcp_round5_setup.fix_lakebase_size`), where every other round's endpoint, and
-#: AWS's and Azure's Round 5 endpoint, scale up from `LAKEBASE_MIN_CU`. A login that lands while
-#: the compute is in transition can be answered XX000 (an internal error) by the pooled endpoint,
-#: and the sealed harness counts one such login as terminal for the bout: three of 900 inside a
-#: wake (bout 2, FINDINGS 54) and one of about 8,400 mid-ramp as the compute scaled from 0.5 toward
-#: 2 CU (bout 8, FINDINGS 69). Pinned at 2 CU, bouts 5 and 9 held all 10,000. Only the size while
-#: awake changes: the endpoint still suspends `LAKEBASE_SUSPEND_SECONDS` after its last query.
+#: AWS's and Azure's Round 5 endpoint, scale up from `LAKEBASE_MIN_CU`. So the compute does not
+#: resize under the ramp to 10,000. The pooled endpoint answered logins with XX000 (an internal
+#: error) inside a wake (three of 900, bout 2, FINDINGS 54) and mid-ramp as the compute scaled
+#: from 0.5 toward 2 CU (one of about 8,400, bout 8, FINDINGS 69), and the sealed harness counted
+#: one such login as terminal. The pin was made for the second, and it is not the whole answer:
+#: an endpoint awake and fixed at 2 CU answered one login XX000 as well (FINDINGS 79), so the GCP
+#: runner now retries such a login (`runner/gcp_runner.retry_internal_error_logins`). Only the
+#: size while awake changes: the endpoint still suspends `LAKEBASE_SUSPEND_SECONDS` after its
+#: last query.
 GCP_ROUND5_LAKEBASE_MIN_CU = LAKEBASE_MAX_CU
 
 # Engine versions applied by infra/aws/aurora.tf and infra/aws/rds.tf. Lakebase

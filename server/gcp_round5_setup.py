@@ -466,13 +466,15 @@ LAKEBASE_SIZE_LINE = (
 def fix_lakebase_size(manifest: DemoManifest) -> None:
     """The r5 Lakebase endpoint at one size while awake: its floor set to its ceiling.
 
-    A login that lands while the endpoint's compute is in transition can be answered XX000 by the
-    pooled endpoint, and the sealed harness counts one such login as terminal for the bout: inside
-    a wake (bout 2, FINDINGS 54) and mid-ramp as the compute scaled from 0.5 toward 2 CU (bout 8,
-    FINDINGS 69). The arm's wake (`gcp_round5_pool.LakebaseWake`) takes the wake out of the bout;
-    this takes out the scale-up. Pinned at 2 CU, bouts 5 and 9 held all 10,000. The suspend timeout
-    goes with the limits, as for every endpoint (`lifecycle._configure_lakebase`), so the endpoint
-    still scales to zero after its last query.
+    So the compute does not resize under the ramp. The pooled endpoint answered logins with XX000
+    inside a wake (bout 2, FINDINGS 54) and mid-ramp as the compute scaled from 0.5 toward 2 CU
+    (bout 8, FINDINGS 69), and the sealed harness counted one such login as terminal for the bout.
+    The arm's wake (`gcp_round5_pool.LakebaseWake`) takes the wake out of the bout; this takes out
+    the scale-up. It does not take out XX000: an endpoint awake and fixed at 2 CU answered one
+    login with it too (FINDINGS 79), so the GCP runner retries such a login
+    (`runner/gcp_runner.retry_internal_error_logins`). The suspend timeout goes with the limits,
+    as for every endpoint (`lifecycle._configure_lakebase`), so the endpoint still scales to zero
+    after its last query.
     """
 
     binding = lifecycle._round_lakebase_binding(manifest, 5)

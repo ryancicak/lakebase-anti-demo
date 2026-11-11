@@ -408,10 +408,10 @@ def _endpoint_updates(endpoint: str, limits: str) -> list[list[str]]:
 
 def test_the_installer_fixes_round_5s_lakebase_endpoint_at_2_cu_and_the_others_as_before(
         monkeypatch, capsys) -> None:
-    # FINDINGS 54 and 69: a login that lands while the r5 endpoint's compute is in transition can be
-    # answered XX000, which the sealed harness counts as terminal; pinned at 2 CU, bouts 5 and 9
-    # held all 10,000. The shared step configures the seven endpoints as on AWS and Azure, then
-    # Round 5's is set once more with its floor at its ceiling.
+    # FINDINGS 54, 69 and 79: the pin keeps the r5 endpoint's compute from resizing under the ramp.
+    # It is not what handles a login answered XX000 (the GCP runner retries that one). The shared
+    # step configures the seven endpoints as on AWS and Azure, then Round 5's is set once more
+    # with its floor at its ceiling.
     from test_manifest_v9 import _gcp_lakebase
 
     from server.models import RoundId
