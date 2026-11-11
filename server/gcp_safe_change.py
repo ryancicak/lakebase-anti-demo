@@ -445,8 +445,10 @@ class AlloyDbSafeChangeAdapter:
         return await self._restore_copy(plan, report, point=None)
 
     def _primary_body(self, plan: SafeChangePlan) -> dict[str, Any]:
-        """The copy's primary: the source primary's shape, flags, zone and networks (the restore
-        carries none of them, design 6.2), public address on, TLS required, the pool off."""
+        """The copy's primary: the source primary's shape, flags and networks (the restore carries
+        none of them, design 6.2), public address on, TLS required, the pool off. It asks for the
+        zone the source reports, else the installation's (the runners'). The sources report none:
+        AlloyDB placed each in a zone of the region itself (FINDINGS 75)."""
 
         assert self._source_primary is not None
         source = self._source_primary

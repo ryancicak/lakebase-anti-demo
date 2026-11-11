@@ -96,7 +96,7 @@ DATABRICKS_PROFILE=<your CLI profile for that workspace>
 DATABRICKS_WAREHOUSE_ID=<a SQL warehouse ID>
 GCP_PROJECT=<an existing project ID>
 # Optional:
-# GCP_ZONE=<region>-b                every AlloyDB primary and runner's zone, in the region
+# GCP_ZONE=<region>-b                the Round 5 runners' zone, in the region
 # GCP_POLICY_LABELS=name=value,...   labels your project's policy requires on every resource
 # GCP_LEASE_DATE_LABEL=<label name>  a label the policy reads as a date, moved with the lease
 # ANTI_DEMO_OWNER=<email>            the owner on every label; unset, your Databricks user
@@ -172,10 +172,12 @@ state.
 
 - **five AlloyDB clusters,** one for each of Rounds 2 to 6 (Round 1 has none), PostgreSQL 17, with
   continuous backup over a 14-day window and a daily automated backup. Each has one basic (zonal)
-  primary of 2 vCPU / 16 GiB in `GCP_ZONE`, with TLS required and a public address whose authorized
-  networks are the operator's `/32`, the region's published Databricks egress and the installation's
-  Cloud NAT address, and on Round 6's instance Datastream's regional addresses as well. Round 6's
-  instance has logical decoding on from creation; Round 5's has managed connection pooling off;
+  primary of 2 vCPU / 16 GiB, with TLS required and a public address whose authorized networks are
+  the operator's `/32`, the region's published Databricks egress and the installation's Cloud NAT
+  address, and on Round 6's instance Datastream's regional addresses as well. AlloyDB places each
+  primary in a zone of the region itself, so Round 5's AlloyDB lane's runner, in `GCP_ZONE`, and
+  its primary are in the same region and can be in different zones. Round 6's instance has logical
+  decoding on from creation; Round 5's has managed connection pooling off;
 - **one VPC** with one subnet (Private Google Access on), a firewall rule that admits only the
   subnet and AlloyDB's private range to themselves and nothing from the internet, a reserved range
   peered for AlloyDB's private addresses (Private Services Access), and a Cloud Router and Cloud NAT

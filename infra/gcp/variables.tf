@@ -19,7 +19,7 @@ variable "region" {
 }
 
 variable "zone" {
-  description = "Zone for every AlloyDB primary and both Round 5 runners. Pinned, because a machine type can be out of stock in one zone and offered in the next: us-west1-a had no c3-highcpu-8 on 2026-11-09 and us-west1-b did. One zone also keeps the runners beside their server."
+  description = "Zone for both Round 5 runners. Pinned, because a machine type can be out of stock in one zone and offered in the next: us-west1-a had no c3-highcpu-8 on 2026-11-09 and us-west1-b did. It does not place the AlloyDB primaries: AlloyDB places each in a zone of the region itself, which can be another one."
   type        = string
   default     = "us-west1-b"
 

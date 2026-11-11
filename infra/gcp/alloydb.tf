@@ -102,8 +102,16 @@ resource "google_alloydb_instance" "primary" {
   instance_id       = "${local.v7_round_resource_names[each.key]}-primary"
   instance_type     = "PRIMARY"
   availability_type = "ZONAL" # basic: one node, the card's shape; REGIONAL would bill a standby too
-  gce_zone          = var.zone
   activation_policy = "ALWAYS"
+
+  # No gce_zone: AlloyDB places each primary in a zone of the region itself. Every primary was
+  # created with gce_zone = var.zone, the Round 5 runners' zone, and on 2026-11-11 all five ran in
+  # the region's zone a while var.zone was its zone b. No instance reports the field, so Terraform's
+  # state holds it empty and every plan proposed updating all five primaries for this one argument:
+  # a plan that was never empty, and five instance updates of about two minutes each on every
+  # apply, which left every primary where it was (FINDINGS 75). Google documents the field for a
+  # ZONAL instance, but through provider 8.10.0 it was honored neither at create nor at update. An
+  # argument known to do nothing is not kept, so it is not under ignore_changes either.
 
   machine_config {
     cpu_count = var.alloydb_cpu_count # N2: 2 vCPU is 16 GiB, AlloyDB's smallest production shape

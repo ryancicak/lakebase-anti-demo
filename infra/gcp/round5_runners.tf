@@ -15,7 +15,7 @@ resource "google_compute_instance" "runner" {
   name         = "${local.v7_round_resource_names["r5"]}-${each.key}"
   description  = "Lakebase anti-demo ${var.run_id}: Round 5 ${each.key}"
   machine_type = var.runner_machine_type
-  zone         = var.zone # beside the r5 primary
+  zone         = var.zone # not necessarily the r5 primary's: AlloyDB places that itself
 
   allow_stopping_for_update = true
   deletion_protection       = false

@@ -214,7 +214,7 @@ edition's own installer before any AWS step runs:
 | `DATABRICKS_PROFILE` | yes | a Databricks CLI profile for that workspace, made with `databricks auth login`; its identity is the installer's |
 | `DATABRICKS_WAREHOUSE_ID` | yes | a SQL warehouse in that workspace; Rounds 4 and 6 read through it |
 | `GCP_PROJECT` | yes | an existing Google Cloud project, which the installation never creates or deletes |
-| `GCP_ZONE` | no | the zone of every AlloyDB primary and Round 5 runner, in the workspace's region; unset, the region's zone `b` |
+| `GCP_ZONE` | no | the zone of both Round 5 runners, in the workspace's region; unset, the region's zone `b` |
 | `GCP_POLICY_LABELS` | no | `name=value` pairs, comma-separated, written on every labeled resource |
 | `GCP_LEASE_DATE_LABEL` | no | a label that carries the lease's date (YYYY-MM-DD), moved with the lease and never backwards |
 | `ANTI_DEMO_OWNER` | no | the owner recorded on every labeled resource; unset, the Databricks user |

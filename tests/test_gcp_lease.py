@@ -707,3 +707,21 @@ def test_the_alloydb_instances_carry_no_lease_and_their_clusters_do() -> None:
                          re.S | re.M)
     assert required is not None
     assert "expires-at" not in required.group(1) and "lease" not in required.group(1)
+
+
+def test_the_alloydb_primaries_ask_for_no_zone() -> None:
+    """While the primaries set `gce_zone`, no plan of infra/gcp was empty (FINDINGS 75).
+
+    Every primary was created with `gce_zone = var.zone`, the Round 5 runners' zone. AlloyDB placed
+    each in a zone of the region itself (on 2026-11-11 all five ran in the region's zone a while
+    `var.zone` was its zone b), and no instance reports the field, so Terraform's state held it
+    empty and every plan proposed updating all five primaries for this one argument. The release
+    bar's lease check fails on any proposed change, so its plan step failed on them; an apply spent
+    five instance updates of about two minutes each on the argument and left every primary where
+    it was. Google documents the field for a ZONAL instance, but through provider 8.10.0 it was
+    honored neither at create nor at update. An argument known to do nothing is not kept, not even
+    under `ignore_changes`.
+    """
+
+    instance = _block(_terraform("alloydb.tf"), 'resource "google_alloydb_instance" "primary"')
+    assert re.search(r"^\s*gce_zone\s*=", instance, re.M) is None

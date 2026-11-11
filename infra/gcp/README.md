@@ -17,7 +17,8 @@ arguments and cross-variable validation).
     exists only after the first automated backup has run, so the installer sets the next hour
     ahead and waits for a restore to work before Rounds 2 and 3 are READY
   - One `ZONAL` primary each (basic, one node) of `alloydb_cpu_count` vCPUs (2 vCPU / 16 GiB, the
-    smallest production shape), in `zone`
+    smallest production shape), in a zone of the region AlloyDB picks itself, which can differ from
+    `zone`: the module sets no `gce_zone`, which AlloyDB neither honored nor reported (`alloydb.tf`)
   - A public address with the authorized networks set at create: the published Databricks egress
     prefixes, the operator `/32`, Cloud NAT's address (the Spark batches' egress), and on `r6`
     Datastream's regional addresses. One call carries the whole list, where Azure needed 23 rules
@@ -61,7 +62,7 @@ arguments and cross-variable validation).
 | --- | --- | --- | --- | --- |
 | `project` | string | yes | none | Project ID; never created or deleted here |
 | `region` | string | yes | none | The Lakebase workspace's region, served by AlloyDB and Datastream (`us-central1`, `us-east4`, `us-west1`) |
-| `zone` | string | no | `us-west1-b` | Zone of every AlloyDB primary and runner; must belong to `region`. Pinned because a machine type can be out of stock in one zone and offered in the next |
+| `zone` | string | no | `us-west1-b` | Zone of both Round 5 runners; must belong to `region`. Pinned because a machine type can be out of stock in one zone and offered in the next. Not the AlloyDB primaries': AlloyDB places each in a zone of the region itself |
 | `run_id` | string | yes | none | 3-24 lowercase letters, digits or hyphens, unique per run |
 | `owner` | string | yes | none | Owner email; written label-encoded (`owner_label` output) |
 | `expires_at` | string | yes | none | The lease as seconds since the epoch (labels cannot hold RFC 3339); the app moves it while in use |
@@ -220,7 +221,7 @@ Consumed by name by the installer:
 | `psa_range` | `name` (the `allocated_ip_range` a restored cluster names), `address`, `prefix_length`, `cidr` |
 | `nat_address` | The one egress address, already authorized on every instance |
 | `nat` | `router`, `name`, `address_name`, `address` |
-| `alloydb_clusters` | By round: `cluster_id`, `cluster` (full name), `instance_id`, `instance` (full name), `private_ip`, `public_ip`, `port` 5432, `pooler_port` 6432, `admin_login`, `database_version`, `cpu_count`, `zone`, `database_flags`, `authorized_networks` |
+| `alloydb_clusters` | By round: `cluster_id`, `cluster` (full name), `instance_id`, `instance` (full name), `private_ip`, `public_ip`, `port` 5432, `pooler_port` 6432, `admin_login`, `database_version`, `cpu_count`, `zone` (the `zone` given, not the primary's), `database_flags`, `authorized_networks` |
 | `alloydb_rounds` | The rounds that have a cluster |
 | `bucket` | `name`, `url`, `location`, `prefixes` |
 | `bucket_prefixes` | The prefix convention by purpose |

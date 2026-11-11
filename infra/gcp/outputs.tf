@@ -12,7 +12,7 @@ output "region" {
 }
 
 output "zone" {
-  description = "The zone of every AlloyDB primary and of the Round 5 runners."
+  description = "The zone of the Round 5 runners. AlloyDB places each primary in a zone of the region itself, which can be another one."
   value       = var.zone
 }
 
@@ -65,7 +65,7 @@ output "nat" {
 
 # AlloyDB
 output "alloydb_clusters" {
-  description = "AlloyDB by round: cluster_id and cluster (the full name, projects/<project>/locations/<region>/clusters/<id>), instance_id and instance (full name), private_ip, public_ip, port (direct), pooler_port (the managed pool, private address only, Round 5), admin_login, database_version, cpu_count, zone, the database_flags set and the authorized_networks list, in order."
+  description = "AlloyDB by round: cluster_id and cluster (the full name, projects/<project>/locations/<region>/clusters/<id>), instance_id and instance (full name), private_ip, public_ip, port (direct), pooler_port (the managed pool, private address only, Round 5), admin_login, database_version, cpu_count, zone (the zone given, the runners', not the one AlloyDB placed the primary in), the database_flags set and the authorized_networks list, in order."
   value = {
     for round in local.v7_round_keys : round => {
       cluster_id          = google_alloydb_cluster.by_round[round].cluster_id

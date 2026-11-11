@@ -8,7 +8,7 @@ allow it. The installation is built from four settings and no key (design 8.1):
     DATABRICKS_WAREHOUSE_ID=<id>                                   Rounds 4 and 6 read through it
     GCP_PROJECT=<project id>                                       pre-existing; never created here
 
-Optional: `GCP_ZONE` (the AlloyDB primaries' and runners' zone; `<region>-b` when unset, because
+Optional: `GCP_ZONE` (the Round 5 runners' zone; `<region>-b` when unset, because
 `<region>-a` had no C3 machines on 2026-11-09), `GCP_POLICY_LABELS` (`name=value` pairs written on
 every labeled resource), `GCP_LEASE_DATE_LABEL` (a label carrying the lease's date as YYYY-MM-DD,
 moved with `expires-at`), `ANTI_DEMO_OWNER`, `ANTI_DEMO_OPERATOR_IP` (detected when unset) and
@@ -159,9 +159,9 @@ class GcpInputs:
     project_id: str
     owner: str
     operator_cidr: str
-    #: The AlloyDB primaries' and the Round 5 runners' zone; None takes `default_zone` for the
-    #: workspace's region (design 8.1 pins a zone because unpinned creates landed on refusing
-    #: machine types on Azure).
+    #: The Round 5 runners' zone; None takes `default_zone` for the workspace's region (design
+    #: 8.1 pins a zone because unpinned creates landed on refusing machine types on Azure).
+    #: AlloyDB places each primary in a zone of the region itself.
     zone: str | None = None
     policy_labels: Mapping[str, str] = field(default_factory=dict)
     lease_date_label: str | None = None
