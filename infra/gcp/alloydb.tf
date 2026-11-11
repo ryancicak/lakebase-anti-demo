@@ -6,9 +6,9 @@
 # has run (FINDINGS 20).
 #
 # Round 6's instance alone carries alloydb.logical_decoding=on (Datastream's prerequisite; changing it
-# later restarts the instance). Round 5's alone states its pool off at rest: the bout turns it on and
-# raises its limit, both timed, and cleanup turns it off again (the Azure root's
-# pgbouncer.enabled = false, one for one).
+# later restarts the instance). Round 5's pool is the App's, not this root's: off from creation,
+# turned on with its limit raised in the bout's one timed update, and turned off again by cleanup.
+# Where the Azure root states pgbouncer.enabled = false, this one states no pool and ignores it.
 #
 # The postgres password reaches Google through a write-only argument (Terraform 1.11 or later), sent
 # at create and never recorded in plan or state; the same value lands in Secret Manager (secrets.tf).
@@ -138,15 +138,19 @@ resource "google_alloydb_instance" "primary" {
     }
   }
 
-  # Round 5's pool is OFF at rest, proved before every bout. The bout's one update turns it on and
-  # sets max_client_connections (about 2 min 20 s, no restart, FINDINGS 26); cleanup resets the flags
-  # and turns it off. A re-apply after a crashed bout restores this baseline.
-  dynamic "connection_pool_config" {
-    for_each = each.key == "r5" ? ["r5"] : []
-    content {
-      enabled = false
-    }
-  }
+  # No connection_pool_config, and the field is ignored (lifecycle, below). Round 5's pool is the
+  # App's: off when the instance is created, AlloyDB's default, as on the other four primaries;
+  # switched on at the bell by the bout's one update, which also sets max_client_connections (about
+  # 2 min 20 s, no restart, FINDINGS 26); switched off by the bout's cleanup. Terraform neither sets
+  # nor restores it, because Google reports the setting only once it has been switched and the App
+  # changes it at every bout. The enabled = false block this root carried proposed a change in every
+  # plan before an installation's first Round 5 bout (FINDINGS 78). With no block a new instance
+  # plans clean; with the field ignored, so does one whose pool the App has switched.
+  #
+  # Besides a bout's cleanup, the installer's Round 5 step switches off a pool it finds on when it
+  # seals Round 5, and so does the App's leftover check (warm between bouts, and a restart's
+  # reconciliation) when no bout's cleanup still owns the pool. The absence proof that settles an
+  # arm that never rang refuses a pool still on instead.
 
   # The lease lives on the cluster: an instance label update is a two-minute operation that holds it.
   labels = merge(local.required_labels, {
@@ -162,6 +166,6 @@ resource "google_alloydb_instance" "primary" {
   }
 
   lifecycle {
-    ignore_changes = [labels]
+    ignore_changes = [labels, connection_pool_config]
   }
 }

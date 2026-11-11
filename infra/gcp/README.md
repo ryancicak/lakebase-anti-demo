@@ -26,8 +26,11 @@ arguments and cross-variable validation).
     decision 3), `password.enforce_complexity=on` (required on every public-IP instance),
     `alloydb.logical_decoding=on` on `r6` only (Datastream's prerequisite, set at create because
     changing it restarts the instance)
-  - `r5`: managed connection pooling OFF at rest; the bout's one update turns it on and raises
-    `max_client_connections`, cleanup turns it off, and a re-apply restores the baseline
+  - `r5`: managed connection pooling, the App's and not the module's (no `connection_pool_config`,
+    and `ignore_changes`): off from creation, AlloyDB's default, as on every primary; the bout's one
+    update turns it on and raises `max_client_connections`, and cleanup turns it off. Google reports
+    the setting only once it has been switched, so stating it here put a change in every plan before
+    the first Round 5 bout
 - **Network**: one custom-mode VPC with one subnet (Private Google Access on) for the Round 5
   runners and the Spark batches; a firewall rule admitting the subnet and the Private Services
   Access range to themselves and nothing from the internet (the implied deny); a reserved `/20`

@@ -660,6 +660,14 @@ def _block(text: str, header: str) -> str:
     return found.group(1)
 
 
+def _ignored(block: str) -> list[str]:
+    """What a block's `lifecycle` lists under `ignore_changes`, in order."""
+
+    found = re.search(r"^\s*ignore_changes\s*=\s*\[([^\]]*)\]", block, re.M)
+    assert found is not None, "no ignore_changes"
+    return [name.strip() for name in found.group(1).split(",") if name.strip()]
+
+
 def test_the_app_may_move_its_secrets_labels_on_those_secrets_alone() -> None:
     # The live App read "3 refused (secretmanager.googleapis.com/Secret PERMISSION_DENIED)" every
     # ten minutes: neither secretAccessor nor secretVersionAdder carries secrets.get or update.
@@ -700,7 +708,7 @@ def test_the_alloydb_instances_carry_no_lease_and_their_clusters_do() -> None:
     assert re.search(r"^  labels = merge\(local\.required_labels, \{$", instance, re.M)
     assert "required_labels_with_lease" not in instance
     # An existing installation's instance keeps whatever it carries; nothing moves it any more.
-    assert "ignore_changes = [labels]" in instance
+    assert "labels" in _ignored(instance)
     cluster = _block(alloydb, 'resource "google_alloydb_cluster" "by_round"')
     assert re.search(r"^  labels = merge\(local\.required_labels_with_lease, \{$", cluster, re.M)
     required = re.search(r"^  required_labels = merge\((.*?)^  \}\)$", _terraform("locals.tf"),
@@ -725,3 +733,25 @@ def test_the_alloydb_primaries_ask_for_no_zone() -> None:
 
     instance = _block(_terraform("alloydb.tf"), 'resource "google_alloydb_instance" "primary"')
     assert re.search(r"^\s*gce_zone\s*=", instance, re.M) is None
+
+
+def test_the_alloydb_primaries_leave_round5s_pool_to_the_app() -> None:
+    """Terraform neither sets nor reconciles Round 5's managed pool (FINDINGS 78).
+
+    The pool is the App's: off when an instance is created, AlloyDB's default, as on every
+    primary; the bout's one update switches it on at the bell and the bout's cleanup switches it
+    off. infra/gcp gave r5 alone `connection_pool_config { enabled = false }`. Google reports no
+    `connectionPoolConfig` on an instance whose pool has never been switched, so right after a
+    fresh install Terraform's state held `connection_pool_config = []` for r5, as for the other
+    four, and the plan proposed adding the block: the release bar's lease check failed on an
+    installation nobody had played on (2026-11-11). Once a bout has switched the pool on and off,
+    Google reports `{enabled: false, flags: {}, poolerCount: 0}`, so the same block planned clean
+    only after a bout. Both halves are needed: with no block a new instance plans clean, and with
+    `connection_pool_config` under `ignore_changes` so does one whose pool the App has switched
+    (Google then reports the setting, and the configuration has none).
+    """
+
+    instance = _block(_terraform("alloydb.tf"), 'resource "google_alloydb_instance" "primary"')
+    assert re.search(r'^\s*(dynamic\s+"connection_pool_config"\s*\{|connection_pool_config\s*[{=])',
+                     instance, re.M) is None
+    assert sorted(_ignored(instance)) == ["connection_pool_config", "labels"]
