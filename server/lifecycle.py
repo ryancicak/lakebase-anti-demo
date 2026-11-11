@@ -8753,7 +8753,11 @@ def _validate_lakebase_app_role(payload: dict[str, Any], branch: str, app_client
     if not status:
         raise RuntimeError("Lakebase application role returned no authoritative status")
     for role in (status, payload.get("spec")):
-        if role is None:
+        # An absent spec and an empty one say the same thing: nothing was stated there. Lakebase
+        # on Google Cloud answers a role read with `"spec": {}` beside the full status (seen
+        # 2026-11-11; the day before it sent none), and that stopped a re-run of the installer
+        # as "incompatible". The status, required above and checked first, is the authority.
+        if not role:
             continue
         if (
             role.get("identity_type") != "SERVICE_PRINCIPAL"

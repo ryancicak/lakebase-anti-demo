@@ -5563,6 +5563,45 @@ def test_every_lakebase_branch_role_comes_with_its_project_permission(monkeypatc
     assert permission_calls == []
 
 
+def test_an_empty_spec_beside_a_full_status_is_no_mismatch() -> None:
+    """Lakebase on Google Cloud answers a role read with `"spec": {}` beside the full status.
+
+    The installer's re-run on 2026-11-11 stopped there, "Lakebase application role authentication
+    is incompatible", on a role whose status was exact: the validator read the empty spec as a
+    spec that stated other values. An empty spec states nothing; one that states a value still
+    has to match, and the status always does.
+    """
+
+    from server.lifecycle import _validate_lakebase_app_role
+
+    principal = "11111111-2222-3333-4444-555555555555"
+    branch = "projects/install-coord/branches/production"
+    exact = {
+        "role_id": f"app-{principal}",
+        "identity_type": "SERVICE_PRINCIPAL",
+        "auth_method": "LAKEBASE_OAUTH_V1",
+        "postgres_role": principal,
+        "attributes": {"bypassrls": False, "createdb": False, "createrole": False},
+    }
+
+    def role(**parts: object) -> dict[str, object]:
+        return {"name": f"{branch}/roles/app-{principal}", "role_id": f"app-{principal}",
+                "parent": branch, **parts}
+
+    _validate_lakebase_app_role(role(status=exact, spec={}), branch, principal)
+    _validate_lakebase_app_role(role(status=exact), branch, principal)
+    _validate_lakebase_app_role(role(status=exact, spec=dict(exact)), branch, principal)
+    with pytest.raises(RuntimeError, match="authentication is incompatible"):
+        _validate_lakebase_app_role(
+            role(status=exact, spec={**exact, "auth_method": "PG_PASSWORD_SCRAM_SHA_256"}),
+            branch, principal)
+    with pytest.raises(RuntimeError, match="authentication is incompatible"):
+        _validate_lakebase_app_role(
+            role(status={**exact, "identity_type": "USER"}, spec={}), branch, principal)
+    with pytest.raises(RuntimeError, match="no authoritative status"):
+        _validate_lakebase_app_role(role(status={}, spec=dict(exact)), branch, principal)
+
+
 @pytest.mark.parametrize("isolated_round1_project", (False, True))
 def test_cleanup_deletes_synced_table_then_schemas_before_project(
     monkeypatch,
