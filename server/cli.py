@@ -660,6 +660,22 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     gcp_cleanup_parser.add_argument("--yes", action="store_true")
+    # As on `cleanup` below: a value, read only from argv, so it can't be inherited or defaulted,
+    # and one recalled from history names the installation it was typed for.
+    gcp_cleanup_parser.add_argument(
+        "--force-round6",
+        metavar="RUN_ID_OR_BRANCH_UID",
+        default="",
+        help=(
+            "Override ONLY Round 6's seal check, for an installation whose seal can no longer be "
+            "verified, such as one an earlier removal stopped part way through. Requires this "
+            "installation's run ID or sealed branch UID as a confirmation token. Prints "
+            "everything it will destroy and writes an audit record into the installation's "
+            "record first; with no --yes, prints it and destroys nothing. Does not bypass the "
+            "unexpected-tables check, the source-schema ownership and contents checks, or any "
+            "identity check."
+        ),
+    )
 
     provision_parser = subparsers.add_parser(
         "provision",
@@ -1220,13 +1236,14 @@ def main() -> int:
                     return 0
                 uninstall = GcpUninstall(inputs_from_provision_record(unsealed), unsealed)
                 with hold_generation(unsealed.manifest, "antidemo gcp-cleanup"):
-                    uninstall.run(yes=args.yes)
+                    uninstall.run(yes=args.yes, force_round6=args.force_round6)
                 return 0
             # The installation it removes is the one sealed in the generation, settings included.
             sealed = load_manifest(GENERATION / "manifest.json")
-            uninstall = GcpUninstall(inputs_from_manifest(sealed, Generation()))
+            generation = Generation(GENERATION)
+            uninstall = GcpUninstall(inputs_from_manifest(sealed, generation), generation)
             with hold_generation(GENERATION / "manifest.json", "antidemo gcp-cleanup"):
-                uninstall.run(yes=args.yes)
+                uninstall.run(yes=args.yes, force_round6=args.force_round6)
             return 0
         if args.command == "gcp-setup":
             from .gcp_lifecycle import GENERATION, GcpSetup, inputs_from_environment

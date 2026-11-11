@@ -314,9 +314,12 @@ It removes, in this order:
 - Rounds 2 and 3's copies, which hold the network's private peering;
 - Rounds 4 and 6's movers, which Terraform never made: any of the run's Spark batches still
   running, and Round 6's stream (paused, then deleted) and its two connection profiles;
+- Round 6's change feed and schemas, and Round 4's synced table, pipeline and schemas, while the
+  bucket stands: Round 6's cleanup first checks the round's seal, and that check reads Round 6's
+  history from the bucket;
 - `infra/gcp`, while the Databricks-generated accounts its IAM bindings name still exist;
-- Round 6's change feed and schemas, Round 4's synced table, pipeline and schemas, and the seven
-  Lakebase projects;
+- the run's AlloyDB backups, which Google keeps after their clusters are gone;
+- the seven Lakebase projects;
 - the Unity Catalog objects: the catalog, the external locations and both credentials;
 - the secret scope.
 
@@ -330,7 +333,11 @@ installation's.
   the project and profile that installation sealed. It works as the signed-in operator, so both
   `gcloud` sign-ins must still be current.
 - **It can be run again.** A removal that stopped part way picks up where it left off: what an
-  earlier run removed is skipped.
+  earlier run removed is skipped. The exception is Round 6: its cleanup refuses a seal it can no
+  longer verify, which a removal that stopped after Round 6's cleanup leaves, and the refusal names
+  the way past it, `./antidemo gcp-cleanup --yes --force-round6 <run ID>`. That overrides that one
+  check alone, prints everything it will destroy first, and records the override in the
+  installation's record; without `--yes` it prints the list and removes nothing.
 - **It removes an installation whose install stopped before it finished**, even one that stopped
   before its first `terraform apply` completed and so has no manifest yet: it then removes what
   Terraform's state and the run's record in `.anti-demo-gcp/` name, reading the Databricks profile

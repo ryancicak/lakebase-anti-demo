@@ -1,8 +1,9 @@
 """The GCP edition's uninstall (design section 10): what the installation made, removed in an order
 its dependencies allow, then proof that none of it is left (ALL GONE).
 
-`./antidemo gcp-cleanup` lists what it would remove; `--yes` removes it. Every object is found by
-the name the manifest seals or the run ID derives, never by a pattern a stranger's could match:
+`./antidemo gcp-cleanup` lists what it would remove, and what Round 6's cleanup would refuse on;
+`--yes` removes it. Every object is found by the name the manifest seals or the run ID derives,
+never by a pattern a stranger's could match:
 
 1. **The App**, if this installation provably made it: it is the one thing that could start a bout
    and restore a new copy while the rest is being removed.
@@ -13,17 +14,23 @@ the name the manifest seals or the run ID derives, never by a pattern a stranger
    holds the network. Then Rounds 4 and 6's movers: every Serverless Spark batch of the run (one
    still going cancelled and seen to end, and every record deleted, ended ones included), and
    Round 6's stream and its two connection profiles.
-3. **`terraform destroy`** from the generation (state and variables in `.anti-demo-gcp/`), asked
-   again on the refusals a second run gets past. It goes before the Databricks side so the IAM
-   bindings on the two Databricks-generated service accounts are removed while those accounts
-   still exist.
-4. **The backups:** AlloyDB keeps a cluster's backups after the cluster is deleted, the automated
+3. **Each round's Databricks objects, while the bucket stands:** Round 6's change feed and schemas
+   (`round6_lifecycle.cleanup_round6`), then Round 4's synced table, pipeline and schemas. Round
+   6's cleanup verifies the round's seal before it deletes anything, and the seal's last read is
+   the baseline row of the round's Delta history, through the SQL warehouse, from files in the
+   bucket Terraform owns. The first live uninstall (2026-11-11) destroyed Terraform's half first,
+   and that read then failed (SQLSTATE 42P01). Round 4's inspection reads only APIs; its objects go
+   here beside Round 6's, while their Lakebase project stands.
+4. **`terraform destroy`** from the generation (state and variables in `.anti-demo-gcp/`), asked
+   again on the refusals a second run gets past. It goes before the rest of the Databricks side so
+   the IAM bindings on the two Databricks-generated service accounts are removed while those
+   accounts still exist: they go with the two Unity Catalog credentials, in step 6.
+5. **The backups:** AlloyDB keeps a cluster's backups after the cluster is deleted, the automated
    ones `infra/gcp/alloydb.tf` labels with the run and its own continuous ones, which carry no
    label. Each one of the run's goes now, newest first, once no cluster stands to take another.
-5. **Databricks:** Round 6's change feed and schemas, Round 4's synced table, pipeline and schemas,
-   the seven Lakebase projects, the catalog, the external locations and both credentials, the
-   secret scope.
-6. **ALL GONE:** nothing in the project carries the run ID or one of the installation's sealed
+6. **The rest of Databricks:** the seven Lakebase projects, the catalog, the external locations
+   and both credentials, the secret scope.
+7. **ALL GONE:** nothing in the project carries the run ID or one of the installation's sealed
    names, no IAM binding names its service accounts, and no Databricks object named for it survives.
    Cloud Asset's index lags a delete by minutes, so whatever only the index still lists is read
    directly before it counts, and the whole count is taken again for up to five minutes. Only then
@@ -31,6 +38,15 @@ the name the manifest seals or the run ID derives, never by a pattern a stranger
 
 The project is never deleted. It is the operator's, and deleting it would prove nothing about what
 lived outside it.
+
+**A removal that stopped part way** is run again, and what the earlier run removed is skipped, with
+one exception: Round 6's cleanup refuses, by design, a seal it can no longer verify, and a removal
+that stopped once that cleanup had run leaves exactly such a seal, as did the first live uninstall,
+whose bucket went first. `--force-round6 <token>` (the run ID, or the round's sealed branch or
+endpoint UID) overrides that one check and nothing else. It is held to this
+installation before anything is read or removed (`round6_lifecycle.authorize_force_round6`), it
+prints everything it will destroy, and its audit record is written into the generation, which is
+archived with the installation's record. A dry run with it prints what the forced run would do.
 
 **An installation with no manifest.** The installer writes the manifest only once its first
 `terraform apply` has finished (`gcp_lifecycle.GcpSetup._provision`). Before that, a run has
@@ -41,8 +57,10 @@ bindings in Terraform's state. Such a generation is removed from its provision r
 (`GcpUninstall._run_unsealed`): `terraform destroy` as above, the backups of the clusters the
 record and the state name, the two credentials, then ALL GONE over what the record and the state
 name (`unsealed_scope`). Neither file holds the Databricks profile, so it is read where the
-installer got it (`unsealed_settings`). A generation with neither a manifest nor a provision record
-never got as far as naming its run: there is nothing to remove, and nothing is archived.
+installer got it (`unsealed_settings`). Nothing of Round 6 is made before a manifest, so
+`--force-round6` has no seal to override there, and is refused before anything is read. A
+generation with neither a manifest nor a provision record never got as far as naming its run: there
+is nothing to remove, and nothing is archived.
 """
 
 from __future__ import annotations
@@ -1029,16 +1047,31 @@ class GcpUninstall:
             return None
         return str(record["name"]), client_id
 
-    def run(self, *, yes: bool) -> Removal:
+    def run(self, *, yes: bool, force_round6: str = "") -> Removal:
+        """List the installation, or with `yes` remove it to ALL GONE (the module docstring).
+
+        `force_round6` is the operator's `--force-round6` token, empty on every ordinary run. It
+        reaches one check, Round 6's seal verification (`_round6`). Round 6's cleanup holds the
+        token to this installation itself, but only once the App, the copies and the lanes are
+        gone, so it is held here first, before anything is read or removed, as AWS's cleanup holds
+        it before its first delete.
+        """
+
         if not self.generation.manifest.exists():
             # An install that stopped before its first apply finished, or none at all.
-            return self._run_unsealed(yes=yes)
+            return self._run_unsealed(yes=yes, force_round6=force_round6)
         from databricks.sdk import WorkspaceClient
+
+        from .round6_lifecycle import authorize_force_round6
 
         os.environ["ANTI_DEMO_MANIFEST"] = str(self.generation.manifest)
         manifest = load_manifest(self.generation.manifest)
         if manifest.gcp is None:
             raise GcpSetupError(f"{self.generation.manifest} is not a GCP installation's")
+        token = force_round6.strip()
+        if token:
+            # A token recalled from another installation's removal names the wrong one.
+            authorize_force_round6(manifest, token)
         profile = self.inputs.databricks_profile
         workspace = WorkspaceClient(profile=profile)
         api = gcp_client(self.inputs, manifest)
@@ -1080,6 +1113,10 @@ class GcpUninstall:
         for line in report.found:
             print(f"FOUND {line}", flush=True)
         if not yes:
+            # Round 6's own inventory too, as AWS's dry run gives it: a seal its cleanup could not
+            # verify is named with the command that overrides it, and with a token, everything the
+            # forced run would destroy. Nothing is deleted either way.
+            self._round6(manifest, workspace, dry_run=True, token=token)
             print("DRY RUN: nothing was removed. Run again with --yes to remove all of it.")
             return report
 
@@ -1095,20 +1132,15 @@ class GcpUninstall:
         for line in remove_lanes(api, manifest):
             report.removed.append(line)
         report.removed.append("the per-bout leftovers")
-        # 3. Terraform, while the Databricks-generated accounts its bindings name still exist.
-        if self._destroy():
-            report.removed.append("infra/gcp")
-        # 4. The backups, which outlive their clusters, go once no cluster stands to take another.
-        for backup in delete_backups(api, manifest):
-            report.removed.append(f"AlloyDB backup {backup}")
-        # 5. The Databricks side. An uninstall that stopped part way is run again, so each round's
-        # objects are removed only while its Lakebase project stands. Once it's gone, what they
-        # were lived in it or in the catalog, which goes below with `force`.
-        if manifest.round6 is not None and _project_standing(manifest, 6):
-            from .round6_lifecycle import cleanup_round6
-
-            for line in cleanup_round6(manifest, dry_run=False, workspace=workspace):
-                print(line, flush=True)
+        # 3. Each round's Databricks objects, before Terraform takes the bucket. Round 6's cleanup
+        # verifies the round's seal before it deletes anything, and the seal's last read is the
+        # baseline row of the round's Delta history, through the SQL warehouse, from the bucket:
+        # after the destroy that read fails (SQLSTATE 42P01, the first live uninstall) and the
+        # cleanup refuses. Round 4's inspection reads only APIs, and its synced table and pipeline
+        # go here, while their project stands. A removal that stopped part way is run again, so
+        # each round's objects are removed only while its Lakebase project stands. Once it's gone,
+        # what they were lived in it or in the catalog, which step 6 removes with `force`.
+        if self._round6(manifest, workspace, dry_run=False, token=token):
             report.removed.append("Round 6's change feed and schemas")
         if manifest.round4 is not None and _project_standing(manifest, 4):
             inventory_round4 = lifecycle._inspect_round4_for_cleanup(manifest)
@@ -1121,6 +1153,16 @@ class GcpUninstall:
                 print(f"DELETE Round 4's pipeline {pipeline_id}", flush=True)
                 workspace.pipelines.delete(pipeline_id)
             report.removed.append("Round 4's pipeline")
+        # 4. Terraform, while the Databricks-generated accounts its bindings name still exist: those
+        # are the accounts behind the two Unity Catalog credentials, which step 6 deletes.
+        if self._destroy():
+            report.removed.append("infra/gcp")
+        # 5. The backups, which outlive their clusters, go once no cluster stands to take another.
+        for backup in delete_backups(api, manifest):
+            report.removed.append(f"AlloyDB backup {backup}")
+        # 6. The rest of the Databricks side, once Terraform's bindings are gone: the Lakebase
+        # projects (step 3 has removed each round's objects while its project stood), then the
+        # catalog, its external locations and both credentials, then the secret scope.
         for project in _project_ids(manifest):
             # Each asked for first, as the dry run does: a rerun finds some already gone, and
             # deleting a project that isn't there is refused ("Project ... not found").
@@ -1134,7 +1176,7 @@ class GcpUninstall:
         if _get_or_none(lambda: workspace.secrets.list_secrets(scope_name)) is not None:
             workspace.secrets.delete_scope(scope_name)
         report.removed.append(f"secret scope {scope_name}")
-        # 6. ALL GONE asks again, by name, for everything it removed, not only for what Google
+        # 7. ALL GONE asks again, by name, for everything it removed, not only for what Google
         # labels: a Lakebase project left standing still bills.
         standing = standing_after_destroy(api, scope)
         report.survivors = [
@@ -1152,7 +1194,7 @@ class GcpUninstall:
         print(f"ALL GONE: run {manifest.run_id}. Its record is kept at {archive}.", flush=True)
         return report
 
-    def _run_unsealed(self, *, yes: bool) -> Removal:
+    def _run_unsealed(self, *, yes: bool, force_round6: str = "") -> Removal:
         """Remove an installation whose install stopped before its manifest was written, from its
         provision record, or say there is nothing to remove (the module docstring).
 
@@ -1164,7 +1206,8 @@ class GcpUninstall:
         beside no manifest (a Lakebase project, the catalog, an external location, the secret
         scope, the App's record or the restore proof's) means the manifest was lost, not left
         unwritten. That is refused before anything is removed: only the manifest seals what those
-        stages made.
+        stages made. No round's cleanup runs here, before the destroy or after it: Rounds 4 and 6
+        are later stages too, so `force_round6` has no seal to override and is refused.
         """
 
         if not self.generation.provision_record.exists():
@@ -1173,6 +1216,12 @@ class GcpUninstall:
         from databricks.sdk import WorkspaceClient
 
         record = read_provision_record(self.generation)
+        if force_round6.strip():
+            # Refused rather than ignored: a token typed here was meant for an installation that
+            # sealed its Round 6, which this one never did, so it may well name another.
+            raise GcpSetupError(
+                f"run {record.run_id} has no manifest, so it has no Round 6 seal for "
+                "--force-round6 to override: run this again without it. Nothing was removed.")
         self._check_unsealed(record)
         print(f"READ  run {record.run_id} from its provision record: its install stopped before "
               "the manifest was written", flush=True)
@@ -1303,6 +1352,25 @@ class GcpUninstall:
                 "manifest exists. Its manifest was lost, not left unwritten, and only the manifest "
                 f"seals what those later stages made: put it back at {self.generation.manifest}, "
                 "then run this again. Nothing was removed.")
+
+    def _round6(self, manifest: DemoManifest, workspace: Any, *, dry_run: bool, token: str) -> bool:
+        """Round 6's own cleanup (`round6_lifecycle.cleanup_round6`), its lines printed, while the
+        round's Lakebase project stands; returns whether it ran.
+
+        `token` is `--force-round6`'s, empty unless the operator typed one: it downgrades the seal
+        check alone to a recorded override. Its audit record (`round6-force.jsonl`) is written into
+        the generation, as AWS's lands beside its manifest, so the archive at ALL GONE keeps it with
+        the installation's record. A dry run deletes nothing, with a token or without.
+        """
+
+        if manifest.round6 is None or not _project_standing(manifest, 6):
+            return False
+        from .round6_lifecycle import cleanup_round6
+
+        for line in cleanup_round6(manifest, dry_run=dry_run, workspace=workspace,
+                                   force_token=token, state_dir=self.generation.root):
+            print(line, flush=True)
+        return True
 
     @staticmethod
     def _remove_credentials(workspace: Any, names: Mapping[str, Any]) -> list[str]:

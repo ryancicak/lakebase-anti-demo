@@ -1330,6 +1330,22 @@ def _os_user() -> str:
         return f"uid:{os.getuid()}"
 
 
+def _force_round6_command(manifest: DemoManifest, token: str) -> str:
+    """The whole command that runs this installation's cleanup again with ``--force-round6``.
+
+    In its own edition's words: AWS's `antidemo cleanup` takes the flag, and so does the GCP
+    edition's `gcp-cleanup`, run from the installation's folder. Azure's words are AWS's, as they
+    always were, although `azure-cleanup` does not take the flag.
+    """
+
+    return by_cloud(
+        installation_cloud(manifest),
+        aws=f"uv run antidemo cleanup --yes --force-round6 {token}",
+        azure=f"uv run antidemo cleanup --yes --force-round6 {token}",
+        gcp=f"./antidemo gcp-cleanup --yes --force-round6 {token}",
+    )
+
+
 def _round6_cleanup_report(
     manifest: DemoManifest,
     detail: str,
@@ -1348,7 +1364,7 @@ def _round6_cleanup_report(
     if tokens:
         lines.append(
             "DRIFT   If this drift is real and the environment is to be reaped anyway: "
-            f"uv run antidemo cleanup --yes --force-round6 {tokens[0]}"
+            f"{_force_round6_command(manifest, tokens[0])}"
         )
     return tuple(lines)
 
@@ -1499,11 +1515,19 @@ def cleanup_round6(
             return _round6_cleanup_report(manifest, detail, findings)
         # Name the way out: an installation whose earlier cleanup removed part
         # of Round 6 before failing later refuses here on every retry, and the
-        # sanctioned override was written for exactly that.
+        # sanctioned override was written for exactly that. On GCP the sentence
+        # names `gcp-cleanup`'s whole line, the command that takes the flag
+        # there; AWS's and Azure's name the flag alone, as they always have.
         sentence = detail if detail.rstrip().endswith((".", "!", "?")) else f"{detail}."
+        again = by_cloud(
+            installation_cloud(manifest),
+            aws=f"with --force-round6 {manifest.run_id}",
+            azure=f"with --force-round6 {manifest.run_id}",
+            gcp=f"as {_force_round6_command(manifest, manifest.run_id)}",
+        )
         raise RuntimeError(
             f"Cleanup refused: {sentence} If an earlier cleanup already removed part of "
-            f"Round 6, run it again with --force-round6 {manifest.run_id}: that prints "
+            f"Round 6, run it again {again}: that prints "
             "everything it will destroy first, and every ownership check still applies."
         )
     if not forcing and dry_run:
@@ -1559,6 +1583,14 @@ def cleanup_round6(
 
     aws_history.add(
         f"{sealed.destination_catalog}.{sealed.destination_schema}.{ROUND6_HISTORY_TABLE}"
+    )
+    # So does the GCP edition's AlloyDB lane (`gcp_lanes_setup.history_table_full_name`).
+    # Unnamed here, every uninstall of a GCP installation whose lane sealed would refuse,
+    # --force-round6 or not.
+    from .gcp_lanes_setup import ROUND6_HISTORY_TABLE as ALLOYDB_HISTORY_TABLE
+
+    aws_history.add(
+        f"{sealed.destination_catalog}.{sealed.destination_schema}.{ALLOYDB_HISTORY_TABLE}"
     )
     destination = (sealed.destination_table_full_name, sealed.destination_table_id)
     if any(

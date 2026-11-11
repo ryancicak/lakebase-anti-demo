@@ -17,15 +17,18 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from databricks.sdk.errors import NotFound
 from test_gcp_api import PROJECT, REGION, client, error, ok, operation
 from test_gcp_manifest import cluster
 from test_gcp_manifest import manifest as gcp_section
+from test_manifest import _round5_round4_resources, _v7_round6
 from test_manifest_v9 import INSTALLATION, gcp_manifest
 
 from server import cli as cli_module
-from server import gcp_lifecycle, gcp_uninstall
+from server import gcp_lifecycle, gcp_uninstall, round6_lifecycle
 from server.gcp_api import OPERATION_QUEUE_RETRY_SECONDS, GcpError, Response
 from server.gcp_inventory import CLUSTER_TYPE, InventoryScope, NamedResource, Standing
+from server.gcp_lanes_setup import history_table_full_name
 from server.gcp_lifecycle import (
     GcpInputs,
     GcpSetupError,
@@ -570,6 +573,8 @@ def _removal_fakes(tmp_path, monkeypatch, manifest, *, projects_stand: bool) -> 
     def delete_project(_manifest: Any, _profile: str, project_id: str) -> None:
         order.append(f"project {project_id}")
 
+    # `run` exports the generation's manifest, as the CLI's other commands find it; restored after.
+    monkeypatch.setenv("ANTI_DEMO_MANIFEST", str(generation.manifest))
     monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda **_k: workspace)
     monkeypatch.setattr(gcp_uninstall, "gcp_client", lambda _inputs, _manifest: object())
     monkeypatch.setattr(gcp_uninstall, "inventory", lambda _api, _scope: [])
@@ -592,7 +597,8 @@ def test_an_uninstall_removes_in_dependency_order_and_archives_the_generation(
     report = GcpUninstall(INPUTS, generation).run(yes=True)
     # The App first (nothing may start a bout), the copies (they hold the peering), the lanes,
     # Terraform (while the accounts its bindings name exist), the backups once no cluster stands
-    # to take another, then the Databricks side.
+    # to take another, then the rest of the Databricks side. No round sealed here, so no round's
+    # Databricks objects go before Terraform: see the sealed installation's test below.
     assert order == ["app get", "app delete", "copies", "lanes", "destroy", "backups"]
     assert report.removed[:6] == ["Databricks App lakebase-anti-demo", f"AlloyDB copy {R2_COPY}",
                                   "Spark batch adr4-example", "the per-bout leftovers",
@@ -737,6 +743,265 @@ def test_an_app_whose_create_never_confirmed_is_removed_only_on_the_installers_p
     # A confirmed record needs no proof.
     _record(generation, name="lakebase-anti-demo", created=True, client_id="app-client")
     assert uninstall._app(manifest) == ("lakebase-anti-demo", "app-client")
+
+
+# --- Rounds 4 and 6 sealed: each round's Databricks objects go while the bucket stands ------------
+
+#: What Round 6's seal check said on the first live uninstall (2026-11-11). Its last read is the
+#: baseline row of the round's Delta history, through the SQL warehouse, and `terraform destroy` had
+#: already taken the bucket the history's files were in.
+BUCKET_GONE = "Statement Execution failed: BAD_REQUEST · SQLSTATE 42P01"
+#: The fixture's seven Lakebase projects, and the App's secret scope.
+PROJECTS = (*(f"install-r{number}" for number in range(1, 7)), "install-coordination")
+SCOPE = "lakebase-anti-demo-gcp-20261109-test"
+
+
+def sealed_rounds_manifest() -> Any:
+    """The fixture's installation with Rounds 4 and 6 sealed, as `test_manifest_v9` seals them."""
+
+    base = gcp_manifest()
+    lakebase4 = base.round_lakebase(4)
+    round4 = _round5_round4_resources().model_copy(update={
+        "project_uid": lakebase4.project_uid, "branch_uid": lakebase4.branch_uid,
+        "branch": lakebase4.branch_name, "endpoint_name": lakebase4.endpoint_name})
+    return gcp_manifest(round4=round4, round6=_v7_round6(base.round_lakebase(6)))
+
+
+class SealedWorkspace:
+    """A sealed installation's workspace, each delete recorded in `order`.
+
+    The Unity Catalog objects and the secret scope stand until deleted. So does Round 6's half:
+    its change feed, its destination schema, holding Lakebase's destination and the AlloyDB lane's
+    history, and its Postgres source schema, unless `round6_removed` says an earlier removal's Round
+    6 cleanup took them. `bucket_gone` says whether Terraform's destroy has taken the bucket under
+    the round's history; `seal_check` stands for `round6_lifecycle._check_round6` over all of it.
+    """
+
+    def __init__(self, order: list[str], manifest: Any, *, round6_removed: bool = False,
+                 bucket_gone: bool = False) -> None:
+        sealed = manifest.round6
+        names = uc_object_names(manifest)
+        self.bucket_gone = bucket_gone
+        self.schema = f"{sealed.destination_catalog}.{sealed.destination_schema}"
+        self.source = f"Postgres schema {sealed.source_schema}"
+        self.standing = {names["catalog"], names["storage_credential"],
+                         names["app_service_credential"], *names["external_locations"].values(),
+                         SCOPE}
+        self.round6 = (set() if round6_removed
+                       else {sealed.cdf_config_name, self.schema, self.source})
+        tables = [{"full_name": sealed.destination_table_full_name,
+                   "table_id": sealed.destination_table_id},
+                  {"full_name": history_table_full_name(manifest), "table_id": "history-id"}]
+
+        def get(name: str) -> dict[str, str]:
+            if name not in self.standing:
+                raise Missing("does not exist")
+            return {"name": name}
+
+        def delete(name: str, **_options: Any) -> None:
+            order.append(f"delete {name}")
+            self.standing.discard(name)
+
+        def remove(name: str, absent: str) -> None:
+            # Absent in the words the service uses, which the cleanup reads as already done.
+            if name not in self.round6:
+                raise NotFound(absent)
+            order.append(f"delete {name}")
+            self.round6.discard(name)
+
+        def delete_config(name: str, force: bool) -> Any:
+            remove(name, f"CdfConfig not found: {name}")
+            return SimpleNamespace(wait=lambda: None)
+
+        def list_tables(catalog_name: str, schema_name: str) -> Any:
+            if f"{catalog_name}.{schema_name}" not in self.round6:
+                raise NotFound(f"Schema '{catalog_name}.{schema_name}' does not exist.")
+            return iter(tables)
+
+        self.catalogs = SimpleNamespace(get=get, delete=delete)
+        self.external_locations = SimpleNamespace(get=get, delete=delete)
+        self.storage_credentials = SimpleNamespace(get=get, delete=delete)
+        self.credentials = SimpleNamespace(get_credential=get, delete_credential=delete)
+        self.secrets = SimpleNamespace(list_secrets=get, delete_scope=delete)
+        self.workspace = SimpleNamespace(get_status=_absent)
+        self.postgres = SimpleNamespace(
+            delete_cdf_config=delete_config,
+            list_cdf_configs=lambda parent: iter(
+                [{"name": name} for name in self.round6 if name == sealed.cdf_config_name]))
+        self.schemas = SimpleNamespace(
+            delete=lambda name, force: remove(name, f"Schema '{name}' does not exist."))
+        self.tables = SimpleNamespace(list=list_tables)
+
+    def seal_check(self, manifest: Any) -> tuple[bool, str, tuple[()]]:
+        """As much of `_check_round6` as these tests need: its read of the destination schema
+        refuses once the schema is gone, and its last read, the baseline row through the
+        warehouse, once the bucket is."""
+
+        if self.schema not in self.round6:
+            return False, f"Schema '{self.schema}' does not exist.", ()
+        if self.bucket_gone:
+            return False, BUCKET_GONE, ()
+        return True, manifest.round6.destination_table_full_name, ()
+
+
+def _sealed_removal(tmp_path, monkeypatch, manifest, **round6: bool) -> tuple[
+    Generation, list[str], SealedWorkspace,
+]:
+    """`_removal_fakes` for an installation whose Rounds 4 and 6 are sealed: a `SealedWorkspace`
+    (`round6` as it takes them), the Lakebase projects standing until deleted, Round 4's cleanup
+    and Round 6's Postgres schema recorded, and Terraform's destroy taking the bucket with it."""
+
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, manifest, projects_stand=True)
+    workspace = SealedWorkspace(order, manifest, **round6)
+    projects = set(PROJECTS)
+
+    def destroy(_self: Any) -> bool:
+        order.append("destroy")
+        workspace.bucket_gone = True
+        return True
+
+    def delete_project(_manifest: Any, _profile: str, project_id: str) -> None:
+        order.append(f"project {project_id}")
+        projects.discard(project_id)
+
+    def inspect_round4(_manifest: Any) -> str:
+        order.append("round4 inspect")
+        return "round4 inventory"
+
+    def delete_round4(_manifest: Any, inventory: str) -> None:
+        assert inventory == "round4 inventory"
+        order.append("round4 delete")
+
+    async def delete_source(_sealed: Any, candidate: Any) -> None:
+        # The real one connects to the round's endpoint and drops the sealed table and schema
+        # when they are there, and does nothing when they are not.
+        assert candidate is workspace
+        if workspace.source in workspace.round6:
+            order.append(f"delete {workspace.source}")
+            workspace.round6.discard(workspace.source)
+
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda **_k: workspace)
+    monkeypatch.setattr(GcpUninstall, "_destroy", destroy)
+    monkeypatch.setattr("server.lifecycle._get_lakebase_project_or_none",
+                        lambda _manifest, project_id: (
+                            {"name": project_id} if project_id in projects else None))
+    monkeypatch.setattr("server.lifecycle._delete_lakebase_project", delete_project)
+    monkeypatch.setattr("server.lifecycle._inspect_round4_for_cleanup", inspect_round4)
+    monkeypatch.setattr("server.lifecycle._delete_round4_resources", delete_round4)
+    monkeypatch.setattr("server.round6_lifecycle._check_round6",
+                        lambda candidate, *, workspace: workspace.seal_check(candidate))
+    monkeypatch.setattr("server.round6_lifecycle._delete_source_schema", delete_source)
+    return generation, order, workspace
+
+
+def test_each_rounds_databricks_objects_go_while_the_bucket_stands_and_the_rest_after_the_destroy(
+    tmp_path, monkeypatch,
+) -> None:
+    # The first live uninstall (2026-11-11) ran `terraform destroy` before the Databricks side, and
+    # Round 6's seal check, whose last read is the round's history through the warehouse from the
+    # bucket, refused on SQLSTATE 42P01 with the projects, the catalog and the scope standing.
+    manifest = sealed_rounds_manifest()
+    generation, order, workspace = _sealed_removal(tmp_path, monkeypatch, manifest)
+    report = GcpUninstall(INPUTS, generation).run(yes=True)
+    names = uc_object_names(manifest)
+    assert order == [
+        "app get", "app delete", "copies", "lanes",
+        # Round 6's cleanup, its seal verified while the bucket stands, then Round 4's.
+        f"delete {manifest.round6.cdf_config_name}", f"delete {workspace.schema}",
+        f"delete {workspace.source}", "round4 inspect", "round4 delete",
+        "destroy", "backups",
+        # The rest of the Databricks side once Terraform's bindings are gone: the credentials
+        # behind the accounts those bindings named are among it.
+        *(f"project {project}" for project in PROJECTS),
+        f"delete {names['catalog']}", f"delete {names['app_service_credential']}",
+        *(f"delete {location}" for location in names["external_locations"].values()),
+        f"delete {names['storage_credential']}", f"delete {SCOPE}",
+    ]
+    assert report.removed[3:7] == ["the per-bout leftovers", "Round 6's change feed and schemas",
+                                   "Round 4's synced table, pipeline and schemas", "infra/gcp"]
+    assert report.survivors == [] and list(tmp_path.glob(".anti-demo-gcp.removed-*"))
+
+
+@pytest.mark.parametrize(("state", "unverified"), [
+    # The first live uninstall's installation: its bucket went first, and all of Round 6 stands.
+    ({"bucket_gone": True}, BUCKET_GONE),
+    # A removal that stopped once Round 6's cleanup had run: its feed and schemas are gone.
+    ({"round6_removed": True}, "Schema 'main.anti_demo_r6' does not exist."),
+], ids=["bucket went first", "stopped after round 6"])
+def test_a_removal_run_again_past_a_round6_seal_it_cant_verify_needs_the_token(
+    tmp_path, monkeypatch, capsys, state, unverified,
+) -> None:
+    manifest = sealed_rounds_manifest()
+    generation, order, workspace = _sealed_removal(tmp_path, monkeypatch, manifest, **state)
+    with pytest.raises(RuntimeError) as refusal:
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    # The way out, in the words of the command that takes it on GCP.
+    sentence = unverified if unverified.endswith(".") else f"{unverified}."
+    assert str(refusal.value) == (
+        f"Cleanup refused: {sentence} If an earlier cleanup already removed part of Round 6, run "
+        f"it again as ./antidemo gcp-cleanup --yes --force-round6 {RUN}: that prints everything "
+        "it will destroy first, and every ownership check still applies.")
+    # Refused at Round 6's gate: nothing of Round 6's, Round 4's or Terraform's went, nor the rest.
+    assert order == ["app get", "app delete", "copies", "lanes"]
+    assert generation.manifest.exists()
+
+    capsys.readouterr()
+    report = GcpUninstall(INPUTS, generation).run(yes=True, force_round6=RUN)
+    out = capsys.readouterr().out
+    assert "FORCE --force-round6: the Round 6 seal check is being OVERRIDDEN." in out
+    assert f"FORCE seal check failed with: {unverified}" in out
+    assert not workspace.round6 and order.index("round4 delete") < order.index("destroy")
+    assert report.survivors == [] and f"ALL GONE: run {RUN}." in out
+    # Its audit record was written into the generation, so it is archived with the record.
+    (archive,) = tmp_path.glob(".anti-demo-gcp.removed-*")
+    (entry,) = [json.loads(line) for line in
+                (archive / "round6-force.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert (entry["run_id"], entry["confirmation_token"], entry["seal_failure"],
+            entry["dry_run"]) == (RUN, RUN, unverified, False)
+
+
+def test_a_dry_run_names_round6s_override_and_with_the_token_prints_what_it_would_destroy(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    manifest = sealed_rounds_manifest()
+    generation, order, workspace = _sealed_removal(tmp_path, monkeypatch, manifest,
+                                                   bucket_gone=True)
+    GcpUninstall(INPUTS, generation).run(yes=False)
+    out = capsys.readouterr().out
+    # What `--yes` would refuse on, and the command that gets past it, before anything is removed.
+    assert f"DRIFT Round 6 cleanup would refuse: {BUCKET_GONE}" in out
+    assert ("DRIFT   If this drift is real and the environment is to be reaped anyway: "
+            f"./antidemo gcp-cleanup --yes --force-round6 {RUN}") in out
+    assert not (generation.root / "round6-force.jsonl").exists()
+
+    GcpUninstall(INPUTS, generation).run(yes=False, force_round6=RUN)
+    out = capsys.readouterr().out
+    assert "FORCE --force-round6: the Round 6 seal check is being OVERRIDDEN." in out
+    assert f"FORCE   CDF config      {manifest.round6.cdf_config_name}" in out
+    assert "FORCE Dry run: nothing was deleted. Re-run with --yes to act." in out
+    assert out.rstrip().endswith("DRY RUN: nothing was removed. Run again with --yes to remove "
+                                 "all of it.")
+    assert order == [] and len(workspace.round6) == 3 and generation.manifest.exists()
+    # As AWS's forced dry run, it is on the record, in the generation.
+    entry = json.loads((generation.root / "round6-force.jsonl").read_text(encoding="utf-8"))
+    assert (entry["confirmation_token"], entry["dry_run"]) == (RUN, True)
+
+
+def test_a_token_that_names_another_installation_is_refused_before_anything_is_touched(
+    tmp_path, monkeypatch,
+) -> None:
+    # A `--force-round6` recalled from shell history carries the previous installation's run ID.
+    # Round 6's own cleanup would refuse it too, but only once the App, the copies and the lanes
+    # were gone.
+    manifest = sealed_rounds_manifest()
+    generation, order, _ = _sealed_removal(tmp_path, monkeypatch, manifest, bucket_gone=True)
+    previous = "gcp-20260101-0000-abcd"
+    for yes in (False, True):
+        with pytest.raises(RuntimeError, match=f"token '{previous}' does not name this "
+                                               f"environment; this manifest accepts {RUN}"):
+            GcpUninstall(INPUTS, generation).run(yes=yes, force_round6=previous)
+    assert order == [] and generation.manifest.exists()
+    assert not (generation.root / "round6-force.jsonl").exists()
 
 
 # --- An installation with no manifest -------------------------------------------------------------
@@ -1068,6 +1333,29 @@ def test_a_run_with_no_manifest_that_went_past_its_first_apply_is_refused_before
     assert order == [] and generation.root.exists()
 
 
+def test_a_run_with_no_manifest_refuses_force_round6_before_anything_is_read(
+    tmp_path, monkeypatch,
+) -> None:
+    # Nothing of Round 6 is made before a manifest, so the token has nothing to override, and one
+    # typed here was meant for an installation that sealed its Round 6: maybe another than this.
+    generation = _stopped(tmp_path, state=_first_apply_state())
+    order: list[str] = []
+    workspace = StoppedWorkspace(order, STORAGE_CREDENTIAL, SERVICE_CREDENTIAL)
+    api, transport, _ = client([])
+    _unsealed_fakes(monkeypatch, api, workspace, order)
+    signed_in: list[str] = []
+    monkeypatch.setattr("server.lifecycle._verify_databricks_identity",
+                        lambda profile: signed_in.append(profile) or "operator@example.com")
+    for yes in (False, True):
+        with pytest.raises(GcpSetupError, match=f"run {STOPPED_RUN} has no manifest, so it has no "
+                                                "Round 6 seal for --force-round6 to override: run "
+                                                "this again without it. Nothing was removed."):
+            GcpUninstall(STOPPED_INPUTS, generation).run(yes=yes, force_round6=STOPPED_RUN)
+    assert order == [] and transport.calls == [] and signed_in == []
+    assert workspace.standing == {STORAGE_CREDENTIAL, SERVICE_CREDENTIAL}
+    assert generation.root.exists()
+
+
 def test_a_removal_with_no_manifest_runs_as_the_databricks_user_its_record_sealed(
     tmp_path, monkeypatch,
 ) -> None:
@@ -1238,11 +1526,12 @@ def test_with_no_manifest_a_setting_in_neither_place_is_named_and_nothing_is_rea
                                         ).databricks_profile == "anti-demo $literal"
 
 
-def _cleanup(monkeypatch, generation_root: Path, *, yes: bool = True) -> int:
-    """`./antidemo gcp-cleanup` against a generation at `generation_root`."""
+def _cleanup(monkeypatch, generation_root: Path, *flags: str, yes: bool = True) -> int:
+    """`./antidemo gcp-cleanup` against a generation at `generation_root`, with `flags`."""
 
     monkeypatch.setattr(gcp_lifecycle, "GENERATION", generation_root)
-    monkeypatch.setattr("sys.argv", ["antidemo", "gcp-cleanup", *(["--yes"] if yes else [])])
+    monkeypatch.setattr("sys.argv",
+                        ["antidemo", "gcp-cleanup", *(["--yes"] if yes else []), *flags])
     return cli_module.main()
 
 
@@ -1273,18 +1562,18 @@ def test_the_command_removes_a_stopped_run_with_the_settings_launched_from_its_f
         monkeypatch.delenv(name, raising=False)
     env = _env_file(tmp_path, f"DATABRICKS_PROFILE=anti-demo-gcp-test\nGCP_PROJECT={PROJECT}\n")
     monkeypatch.setenv("ANTI_DEMO_ENV_FILE", env["ANTI_DEMO_ENV_FILE"])
-    seen: list[tuple[GcpInputs, bool, bool]] = []
+    seen: list[tuple[GcpInputs, bool, str, bool]] = []
 
-    def removal(self: GcpUninstall, *, yes: bool) -> gcp_uninstall.Removal:
-        seen.append((self.inputs, yes,
+    def removal(self: GcpUninstall, *, yes: bool, force_round6: str) -> gcp_uninstall.Removal:
+        seen.append((self.inputs, yes, force_round6,
                      lock_is_held(generation_lock_path(self.generation.manifest))))
         return gcp_uninstall.Removal()
 
     monkeypatch.setattr(GcpUninstall, "run", removal)
     assert _cleanup(monkeypatch, generation.root) == 0
-    ((inputs, yes, locked),) = seen
-    assert (inputs.databricks_profile, inputs.project_id, yes, locked) == (
-        "anti-demo-gcp-test", PROJECT, True, True)
+    ((inputs, yes, token, locked),) = seen
+    assert (inputs.databricks_profile, inputs.project_id, yes, token, locked) == (
+        "anti-demo-gcp-test", PROJECT, True, "", True)
     assert f"from {env['ANTI_DEMO_ENV_FILE']}" in capsys.readouterr().out
     assert not lock_is_held(generation_lock_path(generation.manifest))
 
@@ -1296,3 +1585,52 @@ def test_the_command_removes_a_stopped_run_with_the_settings_launched_from_its_f
     err = capsys.readouterr().err
     assert err.startswith("ERROR run gcp-20260101-0000-abcd has no manifest")
     assert "holds DATABRICKS_PROFILE" in err
+
+
+def test_the_command_hands_its_force_round6_token_to_round6s_cleanup(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    # The first live uninstall's state, run again with the token its refusal named.
+    manifest = sealed_rounds_manifest()
+    generation, order, _ = _sealed_removal(tmp_path, monkeypatch, manifest, bucket_gone=True)
+    handed: list[dict[str, Any]] = []
+    cleanup_round6 = round6_lifecycle.cleanup_round6
+
+    def recorded(*args: Any, **kwargs: Any) -> tuple[str, ...]:
+        handed.append(kwargs)
+        return cleanup_round6(*args, **kwargs)
+
+    monkeypatch.setattr("server.round6_lifecycle.cleanup_round6", recorded)
+    assert _cleanup(monkeypatch, generation.root, "--force-round6", RUN) == 0
+    (kwargs,) = handed
+    # The audit record's directory is the generation the command removes, which is archived.
+    assert (kwargs["force_token"], kwargs["state_dir"], kwargs["dry_run"]) == (
+        RUN, generation.root, False)
+    assert f"ALL GONE: run {RUN}." in capsys.readouterr().out
+    assert order.index("round4 delete") < order.index("destroy")
+
+
+def test_the_command_refuses_a_token_that_names_another_installation_before_any_delete(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    manifest = sealed_rounds_manifest()
+    generation, order, _ = _sealed_removal(tmp_path, monkeypatch, manifest, bucket_gone=True)
+    assert _cleanup(monkeypatch, generation.root, "--force-round6", "gcp-20260101-0000-abcd") == 1
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR Cleanup refused: --force-round6 token 'gcp-20260101-0000-abcd' "
+                          "does not name this environment")
+    # Not even the App was read, let alone removed.
+    assert order == [] and generation.manifest.exists()
+    assert not lock_is_held(generation_lock_path(generation.manifest))
+
+
+def test_gcp_cleanups_force_round6_is_argv_only_and_needs_a_value(monkeypatch) -> None:
+    # As `cleanup`'s: no default, no environment shortcut, and no bare switch form.
+    monkeypatch.setenv("ANTI_DEMO_FORCE_ROUND6", "yes")
+    monkeypatch.setenv("FORCE_ROUND6", "yes")
+    parser = cli_module._parser()
+    assert parser.parse_args(["gcp-cleanup"]).force_round6 == ""
+    assert parser.parse_args(["gcp-cleanup", "--yes"]).force_round6 == ""
+    assert parser.parse_args(["gcp-cleanup", "--yes", "--force-round6", RUN]).force_round6 == RUN
+    with pytest.raises(SystemExit):
+        parser.parse_args(["gcp-cleanup", "--yes", "--force-round6"])
