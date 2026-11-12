@@ -20,8 +20,9 @@ arguments and cross-variable validation).
     smallest production shape), in a zone of the region AlloyDB picks itself, which can differ from
     `zone`: the module sets no `gce_zone`, which AlloyDB neither honored nor reported (`alloydb.tf`)
   - A public address with the authorized networks set at create: the published Databricks egress
-    prefixes, the operator `/32`, Cloud NAT's address (the Spark batches' egress), and on `r6`
-    Datastream's regional addresses. One call carries the whole list, where Azure needed 23 rules
+    prefixes, the operator `/32`, every one of Cloud NAT's addresses (the Spark batches' egress),
+    and on `r6` Datastream's regional addresses. One call carries the whole list, where Azure
+    needed 23 rules
   - `ENCRYPTED_ONLY` (TLS required; direct connections verify nothing, `sslmode=require`, design
     decision 3), `password.enforce_complexity=on` (required on every public-IP instance),
     `alloydb.logical_decoding=on` on `r6` only (Datastream's prerequisite, set at create because
@@ -35,7 +36,11 @@ arguments and cross-variable validation).
   runners and the Spark batches; a firewall rule admitting the subnet and the Private Services
   Access range to themselves and nothing from the internet (the implied deny); a reserved `/20`
   peered to Google's producer network (Private Services Access) for AlloyDB's private addresses, the
-  restored copies' included; a Cloud Router and Cloud NAT with one static address, the one egress
+  restored copies' included; a Cloud Router and Cloud NAT with `nat_address_count` static addresses
+  (four), the one egress. Every VM behind it holds 16,384 ports from its start, so Round 5's ramp
+  to 10,000 held clients allocates none: growing the Lakebase runner from 4,096 during the ramp
+  dropped connection attempts in about a quarter of the bouts (`network.tf`). A VM's ports can
+  come from several addresses, so four reserve for 15 VMs, and at most 11 stand at once
 - **Cloud Storage bucket**: regional, uniform access, public access prevented, soft delete off,
   `force_destroy`. Prefixes are a documented convention (`bucket_prefixes`), not objects: Round 4's
   source table, Round 6's history table, the change feed's destination, Datastream's files, the
@@ -78,6 +83,7 @@ arguments and cross-variable validation).
 | `installation_id` | string | no | `null` | Stable installation ID for naming; null uses `run_id` |
 | `subnet_cidr` | string | no | `10.10.0.0/24` | The one subnet's range |
 | `psa_prefix_length` | number | no | `20` | Size of the Private Services Access range (Google picks the address) |
+| `nat_address_count` | number | no | `4` | Cloud NAT's static addresses, every one authorized on every instance; a whole number, at least 4, which reserve 16,384 ports apiece for 15 VMs (at most 11 stand at once). The first is the installation's original address, and no count replaces it |
 | `rounds` | set(string) | no | `["r2", "r3"]` | Rounds that get an AlloyDB cluster, among `r2`..`r6` |
 | `alloydb_cpu_count` | number | no | `2` | vCPUs of every primary (N2; 2 is 16 GiB) |
 | `alloydb_database_version` | string | no | `POSTGRES_17` | Database version of every cluster |
@@ -198,10 +204,10 @@ Round-scoped resources add `anti-demo-round` (`r2`..`r6`), runner-scoped ones `a
 (`runner-0`, `runner-1`), the bucket and the password's secret `anti-demo-purpose`.
 `policy_labels` cannot redefine any of these. Keys and values must be label-safe (lowercase letters, digits, `_`, `-`).
 
-Labeled: the clusters and their automated backups, the instances, the bucket, the two addresses,
-the secrets, the topics, the subscriptions, the runner VMs. Not labeled, because Google offers no
-labels there: the network, subnet, firewall rule, router, NAT, peering and service accounts;
-inventory finds them by the installation's name prefix.
+Labeled: the clusters and their automated backups, the instances, the bucket, the addresses (Cloud
+NAT's and the Private Services Access range), the secrets, the topics, the subscriptions, the runner
+VMs. Not labeled, because Google offers no labels there: the network, subnet, firewall rule,
+router, NAT, peering and service accounts; inventory finds them by the installation's name prefix.
 
 The AlloyDB instances and the clusters' automated backups carry no lease labels (`expires-at`, the
 `lease_date_label`). An instance cannot outlive its cluster, so the cluster's lease covers it, and
@@ -222,8 +228,9 @@ Consumed by name by the installer:
 | `network` | `name`, `id`, `self_link` of the VPC |
 | `subnet` | `name`, `id`, `self_link`, `region`, `cidr`, `gateway` |
 | `psa_range` | `name` (the `allocated_ip_range` a restored cluster names), `address`, `prefix_length`, `cidr` |
-| `nat_address` | The one egress address, already authorized on every instance |
-| `nat` | `router`, `name`, `address_name`, `address` |
+| `nat_address` | Cloud NAT's first address, the one the installer seals, already authorized on every instance |
+| `nat_addresses` | Every Cloud NAT address in order, `nat_address` first, each already authorized on every instance |
+| `nat` | `router`, `name`, `address_name` and `address` (the first address), `address_names` and `addresses` (every address, in order) |
 | `alloydb_clusters` | By round: `cluster_id`, `cluster` (full name), `instance_id`, `instance` (full name), `private_ip`, `public_ip`, `port` 5432, `pooler_port` 6432, `admin_login`, `database_version`, `cpu_count`, `zone` (the `zone` given, not the primary's), `database_flags`, `authorized_networks` |
 | `alloydb_rounds` | The rounds that have a cluster |
 | `bucket` | `name`, `url`, `location`, `prefixes` |
@@ -232,7 +239,8 @@ Consumed by name by the installer:
 | `secrets` | `alloydb_password` (`secret_id`, `name`, `version`), `runner_control` by runner (`secret_id`, `name`) |
 | `round5_control` | By runner: `topic`, `topic_id`, `subscription`, `subscription_id` |
 | `round5_runners` | By runner: `name`, `id`, `instance_id`, `zone`, `machine_type`, `private_ip`, `self_link`, `service_account`; empty at count 0 |
-| `round5_runner_egress_ip` | Cloud NAT's address (the Azure root's output of the same name) |
+| `round5_runner_egress_ip` | Cloud NAT's first address (the Azure root's output of the same name), which Round 5's seal digests |
+| `round5_runner_egress_ips` | Every address the runners leave by, in order, `round5_runner_egress_ip` first |
 | `labels` | `required` (the full set with the lease), `owner_label`, `expires_at`, `lease_date`, `lease_date_label` |
 | `owner_label` | The encoded owner |
 | `pending_iam_bindings` | The bindings to make by hand when `manage_iam_bindings = false`; empty otherwise |

@@ -14,12 +14,13 @@
 # at create and never recorded in plan or state; the same value lands in Secret Manager (secrets.tf).
 
 locals {
-  # Known-at-plan entries first and distinct; the NAT address, known only at apply, last. distinct()
-  # over an unknown value would make the whole list unknown, which a dynamic block refuses.
+  # Known-at-plan entries first and distinct; every NAT address (network.tf, the first one first),
+  # each known only once it is created, last. distinct() over an unknown value would make the whole
+  # list unknown, which a dynamic block refuses.
   alloydb_authorized_networks = {
     for round in local.v7_round_keys : round => concat(
       distinct(concat(var.databricks_egress_cidrs, [var.operator_cidr], round == "r6" ? var.datastream_cidrs : [])),
-      ["${google_compute_address.nat.address}/32"],
+      [for address in local.nat_addresses : "${address.address}/32"],
     )
   }
 

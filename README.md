@@ -211,7 +211,7 @@ are offered only once a restore has worked. That proof can wait up to about an
 hour and a quarter after the install begins.
 
 At Google's list prices, the standing Google Cloud resources the app prices,
-Round 5's two runners included, come to about $54.50 a day. The Databricks side
+Round 5's two runners included, come to about $54.86 a day. The Databricks side
 comes on top of that. Remove the installation
 with `./antidemo gcp-cleanup`, which lists what is there, then
 `./antidemo gcp-cleanup --yes`, which removes it and proves nothing is left.

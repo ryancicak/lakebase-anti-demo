@@ -6,7 +6,7 @@ Only discovery, the label's encoding and the label-writing calls are Google's:
 
 * **Only what Terraform made, and of AlloyDB the clusters alone.** A resource is a lease target
   when it carries this run's ``anti-demo-run-id`` and ``managed-by = terraform``, and takes a label
-  update: the AlloyDB clusters, the Round 5 VMs, both addresses, the bucket, the secrets, the
+  update: the AlloyDB clusters, the Round 5 VMs, every address, the bucket, the secrets, the
   topics and subscriptions. Not the clusters' primaries: an instance's label update is an operation
   of about two minutes that holds the instance (FINDINGS 61), and an instance can't outlive its
   cluster, so the cluster's lease covers it. A Round 2 or Round 3 copy (``adsc-<run>-alloydb``,

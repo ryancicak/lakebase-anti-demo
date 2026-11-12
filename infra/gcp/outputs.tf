@@ -49,17 +49,24 @@ output "psa_range" {
 }
 
 output "nat_address" {
-  description = "The one egress address (the runners' and the Spark batches'), already authorized on every AlloyDB instance; a restored cluster's instance must authorize it too."
+  description = "The first of Cloud NAT's addresses (the runners' and the Spark batches' egress), the one the installer seals, already authorized on every AlloyDB instance; nat_addresses lists them all."
   value       = google_compute_address.nat.address
 }
 
+output "nat_addresses" {
+  description = "Every Cloud NAT address in order, nat_address first (var.nat_address_count of them): the runners' and the Spark batches' egress, each already authorized on every AlloyDB instance; a restored cluster's instance must authorize them too."
+  value       = local.nat_addresses[*].address
+}
+
 output "nat" {
-  description = "Cloud NAT: router name, NAT name, the static address's name and value."
+  description = "Cloud NAT: router name, NAT name, the first static address's name and value (address_name, address), and every static address's names and values in order (address_names, addresses)."
   value = {
-    router       = google_compute_router.installation.name
-    name         = google_compute_router_nat.installation.name
-    address_name = google_compute_address.nat.name
-    address      = google_compute_address.nat.address
+    router        = google_compute_router.installation.name
+    name          = google_compute_router_nat.installation.name
+    address_name  = google_compute_address.nat.name
+    address       = google_compute_address.nat.address
+    address_names = local.nat_addresses[*].name
+    addresses     = local.nat_addresses[*].address
   }
 }
 
@@ -183,8 +190,13 @@ output "round5_runners" {
 }
 
 output "round5_runner_egress_ip" {
-  description = "The runners' one outbound address (Cloud NAT's), the Azure root's output of the same name. Here it stands with or without runners."
+  description = "Cloud NAT's first address (nat_address), the Azure root's output of the same name, which Round 5's seal digests; the runners leave by any of round5_runner_egress_ips. Here it stands with or without runners."
   value       = google_compute_address.nat.address
+}
+
+output "round5_runner_egress_ips" {
+  description = "Every address the runners leave by (Cloud NAT's, in order, round5_runner_egress_ip first). Here they stand with or without runners."
+  value       = local.nat_addresses[*].address
 }
 
 # Labels and the lease

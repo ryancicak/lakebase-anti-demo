@@ -215,6 +215,17 @@ variable "psa_prefix_length" {
   }
 }
 
+variable "nat_address_count" {
+  description = "How many static addresses Cloud NAT holds for the runners' and the Spark batches' egress, every one authorized on every AlloyDB instance. Each VM holds 16,384 ports from its start, so Round 5's ramp allocates none (network.tf); a VM's ports can come from several addresses, and four reserve for 15 VMs, above the 11 that can stand at once. The first address is the one the installation has had since its first apply, and no count replaces it."
+  type        = number
+  default     = 4
+
+  validation {
+    condition     = var.nat_address_count >= 4 && floor(var.nat_address_count) == var.nat_address_count
+    error_message = "nat_address_count must be a whole number, at least 4."
+  }
+}
+
 variable "rounds" {
   description = "Rounds that get an AlloyDB cluster. Rounds 2 and 3 first (the Phase 2 scope); r4, r5 and r6 join as their lanes are built. Round 1 never has one: AlloyDB has no scale-to-zero."
   type        = set(string)

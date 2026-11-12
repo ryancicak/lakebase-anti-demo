@@ -174,14 +174,16 @@ state.
   continuous backup over a 14-day window and a daily automated backup. Each has one basic (zonal)
   primary of 2 vCPU / 16 GiB, with TLS required and a public address whose authorized networks are
   the operator's `/32`, the region's published Databricks egress and the installation's Cloud NAT
-  address, and on Round 6's instance Datastream's regional addresses as well. AlloyDB places each
+  addresses, and on Round 6's instance Datastream's regional addresses as well. AlloyDB places each
   primary in a zone of the region itself, so Round 5's AlloyDB lane's runner, in `GCP_ZONE`, and
   its primary are in the same region and can be in different zones. Round 6's instance has logical
   decoding on from creation; Round 5's has managed connection pooling off;
 - **one VPC** with one subnet (Private Google Access on), a firewall rule that admits only the
   subnet and AlloyDB's private range to themselves and nothing from the internet, a reserved range
   peered for AlloyDB's private addresses (Private Services Access), and a Cloud Router and Cloud NAT
-  with one static address, the runners' and the Spark batches' one way out;
+  with four static addresses, the runners' and the Spark batches' one way out. The NAT sets aside
+  16,384 ports for each VM as it starts, what Round 5's Lakebase runner grew to on its way to 10,000
+  clients, so the ramp has them before the bell;
 - **one Cloud Storage bucket,** with uniform access and public access prevented, for Round 4's
   Delta source, Round 6's histories, the change feed's destination, Datastream's files, the runner
   archive, and the Spark job files and JDBC driver;
@@ -286,8 +288,8 @@ Standing Google Cloud resources, at the list rates the app records (Google's on-
 | Their storage, at the 10 GiB a cluster the app assumes | $0.49 |
 | Round 5's two runners (`c3-highcpu-8`) | $16.33 |
 | Their boot disks, 20 GiB of `pd-balanced` each | $0.13 |
-| Cloud NAT for the two runners, and its address | $0.19 |
-| **Google Cloud resources the app prices** | **≈ $54.50** |
+| Cloud NAT for the two runners, and its four addresses | $0.55 |
+| **Google Cloud resources the app prices** | **≈ $54.86** |
 
 - The runners stand all day once Round 5's lane is built, like the primaries. Secret Manager,
   Pub/Sub and the bucket aren't priced.

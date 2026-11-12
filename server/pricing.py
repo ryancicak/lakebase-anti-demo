@@ -837,7 +837,8 @@ DATASTREAM_GIB_USD = 2.00
 #: $0.340208 an hour, its "Default" consumption model on Compute Engine's general-purpose machine
 #: page, and balanced provisioned space at $0.10 a GiB-month on its disk pricing page. Their
 #: Ubuntu LTS image carries no license charge (the page charges for Ubuntu Pro only). The Cloud
-#: NAT they leave by and its one static address are the design's readings, at medium confidence.
+#: NAT they leave by and its static addresses' rate are the design's readings, at medium
+#: confidence; the addresses are infra/gcp's `nat_address_count`, four, each at that rate.
 GCP_ROUND5_PRICES_AS_OF = datetime(2026, 11, 11, tzinfo=UTC)
 GCP_ROUND5_RUNNER_PRICES = (
     "Google Cloud Compute Engine pricing · us-west1 · on-demand list · "
@@ -853,6 +854,9 @@ GCP_BALANCED_DISK_GIB_MONTH_USD = 0.10
 GCP_ROUND5_RUNNER_BOOT_DISK_GIB = 20.0
 GCP_NAT_VM_HOUR_USD = 0.0014
 GCP_STATIC_IP_HOUR_USD = 0.005
+#: infra/gcp's `nat_address_count` default: every VM behind the NAT holds 16,384 ports from its
+#: start, and four addresses hold that for 15 VMs (infra/gcp/network.tf).
+GCP_NAT_ADDRESSES = 4
 
 
 def _gcp_cost_receipt(round_id: RoundId) -> CostReceiptSnapshot:
@@ -914,7 +918,9 @@ def _gcp_cost_receipt(round_id: RoundId) -> CostReceiptSnapshot:
             _line("shared", "Runner Cloud NAT gateway", "VM-hour", GCP_NAT_VM_HOUR_USD,
                   GCP_PRICES, GCP_PRICES_AS_OF, quantity=float(GCP_ROUND5_RUNNERS),
                   cadence="month", scope="installation_overhead", confidence="medium"),
-            _line("shared", "Runner NAT static IPv4 address", "address-hour",
+            # The count rides in the name and the hours stay pending, as the runners' line: a
+            # quantity here would read as address-hours.
+            _line("shared", "Four runner NAT static IPv4 addresses", "address-hour",
                   GCP_STATIC_IP_HOUR_USD, GCP_PRICES, GCP_PRICES_AS_OF, cadence="month",
                   scope="installation_overhead", confidence="medium"),
         ])

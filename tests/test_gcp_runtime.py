@@ -210,7 +210,7 @@ def test_round_fives_receipt_prices_its_runners_and_boot_disks_never_in_a_bout()
     shared = {line.component: line for line in receipt.lines if line.lane_id == "shared"}
     assert set(shared) == {"Two isolated c3-highcpu-8 runners",
                            "Two isolated runner pd-balanced boot disks",
-                           "Runner Cloud NAT gateway", "Runner NAT static IPv4 address"}
+                           "Runner Cloud NAT gateway", "Four runner NAT static IPv4 addresses"}
     assert all(line.scope == "installation_overhead" for line in shared.values())
     # Google's on-demand list for us-west1, the same in us-central1, read off its own pricing pages
     # on 2026-11-11: c3-highcpu-8 at $0.340208 an hour, balanced persistent disk at $0.10 a
@@ -260,6 +260,25 @@ def test_the_runners_the_receipt_prices_are_the_ones_infra_gcp_creates() -> None
         line.component for line in receipt.lines}
 
 
+def test_the_nat_addresses_the_receipt_prices_are_the_ones_infra_gcp_creates() -> None:
+    import re
+    from pathlib import Path
+
+    from server import pricing
+
+    variables = (Path(__file__).resolve().parents[1] / "infra" / "gcp" / "variables.tf").read_text(
+        encoding="utf-8")
+    count = re.search(r'variable "nat_address_count" \{.*?\bdefault\s*=\s*(\d+)', variables, re.S)
+    assert count is not None and int(count.group(1)) == pricing.GCP_NAT_ADDRESSES == 4
+    receipt = build_cost_receipt(RoundId.SURVIVE_CONNECTION_SPIKE, CompetitorId.ALLOYDB_POSTGRES)
+    (addresses,) = [line for line in receipt.lines if "NAT static IPv4" in line.component]
+    # The count is in the name, and only there: its hours are pending, as the runners' are, so
+    # no address-hours are claimed and nothing reaches a known total.
+    assert addresses.component == "Four runner NAT static IPv4 addresses"
+    assert (addresses.unit, addresses.unit_rate_usd) == ("address-hour", 0.005)
+    assert addresses.quantity is None and addresses.subtotal_usd is None
+
+
 def _doc_section(name: str, heading: str) -> str:
     from pathlib import Path
 
@@ -303,8 +322,9 @@ def test_docs_gcp_cost_table_is_arithmetic_over_the_receipts_rates() -> None:
         "Their boot disks, 20 GiB of `pd-balanced` each":
             runners * pricing.GCP_ROUND5_RUNNER_BOOT_DISK_GIB
             * pricing.GCP_BALANCED_DISK_GIB_MONTH_USD * 24 / 730,
-        "Cloud NAT for the two runners, and its address":
-            (runners * pricing.GCP_NAT_VM_HOUR_USD + pricing.GCP_STATIC_IP_HOUR_USD) * 24,
+        "Cloud NAT for the two runners, and its four addresses":
+            (runners * pricing.GCP_NAT_VM_HOUR_USD
+             + pricing.GCP_NAT_ADDRESSES * pricing.GCP_STATIC_IP_HOUR_USD) * 24,
     }
     section = _doc_section("GCP.md", "## What it costs")
     stated = _priced_rows(section)

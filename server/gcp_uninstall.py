@@ -718,6 +718,9 @@ def _only_retryable(log: str) -> bool:
 #: `infra/gcp/variables.tf`'s default `name_prefix`. `gcp_lifecycle.terraform_vars` never writes
 #: one, so a generation's variables name another only if edited by hand, and then theirs is used.
 INFRA_NAME_PREFIX = "lakebase-anti-demo"
+#: `infra/gcp/variables.tf`'s default `nat_address_count`, which `terraform_vars` never writes
+#: either: Cloud NAT's addresses are ``<installation>-nat``, then ``-nat-2`` up to the count.
+INFRA_NAT_ADDRESS_COUNT = 4
 #: Every round `infra/gcp/locals.tf` names a cluster for (`all_round_keys`). A first apply that
 #: stopped makes r2's and r3's at most; a backup of a cluster that never stood matches nothing.
 INFRA_ROUND_KEYS = ("r2", "r3", "r4", "r5", "r6")
@@ -752,15 +755,17 @@ def infra_cluster_names(
 
 def infra_named_resources(
     run_id: str, stable_id: str, *, project: str, region: str,
-    name_prefix: str = INFRA_NAME_PREFIX,
+    name_prefix: str = INFRA_NAME_PREFIX, nat_address_count: int = INFRA_NAT_ADDRESS_COUNT,
 ) -> tuple[NamedResource, ...]:
     """The unlabeled resources `infra/gcp` names from the run and installation IDs alone (its
     `installation_name` and `identity_slug`), as the inventory reads them by name: the network, its
-    subnet, the Private Services Access range, the firewall rule, the router, the NAT address, the
-    bucket, and the runner's and the Spark batches' service accounts.
+    subnet, the Private Services Access range, the firewall rule, the router, every NAT address
+    (`nat_address_count` of them), the bucket, and the runner's and the Spark batches' service
+    accounts.
 
     A mirror of `locals.tf`, held to Terraform's own evaluation of it, and matched on 2026-11-11
-    against every one of these names in the first live install's state.
+    against every one of these names in the first live install's state; the NAT addresses after
+    the first (``-nat-2`` on, 2026-11-12) are held to `network.tf`'s expression for them.
     """
 
     installation = f"{_name_stem(run_id, name_prefix)}-{_slug(stable_id, 'app')}-app"
@@ -772,6 +777,8 @@ def infra_named_resources(
         NamedResource("firewall", f"{installation}-internal"),
         NamedResource("router", f"{installation}-router", region),
         NamedResource("address", f"{installation}-nat", region),
+        *(NamedResource("address", f"{installation}-nat-{number}", region)
+          for number in range(2, nat_address_count + 1)),
         NamedResource("bucket", installation),
         *(NamedResource("service_account", f"{identity}-{role}@{project}.iam.gserviceaccount.com")
           for role in ("runner", "spark")),
@@ -835,6 +842,13 @@ def _stable_id_and_prefix(record: ProvisionRecord, variables: Mapping[str, Any])
 
     return (str(variables.get("installation_id") or record.installation_id),
             str(variables.get("name_prefix") or INFRA_NAME_PREFIX))
+
+
+def _nat_address_count(variables: Mapping[str, Any]) -> int:
+    """How many NAT addresses the apply was given: the variables' `nat_address_count`, written
+    only by hand, else the default."""
+
+    return int(variables.get("nat_address_count") or INFRA_NAT_ADDRESS_COUNT)
 
 
 def env_file(environ: Mapping[str, str] | None = None) -> Path:
@@ -973,7 +987,8 @@ def unsealed_scope(record: ProvisionRecord, generation: Generation, project: str
     stable_id, prefix = _stable_id_and_prefix(record, variables)
     named: dict[tuple[str, str], NamedResource] = {}
     for item in (*infra_named_resources(record.run_id, stable_id, project=project,
-                                        region=record.region, name_prefix=prefix),
+                                        region=record.region, name_prefix=prefix,
+                                        nat_address_count=_nat_address_count(variables)),
                  *named_from_state(generation.state), *named_from_state(state_backup(generation))):
         named.setdefault((item.kind, item.name), item)
     accounts = [item.name for item in named.values() if item.kind == "service_account"]
@@ -1435,6 +1450,7 @@ __all__ = [
     "DESTROY_PASSWORD_PLACEHOLDER",
     "GcpUninstall",
     "INFRA_NAME_PREFIX",
+    "INFRA_NAT_ADDRESS_COUNT",
     "INFRA_ROUND_KEYS",
     "RESTORE_PROOF_SUFFIX",
     "Removal",

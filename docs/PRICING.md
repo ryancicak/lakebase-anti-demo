@@ -247,7 +247,7 @@ it is rate-card arithmetic that has never been reconciled against an invoice.
 | Serverless for Apache Spark | `$0.060`/DCU-hour | medium, until checked against a bill |
 | Datastream | `$2.00`/GiB of change data processed | medium, until checked against a bill |
 | Cloud NAT | `$0.0014`/VM-hour, for the two runners | medium |
-| Cloud NAT's static IPv4 address | `$0.005`/address-hour | medium |
+| Cloud NAT's static IPv4 address | `$0.005`/address-hour, for each of its four addresses | medium |
 | Round 5's two `c3-highcpu-8` runners | `$0.340208`/instance-hour | high: read from Google's [Compute Engine pricing page](https://cloud.google.com/products/compute/pricing/general-purpose) |
 | Their boot disks, 20 GiB of `pd-balanced` each | `$0.10`/GiB-month | high: read from Google's [disk pricing page](https://cloud.google.com/compute/disks-image-pricing) |
 | Lakebase on Databricks on Google Cloud | none: the workspace's own `system.billing.list_prices`, not read | pending: no other cloud's rate is borrowed |
@@ -260,7 +260,7 @@ How the receipt uses them:
   rate.
 - Rounds 4 and 6 add the Spark batch, and Round 6 adds Datastream. The receipt
   names their rates; a bout's quantities are pending.
-- Round 5 adds the runners, their boot disks, the Cloud NAT and its address as
+- Round 5 adds the runners, their boot disks, the Cloud NAT and its four addresses as
   installation overhead, never part of a bout's estimate. The runners' line
   carries their hourly rate with its hours pending, as the AWS and Azure
   receipts' runner lines do; the boot disks' line prices their configured 40 GiB

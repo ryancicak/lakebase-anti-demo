@@ -755,3 +755,147 @@ def test_the_alloydb_primaries_leave_round5s_pool_to_the_app() -> None:
     assert re.search(r'^\s*(dynamic\s+"connection_pool_config"\s*\{|connection_pool_config\s*[{=])',
                      instance, re.M) is None
     assert sorted(_ignored(instance)) == ["connection_pool_config", "labels"]
+
+
+# Cloud NAT's addresses and ports ------------------------------------------------------------------
+
+#: `google_compute_address.nat` as every installation has had it from its first apply, byte for
+#: byte. An address takes no update but its labels, so any edit here would replace the address the
+#: manifest seals, Round 5's seal digests and every instance authorizes.
+FIRST_NAT_ADDRESS = """\
+  name         = "${local.installation_name}-nat"
+  description  = "Lakebase anti-demo ${var.run_id}: the one egress address"
+  region       = var.region
+  address_type = "EXTERNAL"
+  network_tier = "PREMIUM"
+
+  labels = local.required_labels_with_lease
+
+  lifecycle {
+    ignore_changes = [labels]
+  }
+"""
+#: One NAT address's usable ports (1024 to 65535), and the most VMs that stand behind the NAT at
+#: once: two runners and three Spark batches of a driver and two executors each.
+NAT_ADDRESS_PORTS = 65535 - 1024 + 1
+PEAK_NAT_VMS = 2 + 3 * 3
+
+
+def _nat_address_count_default() -> int:
+    found = re.search(r'^variable "nat_address_count" \{\n.*?^  default\s*=\s*(\d+)$',
+                      _terraform("variables.tf"), re.S | re.M)
+    assert found is not None
+    return int(found.group(1))
+
+
+def test_the_first_nat_address_is_the_one_every_installation_has() -> None:
+    assert _block(_terraform("network.tf"), 'resource "google_compute_address" "nat"') == (
+        FIRST_NAT_ADDRESS)
+
+
+def test_the_other_nat_addresses_stand_beside_the_first_named_and_labeled_the_same_way() -> None:
+    network = _terraform("network.tf")
+    first = _block(network, 'resource "google_compute_address" "nat"')
+    extra = _block(network, 'resource "google_compute_address" "nat_extra"')
+    assert re.search(r"^  count = var\.nat_address_count - 1$", extra, re.M)
+    assert re.search(r'^  name\s*=\s*"\$\{local\.installation_name\}-nat-\$\{count\.index \+ 2\}"$',
+                     extra, re.M)
+    # Its place and never the count: a description is fixed at creation too, so one that named
+    # the count would replace every address after the first whenever the count moved.
+    description = re.search(r'^  description\s*=\s*"([^"]*)"$', extra, re.M)
+    assert description is not None and "nat_address_count" not in description.group(1)
+    assert "${count.index + 2}" in description.group(1)
+
+    def rest(body: str) -> list[str]:
+        return [" ".join(line.split()) for line in body.splitlines()
+                if line.strip() and not re.match(r"^  (name|description|count)\s*=", line)]
+
+    # The region, type, tier, labels and lifecycle are the first's.
+    assert rest(extra) == rest(first)
+    assert _ignored(extra) == ["labels"]
+
+
+def test_the_gateway_takes_every_nat_address_the_first_one_first() -> None:
+    network = _terraform("network.tf")
+    assert re.search(r"^  nat_addresses = concat\(\[google_compute_address\.nat\], "
+                     r"google_compute_address\.nat_extra\)$", network, re.M)
+    gateway = _block(network, 'resource "google_compute_router_nat" "installation"')
+    assert re.search(r'^  nat_ip_allocate_option\s*=\s*"MANUAL_ONLY"$', gateway, re.M)
+    assert re.search(r"^  nat_ips\s*=\s*local\.nat_addresses\[\*\]\.self_link$", gateway, re.M)
+    assert "google_compute_address.nat." not in gateway
+
+
+def test_every_vm_holds_its_nat_ports_before_round_5s_ramp() -> None:
+    """At a minimum of 4,096 ports per VM, dynamic allocation grew the Lakebase runner to 16,384
+    during its ramp, and in 7 of about 25 bouts the NAT dropped 36 to 57 connection attempts
+    meanwhile (OUT_OF_RESOURCES), each retried by the kernel on its 1, 3, 7, 15 and 31 s rungs
+    against the harness's 20 s login limit (FINDINGS 85). Holding 16,384 from the start leaves the
+    ramp nothing to allocate; four addresses reserve that for every VM that can stand at once."""
+
+    network = _terraform("network.tf")
+    gateway = _block(network, 'resource "google_compute_router_nat" "installation"')
+    settings = dict(re.findall(r"^  (\w+)\s*=\s*(\S+)$", gateway, re.M))
+    assert settings["min_ports_per_vm"] == "16384"
+    assert settings["enable_dynamic_port_allocation"] == "true"
+    assert settings["max_ports_per_vm"] == "65536"
+    assert settings["enable_endpoint_independent_mapping"] == "false"
+    # A VM's ports may span the gateway's addresses, so the reservation is the pool's.
+    assert _nat_address_count_default() * NAT_ADDRESS_PORTS // 16384 == 15 >= PEAK_NAT_VMS == 11
+
+
+def test_every_nat_address_is_authorized_on_every_instance_that_authorizes_one() -> None:
+    alloydb = _terraform("alloydb.tf")
+    networks = re.search(r"^  alloydb_authorized_networks = \{\n(.*?)^  \}$", alloydb, re.S | re.M)
+    assert networks is not None
+    assert ('[for address in local.nat_addresses : "${address.address}/32"],'
+            in " ".join(networks.group(1).split()))
+    # No single address is authorized by name any more, and every primary takes its round's list.
+    assert "google_compute_address.nat." not in alloydb
+    instance = _block(alloydb, 'resource "google_alloydb_instance" "primary"')
+    assert "for_each = local.alloydb_authorized_networks[each.key]" in " ".join(instance.split())
+
+
+def test_nat_address_count_is_a_whole_number_of_at_least_four() -> None:
+    variable = _block(_terraform("variables.tf"), 'variable "nat_address_count"')
+    assert re.search(r"^  type\s*=\s*number$", variable, re.M)
+    assert _nat_address_count_default() == 4
+    condition = re.search(r"^    condition\s*=\s*(.+)$", variable, re.M)
+    assert condition is not None and condition.group(1) == (
+        "var.nat_address_count >= 4 && floor(var.nat_address_count) == var.nat_address_count")
+
+
+def test_the_outputs_keep_the_first_nat_address_and_list_every_one() -> None:
+    outputs = _terraform("outputs.tf")
+
+    def value(name: str) -> str:
+        found = re.search(r"^  value\s*=\s*(.+)$", _block(outputs, f'output "{name}"'), re.M)
+        assert found is not None, name
+        return found.group(1)
+
+    # What the installer seals and Round 5's seal digests stay the first address.
+    assert value("nat_address") == value("round5_runner_egress_ip") == (
+        "google_compute_address.nat.address")
+    assert value("nat_addresses") == value("round5_runner_egress_ips") == (
+        "local.nat_addresses[*].address")
+    nat = " ".join(_block(outputs, 'output "nat"').split())
+    assert all(entry in nat for entry in (
+        "address_name = google_compute_address.nat.name",
+        "address = google_compute_address.nat.address",
+        "address_names = local.nat_addresses[*].name",
+        "addresses = local.nat_addresses[*].address"))
+
+
+def test_the_lease_may_relabel_every_nat_address_through_one_project_binding() -> None:
+    # The lease finds addresses by the run's label, so each new one is a target by itself; the
+    # App's address-labels role is bound on the project, not on one address, so it may move them.
+    iam = _terraform("iam.tf")
+    project = re.search(r"^  project_bindings = \{\n(.*?)^  \}$", iam, re.S | re.M)
+    assert project is not None
+    assert ('"app:addressLabels" = { member = local.app_member, '
+            "role = google_project_iam_custom_role.address_labels.id }"
+            in " ".join(project.group(1).split()))
+    assert iam.count("custom_role.address_labels") == 1
+    role = _block(iam, 'resource "google_project_iam_custom_role" "address_labels"')
+    permissions = re.search(r"permissions = \[(.*?)\]", role, re.S)
+    assert permissions is not None
+    assert "compute.addresses.setLabels" in re.findall(r'"([^"]+)"', permissions.group(1))

@@ -44,6 +44,7 @@ from server.gcp_uninstall import (
     BUCKET_PREFIXES,
     DESTROY_PASSWORD_PLACEHOLDER,
     INFRA_NAME_PREFIX,
+    INFRA_NAT_ADDRESS_COUNT,
     INFRA_ROUND_KEYS,
     TERRAFORM_ROOT,
     GcpUninstall,
@@ -1416,14 +1417,21 @@ def test_the_names_a_stopped_run_is_found_by_are_the_ones_terraform_gives_it() -
         NamedResource("firewall", f"{TERRAFORM_INSTALLATION_NAME}-internal"),
         NamedResource("router", f"{TERRAFORM_INSTALLATION_NAME}-router", REGION),
         NamedResource("address", f"{TERRAFORM_INSTALLATION_NAME}-nat", REGION),
+        # Cloud NAT's other three at the default count (network.tf's nat_extra, 2026-11-12).
+        NamedResource("address", f"{TERRAFORM_INSTALLATION_NAME}-nat-2", REGION),
+        NamedResource("address", f"{TERRAFORM_INSTALLATION_NAME}-nat-3", REGION),
+        NamedResource("address", f"{TERRAFORM_INSTALLATION_NAME}-nat-4", REGION),
         NamedResource("bucket", TERRAFORM_INSTALLATION_NAME),
         NamedResource("service_account", RUNNER_ACCOUNT),
         NamedResource("service_account", SPARK_ACCOUNT),
     )
-    # The prefix the installer never sets, and every round locals.tf names a cluster for.
+    # The prefix and the NAT addresses' count the installer never sets, and every round locals.tf
+    # names a cluster for.
     variables = _terraform_text("variables.tf")
     prefix = re.search(r'variable "name_prefix" \{.*?default = "([^"]+)"', variables)
     assert prefix is not None and prefix.group(1) == INFRA_NAME_PREFIX
+    count = re.search(r'variable "nat_address_count" \{.*?default = (\d+) ', variables)
+    assert count is not None and int(count.group(1)) == INFRA_NAT_ADDRESS_COUNT == 4
     assert 'all_round_keys = toset(["r2", "r3", "r4", "r5", "r6"])' in _terraform_text("locals.tf")
     assert set(TERRAFORM_CLUSTERS) == set(INFRA_ROUND_KEYS)
 
@@ -1451,7 +1459,9 @@ def _terraform_text(name: str) -> str:
     ("network.tf", (
         "name = local.installation_name", 'name = "${local.installation_name}-subnet"',
         'name = "${local.installation_name}-psa"', 'name = "${local.installation_name}-internal"',
-        'name = "${local.installation_name}-nat"', 'name = "${local.installation_name}-router"')),
+        'name = "${local.installation_name}-nat"', 'name = "${local.installation_name}-router"',
+        "count = var.nat_address_count - 1",
+        'name = "${local.installation_name}-nat-${count.index + 2}"')),
     ("storage.tf", ("name = local.installation_name",)),
     ("identity.tf", ("account_id = local.runner_service_account_id",
                      "account_id = local.spark_service_account_id")),
@@ -1478,6 +1488,27 @@ def test_the_scope_and_the_backups_also_take_what_terraforms_state_names(tmp_pat
     assert NamedResource("firewall", "added-by-hand-fw") in scope.named
     assert unsealed_clusters(record, generation) == {*TERRAFORM_CLUSTERS.values(),
                                                      "renamed-by-hand-r3"}
+
+
+@pytest.mark.parametrize(("written", "count"), [(None, 4), (6, 6)],
+                         ids=["the default", "set by hand"])
+def test_the_scope_asks_for_every_nat_address_the_apply_was_given(tmp_path, written, count) -> None:
+    # A first apply that stopped before writing its state leaves Cloud NAT's addresses only where
+    # Cloud Asset's lagging index and these names can find them. The installer never writes
+    # nat_address_count, so the variables name another count only if edited by hand.
+    generation = _stopped(tmp_path)
+    if written is not None:
+        variables = json.loads(generation.tfvars.read_text(encoding="utf-8"))
+        assert "nat_address_count" not in variables
+        generation.tfvars.write_text(json.dumps({**variables, "nat_address_count": written}),
+                                     encoding="utf-8")
+    record = ProvisionRecord.read(generation.provision_record)
+    scope = unsealed_scope(record, generation, PROJECT)
+    addresses = [item for item in scope.named if item.kind == "address"]
+    assert addresses == [
+        NamedResource("address", f"{TERRAFORM_INSTALLATION_NAME}-nat", REGION),
+        *(NamedResource("address", f"{TERRAFORM_INSTALLATION_NAME}-nat-{number}", REGION)
+          for number in range(2, count + 1))]
 
 
 def _env_file(tmp_path: Path, text: str) -> dict[str, str]:
