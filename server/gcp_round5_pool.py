@@ -38,7 +38,9 @@ off at rest, switched on in one instance update** (GCP design section 6.5; Phase
 `GcpConnectionSpikeSetupOrchestrator` is `azure_round5_setup.AzureConnectionSpikeSetupOrchestrator`
 one for one: AWS's sequencing inherited unchanged (the fence, the journal, the launch barrier, the
 cleanup handoffs, `reconcile_failed_cleanup`), with the pool as the one journaled timed resource
-under the kind the inherited code looks up (``rds_proxy``: internal, never shown).
+under the kind the inherited code looks up (``rds_proxy``: internal, never shown). Its delete, the
+reset, asserts the bout's authority again every 30 s while it runs, which AWS's quick delete never
+needed: it outlasts the 90 s lease a cleanup after a restart holds (FINDINGS 88).
 
 **The arm wakes Lakebase's r5 endpoint, untimed** (`LakebaseWake`). It scales to zero 60 s after its
 last query and wakes on connect in about 2 s (Phase 0 FINDINGS 3), and its pooler answered three of
@@ -65,7 +67,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -135,6 +138,13 @@ RESET_OPERATION_BOUND_SECONDS = 15 * 60.0
 RECORD_SETTLE_SECONDS = 60.0
 #: How long a reset lets the PATCH of the switch it undoes return first (accepted or refused).
 SWITCH_RETURN_BOUND_SECONDS = 60.0
+#: While a reset runs, how often it asserts the bout's cleanup authority again (FINDINGS 88). A
+#: cleanup a restarted App runs re-takes the ring with a lease of 90 s, each assertion renews it
+#: for 90 s more, and nothing renews a lapsed one. AWS's delete returns in a moment; the pool's
+#: reset takes about 2 min 20 s, so the lease lapsed under it and the journal's commit after it
+#: was refused, 114 to 150 s in, three restarts of three. An assertion every 30 s leaves at least
+#: 60 s of the lease for the journal's own inspection and commit once the reset is done.
+RESET_AUTHORITY_INTERVAL_SECONDS = 30.0
 #: How long the absence proof waits out an update in flight before it proves once more: one
 #: AlloyDB instance update (a pool switch, a label change) took about 2 min 10 s (FINDINGS 61).
 ABSENCE_UPDATE_BOUND_SECONDS = 300.0
@@ -891,6 +901,47 @@ class _Switches:
     by_bout: dict[str, PooledPathStart] = field(default_factory=dict)
 
 
+@asynccontextmanager
+async def _authority_kept(assert_authority: Callable[[], Awaitable[Any]], *, interval: float,
+                          name: str) -> AsyncIterator[None]:
+    """Assert the authority again every `interval` while the block runs, in a task of its own.
+
+    The assertions never change the block's outcome. One that raises is logged once, by its type
+    alone (an exception's text can carry a DSN), and no other is made: the journal's own check
+    after the block decides, as it did before. The task waits on an event between assertions and
+    is stopped through it rather than cancelled, so an assertion in flight (a statement on a
+    reused coordination connection) finishes, and it is awaited before the block's return,
+    exception or cancellation leaves here.
+    """
+
+    stop = asyncio.Event()
+
+    async def keep() -> None:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+            except TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            try:
+                await assert_authority()
+            except Exception as exc:
+                logger.warning(
+                    "Round 5's pool reset could not assert its cleanup authority again (%s); the "
+                    "journal's own check after the reset decides", type(exc).__name__)
+                return
+
+    keeper = asyncio.create_task(keep(), name=name)
+    try:
+        yield
+    finally:
+        stop.set()
+        # Awaited, never cancelled from here. Only a second cancellation of this task, arriving
+        # while it waits, reaches the keeper, as it reaches anything gathered.
+        await asyncio.gather(keeper, return_exceptions=True)
+
+
 class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
     """AWS's setup sequencing, with AlloyDB's managed pool as the timed resource, and the arm's
     Lakebase wake (`LakebaseWake`), held from the arm until the bout's cleanup."""
@@ -1121,17 +1172,25 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         while the switch is still on its way. The journal committed DELETE_INTENT before calling
         this, so the handoff the engine waits on is crossed once the reset starts, as AWS's is
         once DeleteDBProxy is accepted.
+
+        The authority is asserted first, and again every `RESET_AUTHORITY_INTERVAL_SECONDS`
+        until this returns: through the wait for the switch, the wait for another reset of the
+        instance, and the reset itself (`_authority_kept`). AWS's delete returns in a moment; this
+        one takes about 2 min 20 s, longer than the 90 s lease a cleanup after a restart holds and
+        renews with each assertion (FINDINGS 88). In a normal bout's cleanup each is one read.
         """
 
         await assert_authority()
-        start = self._switches.by_bout.pop(bout_id, None)
-        if start is not None:
-            await asyncio.wait({start.write}, timeout=SWITCH_RETURN_BOUND_SECONDS)
-            if start.write.done() and not start.write.cancelled():
-                start.write.exception()  # looked at, so a refusal is not logged later as unseen
-        self._proxy_delete_accepted.setdefault(bout_id, asyncio.Event()).set()
-        async with _RESETS.setdefault(self.config.competitor_resource_id, asyncio.Lock()):
-            await self._pool.reset_baseline()
+        async with _authority_kept(assert_authority, interval=RESET_AUTHORITY_INTERVAL_SECONDS,
+                                   name=f"round5-reset-authority-{bout_id}"):
+            start = self._switches.by_bout.pop(bout_id, None)
+            if start is not None:
+                await asyncio.wait({start.write}, timeout=SWITCH_RETURN_BOUND_SECONDS)
+                if start.write.done() and not start.write.cancelled():
+                    start.write.exception()  # looked at, so a refusal is not logged later as unseen
+            self._proxy_delete_accepted.setdefault(bout_id, asyncio.Event()).set()
+            async with _RESETS.setdefault(self.config.competitor_resource_id, asyncio.Lock()):
+                await self._pool.reset_baseline()
 
     # The timed setup ---------------------------------------------------------------------------
 
@@ -1284,6 +1343,7 @@ __all__ = [
     "GATE_ID",
     "POOLED_PORT",
     "RECORD_SETTLE_SECONDS",
+    "RESET_AUTHORITY_INTERVAL_SECONDS",
     "RESET_OPERATION_BOUND_SECONDS",
     "ROUND5_MAX_CLIENT_CONN",
     "ROUND5_POOL_MODE",

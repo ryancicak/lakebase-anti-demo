@@ -7,7 +7,9 @@ staged while the pool comes up and released once the runner's gate commits throu
 the baseline reset; and a restart's reconcile finds a pool left on and resets it. Google's API and
 the runner's gate are a fake that behaves as Phase 0 measured; `MeasuredGcp` plays each pool
 switch on a clock as bout 6 measured it (FINDINGS 61), its record showing the switch only when the
-switch's operation ends.
+switch's operation ends. The reset asserts the cleanup's authority again while it runs, and the
+asserting never changes how the reset ends (FINDINGS 88; end to end through the shared fence and
+journal in test_gcp_round5_cleanup_lease.py).
 
 The arm's Lakebase wake rides the same orchestrator: `prepare` wakes the r5 endpoint (one
 connection, ``SELECT 1`` through XX000, the API read ACTIVE) and holds it through the bell and the
@@ -30,6 +32,7 @@ import psycopg
 import pytest
 from test_azure_round5_setup import Fence, MemoryJournal
 
+from server import gcp_round5_pool
 from server.connection_spike_journal import ResourceSpec
 from server.connection_spike_live import (
     SETUP_DEADLINE_SECONDS,
@@ -921,6 +924,199 @@ async def test_a_reset_lets_the_switch_it_undoes_return_before_it_reads_the_reco
                                                            requested_ns=[])
     await orchestrator._reset_pool(observed, bout_id=BOUT, assert_authority=authorized)
     assert len(gcp.patches) == 2
+
+
+# The cleanup's authority, asserted again while the pool resets (FINDINGS 88) ----------------------
+
+#: The keeper's interval in these tests, in real seconds. Each test waits on events and counts,
+#: never on how soon a real interval passes.
+KEEPER_INTERVAL = 0.01
+
+
+@pytest.fixture
+def short_keeper(monkeypatch: pytest.MonkeyPatch) -> float:
+    """The keeper's interval made `KEEPER_INTERVAL`, and `_RESETS` this test's own, so a reset a
+    failing test leaves holding the instance's lock cannot hold up another test's."""
+
+    monkeypatch.setattr(gcp_round5_pool, "RESET_AUTHORITY_INTERVAL_SECONDS", KEEPER_INTERVAL)
+    monkeypatch.setattr(gcp_round5_pool, "_RESETS", {})
+    return KEEPER_INTERVAL
+
+
+def keepers() -> list[asyncio.Task[Any]]:
+    """The reset keepers still running, by the name `_reset_pool` gives them."""
+
+    return [task for task in asyncio.all_tasks()
+            if task.get_name().startswith("round5-reset-authority-") and not task.done()]
+
+
+class Authority:
+    """The bout's mutation authority as `_reset_pool` is handed it: each assertion counted, and
+    `failures` raised by the assertions they are set for, by number (the reset's own is 1)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.failures: dict[int, BaseException] = {}
+        self._asserted = asyncio.Event()
+
+    async def __call__(self) -> None:
+        self.calls += 1
+        self._asserted.set()
+        if self.calls in self.failures:
+            raise self.failures[self.calls]
+
+    async def until(self, calls: int) -> None:
+        """Until it has been asserted `calls` times in all. The bound only ends a test whose keeper
+        never asserts."""
+
+        async with asyncio.timeout(10):
+            while self.calls < calls:
+                self._asserted.clear()
+                await self._asserted.wait()
+
+
+async def test_a_reset_asserts_its_authority_again_while_it_runs_and_never_once_it_returns(
+        short_keeper: float) -> None:
+    # FINDINGS 88: a cleanup after a restart holds the ring 90 s at a time, renewed by each
+    # assertion, and the pool's reset ran about 2 min 20 s with none inside it, so the lease
+    # lapsed under it. This reset ends only once the keeper has asserted twice while it ran.
+    gcp = FakeGcp()
+    await pool(gcp).make_pooled_path()  # the bout's switch, on
+    orchestrator, authority = build(gcp), Authority()
+    real_reset, seen = orchestrator._pool.reset_baseline, []
+
+    async def slow_reset() -> Any:
+        seen.append((authority.calls, [task.get_name() for task in keepers()]))
+        await authority.until(3)
+        return await real_reset()
+
+    orchestrator._pool.reset_baseline = slow_reset  # type: ignore[method-assign]
+    await orchestrator._reset_pool(orchestrator._observed(timed_spec()), bout_id=BOUT,
+                                   assert_authority=authority)
+    # Asserted once before the reset, with the bout's keeper beside it from the start, and then
+    # by that keeper while the reset ran, which still switched the pool off.
+    assert seen == [(1, [f"round5-reset-authority-{BOUT}"])]
+    assert authority.calls >= 3 and not gcp.enabled
+    # Once it has returned the keeper is gone, and a few intervals on nothing has asserted.
+    returned = authority.calls
+    assert keepers() == []
+    await asyncio.sleep(5 * short_keeper)
+    assert authority.calls == returned
+
+
+async def test_an_assertion_that_fails_during_the_reset_is_logged_once_and_the_reset_goes_on(
+        short_keeper: float, caplog: pytest.LogCaptureFixture) -> None:
+    # A lease already lost, or a coordination statement that fails in passing: the keeper says so
+    # once, by the exception's type alone, and asserts no more. The reset goes on, and the
+    # journal's own check after it decides, as it did before the keeper.
+    gcp = FakeGcp()
+    await pool(gcp).make_pooled_path()
+    orchestrator, authority = build(gcp), Authority()
+    # The keeper's first assertion meets libpq's words, which quote the host and the user.
+    authority.failures[2] = psycopg.OperationalError(
+        'connection to server at "203.0.113.7", port 5432 failed: FATAL:  password '
+        'authentication failed for user "operator@example.com"')
+    real_reset, during = orchestrator._pool.reset_baseline, []
+
+    async def slow_reset() -> Any:
+        await authority.until(2)
+        during.append(keepers())  # the keeper ended at its failure, with the reset still running,
+        await asyncio.sleep(5 * short_keeper)  # and however long the reset goes on after it,
+        return await real_reset()  # nothing asserts again
+
+    orchestrator._pool.reset_baseline = slow_reset  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING, logger="server.gcp_round5_pool"):
+        await orchestrator._reset_pool(orchestrator._observed(timed_spec()), bout_id=BOUT,
+                                       assert_authority=authority)
+    assert not gcp.enabled and gcp.patches[-1] == {"enabled": False, "max": None}
+    assert authority.calls == 2 and during == [[]]
+    (warning,) = [record for record in caplog.records
+                  if "could not assert its cleanup authority" in record.getMessage()]
+    assert warning.levelno == logging.WARNING and warning.exc_info is None
+    assert warning.getMessage() == (
+        "Round 5's pool reset could not assert its cleanup authority again (OperationalError); "
+        "the journal's own check after the reset decides")
+    assert "203.0.113.7" not in caplog.text and "operator@example.com" not in caplog.text
+
+
+async def test_a_cancelled_reset_stops_its_keeper_before_the_cancellation_leaves(
+        short_keeper: float) -> None:
+    orchestrator, authority = build(FakeGcp()), Authority()
+
+    async def endless_reset() -> Any:
+        await asyncio.Event().wait()
+
+    orchestrator._pool.reset_baseline = endless_reset  # type: ignore[method-assign]
+    reset = asyncio.create_task(orchestrator._reset_pool(
+        orchestrator._observed(timed_spec()), bout_id=BOUT, assert_authority=authority))
+    await authority.until(2)  # the keeper is at work beside the reset
+    assert len(keepers()) == 1
+    reset.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reset
+    assert keepers() == []
+    stopped = authority.calls
+    await asyncio.sleep(5 * short_keeper)
+    assert authority.calls == stopped
+
+
+async def test_an_assertion_in_flight_when_the_reset_is_cancelled_is_let_finish_first(
+        short_keeper: float) -> None:
+    # An assertion is a statement on a reused coordination connection, and a statement cut off by
+    # a cancellation leaves its connection unusable, so the keeper is stopped, never cancelled:
+    # the cancelled reset lets its lock go, waits for the assertion in flight, and only then
+    # leaves with its cancellation.
+    orchestrator = build(FakeGcp())
+    in_flight, answered, outcome = asyncio.Event(), asyncio.Event(), []
+    calls = 0
+
+    async def authority() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return  # the reset's own, before it starts
+        in_flight.set()
+        try:
+            await answered.wait()
+        except asyncio.CancelledError:
+            outcome.append("cut off")
+            raise
+        outcome.append("answered")
+
+    async def endless_reset() -> Any:
+        await asyncio.Event().wait()
+
+    orchestrator._pool.reset_baseline = endless_reset  # type: ignore[method-assign]
+    reset = asyncio.create_task(orchestrator._reset_pool(
+        orchestrator._observed(timed_spec()), bout_id=BOUT, assert_authority=authority))
+    await asyncio.wait_for(in_flight.wait(), timeout=10)
+    reset.cancel()
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not gcp_round5_pool._RESETS[INSTANCE_ID].locked()  # the reset itself has ended
+    assert not reset.done() and outcome == [] and len(keepers()) == 1
+    answered.set()
+    with pytest.raises(asyncio.CancelledError):
+        await reset
+    assert outcome == ["answered"] and calls == 2 and keepers() == []
+
+
+async def test_a_reset_that_fails_raises_its_own_error_unchanged_and_takes_its_keeper_with_it(
+        short_keeper: float, caplog: pytest.LogCaptureFixture) -> None:
+    orchestrator, authority = build(FakeGcp()), Authority()
+    failure = PoolSetupError("AlloyDB's managed pool still answers after switching off")
+
+    async def failing_reset() -> Any:
+        await authority.until(2)  # with the keeper asserting beside it
+        raise failure
+
+    orchestrator._pool.reset_baseline = failing_reset  # type: ignore[method-assign]
+    with pytest.raises(PoolSetupError) as raised:
+        await orchestrator._reset_pool(orchestrator._observed(timed_spec()), bout_id=BOUT,
+                                       assert_authority=authority)
+    assert raised.value is failure
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert keepers() == [] and "cleanup authority" not in caplog.text
 
 
 async def test_warm_retries_an_instance_still_applying_an_update_cleanup_outstanding_or_not(
