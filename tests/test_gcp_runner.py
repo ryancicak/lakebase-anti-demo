@@ -15,13 +15,18 @@ Google Cloud stalls now and then for seconds, and the harness opened one per hea
 a login the server answers with an internal error (XX000) is retried in its slot like a refused
 one, inside the harness's own budgets, by the parent and by every spawned worker, and journaled in
 the server's words (FINDINGS 79, 2026-11-11: one such login failed a bout on an endpoint fixed at
-2 CU; Ryan: "Retry it, both lanes").
+2 CU; Ryan: "Retry it, both lanes"). And that a login that times out is retried the same way, on a
+new connection, and journaled (FINDINGS 96, 2026-11-13: one login of a bout's 10,000 was still
+unfinished at the harness's 20 s and failed the bout; Ryan: "Retry it, both lanes"), with the
+harness's own files left as main has them, byte for byte.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import errno
+import hashlib
 import inspect
 import json
 import os
@@ -36,7 +41,7 @@ import textwrap
 import threading
 import time
 import urllib.error
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -506,12 +511,24 @@ def server_error(sqlstate: str, text: str) -> bytes:
 INTERNAL_ERROR = server_error("XX000", "internal error: pooled login failed")
 REFUSED = server_error("08P01", "no more connections allowed (max_client_conn)")
 LOGGED_IN = authentication(3) + POOL_READY
+#: A login the server never finishes (FINDINGS 96): it answers the SSLRequest and the handshake,
+#: then says nothing more. The harness reads its deadline, `CONNECT_TIMEOUT_SECONDS`, at each
+#: login, so for this one it is run down to nothing: the harness's own timeout fires at once
+#: rather than in 20 s, and the harness names the login as it would at 20 s.
+NO_ANSWER = object()
+#: A TCP connect the kernel gave up on: the socket's ETIMEDOUT, which Python raises as a
+#: TimeoutError (asyncio raises a failed connect's own error when its host has one address).
+TCP_TIMED_OUT = object()
+#: The harness's login deadline and the pauses before a first login's retries, as AWS seals them.
+SEALED_CONNECT_TIMEOUT_SECONDS = round5_fanin.CONNECT_TIMEOUT_SECONDS
+SEALED_RETRY_PAUSES = round5_fanin.CONNECT_RETRY_BACKOFF_SECONDS
 
 
-def scripted_logins(monkeypatch: pytest.MonkeyPatch, *answers: bytes) -> list[Any]:
+def scripted_logins(monkeypatch: pytest.MonkeyPatch, *answers: Any) -> list[Any]:
     """Every connect the harness makes, answered as a TLS server answers: 'S' to its SSLRequest,
     the handshake, then the next of `answers` once the harness has written its startup message,
-    with no pause between the harness's tries. Returns the clients it made, in order."""
+    with no pause between the harness's tries. `NO_ANSWER` answers nothing more, and
+    `TCP_TIMED_OUT` fails the connect itself. Returns the clients it was asked for, in order."""
 
     loop = asyncio.get_running_loop()
     pending = list(answers)
@@ -521,13 +538,22 @@ def scripted_logins(monkeypatch: pytest.MonkeyPatch, *answers: bytes) -> list[An
                         server_side: bool, server_hostname: str,
                         ssl_handshake_timeout: float) -> Wire:
         # Delivered once the harness's upgrade has gone on to write the startup message.
-        loop.call_soon(protocol.data_received, pending.pop(0))
+        answer = pending.pop(0)
+        if answer is not NO_ANSWER:
+            loop.call_soon(protocol.data_received, answer)
         return Wire(tls=True)
 
     async def create_connection(factory: Callable[[], Any], *_args: Any,
                                 **_kwargs: Any) -> tuple[Any, Any]:
+        # The factory hands back the harness's own client and does nothing else.
         client = factory()
         made.append(client)
+        if pending[0] is TCP_TIMED_OUT:
+            pending.pop(0)
+            raise OSError(errno.ETIMEDOUT, "Connect call failed")
+        # One login at a time, so the next answer is this connection's.
+        round5_fanin.CONNECT_TIMEOUT_SECONDS = (
+            0.0 if pending[0] is NO_ANSWER else SEALED_CONNECT_TIMEOUT_SECONDS)
         client.connection_made(Wire(tls=False))
         client.data_received(b"S")
         return client.transport, client
@@ -536,7 +562,23 @@ def scripted_logins(monkeypatch: pytest.MonkeyPatch, *answers: bytes) -> list[An
     monkeypatch.setattr(loop, "create_connection", create_connection)
     monkeypatch.setattr(round5_fanin, "CONNECT_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     monkeypatch.setattr(round5_fanin, "RECONNECT_BACKOFF_SECONDS", (0.0,) * 6)
+    monkeypatch.setattr(round5_fanin, "CONNECT_TIMEOUT_SECONDS", SEALED_CONNECT_TIMEOUT_SECONDS)
     return made
+
+
+def taken_pauses(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The pauses the harness asks for before a first login's retries, each its sealed one, in
+    order; none is waited out."""
+
+    taken: list[float] = []
+
+    class Pauses:
+        def __getitem__(self, index: int) -> float:
+            taken.append(SEALED_RETRY_PAUSES[index])
+            return 0.0
+
+    monkeypatch.setattr(round5_fanin, "CONNECT_RETRY_BACKOFF_SECONDS", Pauses())
+    return taken
 
 
 def lane_runtime(**changes: Any) -> Any:
@@ -791,23 +833,33 @@ async def test_a_lane_whose_one_retry_was_an_internal_error_verifies_on_the_serv
     assert RunManager._round_five_lane_valid(lane, evidence)
 
 
-def test_the_entry_point_takes_in_the_code_before_the_harness_runs(tmp_path: Path) -> None:
+def test_the_entry_point_takes_in_the_codes_before_the_harness_runs(tmp_path: Path) -> None:
     # In a fresh interpreter, as the runner starts: main() widens the set of the very module the
-    # harness reads it from, and wraps it for the journal, before the harness's own main() runs.
+    # harness reads it from by XX000's code and the timeout's, and wraps it for both journals,
+    # before the harness's own main() runs. A timed-out login recorded there is journaled.
     script = textwrap.dedent(f"""
-        import json, sys
+        import contextlib, io, json, ssl, sys
         sys.path.insert(0, {str(RUNNER)!r})
         import connection_spike_runner, gcp_runner, round5_fanin
         sealed = set(round5_fanin.RETRYABLE_CONNECT_CODES)
 
         def the_harness():
             codes = set(connection_spike_runner.fanin.RETRYABLE_CONNECT_CODES)
+            lane = round5_fanin.LaneRuntime(
+                lane_id="lakebase", database={{}}, observer_database={{}},
+                application_name="probe", ssl_context=ssl.create_default_context())
+            journal = io.StringIO()
+            with contextlib.redirect_stderr(journal):
+                lane.record_connection_diagnostic(ordinal=7, stage="connect_retry",
+                                                  code="connect_timeout")
             print(json.dumps({{
                 "added": sorted(codes - sealed),
                 "same_module": connection_spike_runner.fanin is round5_fanin,
                 "journaled": all(hasattr(item, "__wrapped__") for item in (
                     round5_fanin.PostgresClient._handle_message,
                     round5_fanin.LaneRuntime.record_connection_diagnostic)),
+                "timed_out": journal.getvalue().splitlines(),
+                "recorded": lane.connection_diagnostics,
             }}))
             return 0
 
@@ -822,26 +874,37 @@ def test_the_entry_point_takes_in_the_code_before_the_harness_runs(tmp_path: Pat
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
                             timeout=120, cwd=tmp_path, env=environment)
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"added": ["postgres_error_xx000"], "same_module": True,
-                                         "journaled": True}
+    assert json.loads(result.stdout) == {
+        "added": ["connect_timeout", "postgres_error_xx000"], "same_module": True,
+        "journaled": True, "timed_out": ["FANIN_LOGIN_TIMED_OUT:lakebase:7:connect_retry"],
+        "recorded": [{"ordinal": 7, "stage": "connect_retry", "code": "connect_timeout"}]}
 
 
-def test_a_spawned_fan_in_worker_takes_in_the_code_too(tmp_path: Path) -> None:
+def test_a_spawned_fan_in_worker_takes_in_the_codes_too(tmp_path: Path) -> None:
     # The bout's logins are made in the fan-in workers: spawned interpreters (multiprocessing's
     # "spawn") that run gcp_runner.py again as __mp_main__ before they import the harness, as the
-    # Azure runner's test shows for its stand-ins. A worker that missed the shim would fail its
-    # lane on one XX000 however the parent was set up.
+    # Azure runner's test shows for its stand-ins. A worker that missed the shims would fail its
+    # lane on one XX000, or one login that timed out, however the parent was set up.
     (tmp_path / "probe.py").write_text(textwrap.dedent("""
         def what_the_worker_retries(results):
             try:
+                import contextlib, io, ssl
                 import connection_spike_runner
                 import round5_fanin
+                lane = round5_fanin.LaneRuntime(
+                    lane_id="competitor", database={}, observer_database={},
+                    application_name="probe", ssl_context=ssl.create_default_context())
+                journal = io.StringIO()
+                with contextlib.redirect_stderr(journal):
+                    lane.record_connection_diagnostic(ordinal=3, stage="reconnect_retry",
+                                                      code="connect_timeout")
                 results.put({
                     "codes": sorted(round5_fanin.RETRYABLE_CONNECT_CODES),
                     "same_module": connection_spike_runner.fanin is round5_fanin,
                     "journaled": all(hasattr(item, "__wrapped__") for item in (
                         round5_fanin.PostgresClient._handle_message,
                         round5_fanin.LaneRuntime.record_connection_diagnostic)),
+                    "timed_out": journal.getvalue().splitlines(),
                 })
             except Exception as error:
                 results.put({"error": type(error).__name__})
@@ -873,8 +936,253 @@ def test_a_spawned_fan_in_worker_takes_in_the_code_too(tmp_path: Path) -> None:
                             timeout=180, cwd=tmp_path, env=environment)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
-        "codes": sorted(SEALED_RETRYABLE_CODES | {"postgres_error_xx000"}), "same_module": True,
-        "journaled": True}
+        "codes": sorted(SEALED_RETRYABLE_CODES | {"postgres_error_xx000", "connect_timeout"}),
+        "same_module": True, "journaled": True,
+        "timed_out": ["FANIN_LOGIN_TIMED_OUT:competitor:3:reconnect_retry"]}
+
+
+# A login that times out, retried like a refused one on a new connection (FINDINGS 96) ------------
+#
+# The entry point and every spawned worker take this code in beside XX000's: the two tests above.
+
+
+def test_the_shim_takes_in_exactly_the_timeout_code_and_once(fanin: Any) -> None:
+    # The harness as AWS runs it: a login that times out is not one it retries. It names one so
+    # whether its own deadline ran out (asyncio's TimeoutError) or the kernel gave up on the
+    # connect (ETIMEDOUT, which Python raises as a TimeoutError).
+    assert fanin.RETRYABLE_CONNECT_CODES == SEALED_RETRYABLE_CODES
+    assert {fanin._connect_failure_code(TimeoutError()),
+            fanin._connect_failure_code(OSError(errno.ETIMEDOUT, "Connect call failed"))} == {
+        gcp_runner.TIMED_OUT_LOGIN_CODE} == {"connect_timeout"}
+    sealed = (fanin.contract_sha256(), fanin.config_sha256(), fanin.generator_sha256(),
+              fanin.capacity_model_sha256())
+    gcp_runner.retry_timed_out_logins(fanin)
+    assert fanin.RETRYABLE_CONNECT_CODES == SEALED_RETRYABLE_CODES | {"connect_timeout"}
+    assert isinstance(fanin.RETRYABLE_CONNECT_CODES, frozenset)
+    gcp_runner.retry_timed_out_logins(fanin)
+    assert fanin.RETRYABLE_CONNECT_CODES == SEALED_RETRYABLE_CODES | {"connect_timeout"}
+    # Beside XX000's, the harness's own five kept.
+    gcp_runner.retry_internal_error_logins(fanin)
+    assert fanin.RETRYABLE_CONNECT_CODES == SEALED_RETRYABLE_CODES | {
+        "connect_timeout", "postgres_error_xx000"}
+    # No budget and no deadline moves, and none of the digests the arm seals reads the set.
+    assert (fanin.MAX_RETRIES, fanin.PARTITION_RETRY_BUDGET, fanin.MAX_RETRIES_PER_CLIENT) == (
+        100, 25, 3)
+    assert fanin.PARTITION_RETRY_BUDGET * fanin.WORKER_COUNT == fanin.MAX_RETRIES
+    assert fanin.CONNECT_TIMEOUT_SECONDS == SEALED_CONNECT_TIMEOUT_SECONDS == 20.0
+    assert (fanin.contract_sha256(), fanin.config_sha256(), fanin.generator_sha256(),
+            fanin.capacity_model_sha256()) == sealed
+
+
+@pytest.mark.parametrize("timed_out", [NO_ANSWER, TCP_TIMED_OUT],
+                         ids=["unfinished-at-the-deadline", "connect-timed-out"])
+async def test_a_login_that_times_out_once_is_retried_and_the_lane_reaches_its_target(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch, timed_out: object) -> None:
+    # FINDINGS 96: one login of a bout's 10,000 was still unfinished at the harness's 20 s, and
+    # that one failed the bout. Retried, it is one of the 100: the slot's first pause, then a new
+    # client on a connection of its own, which logs in.
+    gcp_runner.retry_timed_out_logins(fanin)
+    made = scripted_logins(monkeypatch, timed_out, LOGGED_IN)
+    pauses = taken_pauses(monkeypatch)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    assert (runtime.initiated, runtime.authenticated, runtime.terminal_failures) == (1, 1, 0)
+    assert runtime.retries == 1 and runtime.failure_codes == {}
+    assert runtime.connection_diagnostics == [
+        {"ordinal": 0, "stage": "connect_retry", "code": "connect_timeout"}]
+    assert pauses == [SEALED_RETRY_PAUSES[0]] == [0.05]
+    # Retried in its slot: the timed-out client closed (its socket, if it had one, aborted), and
+    # the lane keeps one client for the slot, the new one, on a new connection.
+    first = made[0].transport
+    assert made[0].intentional_close and (first is None or first.aborted)
+    assert len(made) == 2 and runtime.clients == [made[1]] and made[1].transport is not first
+    assert made[1].ready and made[1].tls_verified
+    # At its target, every client held, its time counted from the bell through the retry.
+    assert runtime.held_now == runtime.target_clients == 1
+    assert runtime.target_elapsed_ns is not None and runtime.target_elapsed_ns > 0
+
+
+async def test_without_the_shim_a_login_that_times_out_is_terminal_as_aws_runs_it(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    made = scripted_logins(monkeypatch, NO_ANSWER, LOGGED_IN)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    assert (runtime.authenticated, runtime.terminal_failures, runtime.retries) == (0, 1, 0)
+    assert runtime.failure_codes == {"connect_timeout": 1}
+    assert runtime.connection_diagnostics == [
+        {"ordinal": 0, "stage": "connect", "code": "connect_timeout"}]
+    assert len(made) == 1 and runtime.target_elapsed_ns is None
+
+
+async def test_a_login_that_keeps_timing_out_is_terminal_under_its_own_code(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    gcp_runner.retry_timed_out_logins(fanin)
+    # Past its slot's three tries, after the slot's three pauses, the fourth timeout is terminal.
+    made = scripted_logins(monkeypatch, *[NO_ANSWER] * 4)
+    pauses = taken_pauses(monkeypatch)
+    runtime = lane_runtime()
+    await fanin._open_client(runtime, runtime.t0_ns)
+    assert len(made) == 4 and runtime.retries == fanin.MAX_RETRIES_PER_CLIENT == 3
+    assert pauses == list(SEALED_RETRY_PAUSES) == [0.05, 0.2, 0.5]
+    assert (runtime.authenticated, runtime.terminal_failures) == (0, 1)
+    assert runtime.failure_codes == {"connect_timeout": 1}
+    assert [item["stage"] for item in runtime.connection_diagnostics] == [
+        "connect_retry", "connect_retry", "connect_retry", "connect"]
+    assert {item["code"] for item in runtime.connection_diagnostics} == {"connect_timeout"}
+    # A refusal and a timeout are one kind in a slot: they share its three tries and its pauses.
+    made = scripted_logins(monkeypatch, REFUSED, NO_ANSWER, REFUSED, NO_ANSWER)
+    pauses = taken_pauses(monkeypatch)
+    runtime = lane_runtime()
+    await fanin._open_client(runtime, runtime.t0_ns)
+    assert len(made) == 4 and runtime.retries == 3 and pauses == [0.05, 0.2, 0.5]
+    assert [item["code"] for item in runtime.connection_diagnostics] == [
+        "postgres_error_08p01", "connect_timeout", "postgres_error_08p01", "connect_timeout"]
+    assert (runtime.terminal_failures, runtime.failure_codes) == (1, {"connect_timeout": 1})
+    # With its shard's budget spent, the first timeout is terminal: a timeout has no budget of its
+    # own.
+    made = scripted_logins(monkeypatch, NO_ANSWER, LOGGED_IN)
+    runtime = lane_runtime(retries=fanin.PARTITION_RETRY_BUDGET)
+    await fanin._open_client(runtime, runtime.t0_ns)
+    assert len(made) == 1 and runtime.retries == fanin.PARTITION_RETRY_BUDGET
+    assert (runtime.terminal_failures, runtime.failure_codes) == (1, {"connect_timeout": 1})
+
+
+@pytest.mark.parametrize("shimmed", [True, False], ids=["gcp", "as-aws-runs-it"])
+async def test_a_reset_held_clients_reconnect_that_times_out_is_tried_again_on_gcp(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch, shimmed: bool) -> None:
+    # The reconnect of a held client the server reset reads the same set (SERVER_RESET_RULE).
+    if shimmed:
+        gcp_runner.retry_timed_out_logins(fanin)
+    made = scripted_logins(monkeypatch, LOGGED_IN, NO_ANSWER, LOGGED_IN)
+    runtime = lane_runtime()
+    await fanin._open_client(runtime, runtime.t0_ns)
+    made[0].connection_lost(ConnectionResetError("Connection reset by peer"))  # as the loop would
+    await fanin._settle_reconnects([runtime])
+
+    reconnects = [item for item in runtime.connection_diagnostics
+                  if item["stage"].startswith("reconnect")]
+    if shimmed:
+        # Every try is a retry from the shard's budget: the one that timed out, the one that held.
+        assert (runtime.reconnected_after_reset, runtime.terminal_failures, runtime.retries) == (
+            1, 0, 2)
+        assert runtime.clients == [made[2]] and runtime.held_now == 1
+        assert reconnects == [
+            {"ordinal": 0, "stage": "reconnect_retry", "code": "connect_timeout"},
+            {"ordinal": 0, "stage": "reconnect", "code": "server_reset_reconnected"}]
+    else:
+        assert (runtime.reconnected_after_reset, runtime.terminal_failures, runtime.retries) == (
+            0, 1, 1)
+        assert runtime.failure_codes == {"connect_timeout": 1} and len(made) == 2
+        assert reconnects == [{"ordinal": 0, "stage": "reconnect", "code": "connect_timeout"}]
+
+
+@pytest.mark.parametrize(("shimmed", "stage"), [(True, "connect_retry"), (False, "connect")],
+                         ids=["retried", "terminal"])
+async def test_each_login_that_times_out_is_journaled_once(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch, shimmed: bool, stage: str) -> None:
+    # The harness keeps a timed-out login's code alone, in at most 16 diagnostics a lane. One line
+    # for each such login, naming what the harness decided; none for another code; and the login's
+    # own record is the harness's, as without the journal.
+    if shimmed:
+        gcp_runner.retry_timed_out_logins(fanin)
+    lines: list[str] = []
+    gcp_runner.journal_timed_out_logins(fanin, report=lines.append)
+    scripted_logins(monkeypatch, NO_ANSWER, REFUSED, LOGGED_IN)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    assert lines == [f"FANIN_LOGIN_TIMED_OUT:lakebase:0:{stage}"]
+    if shimmed:
+        assert (runtime.authenticated, runtime.retries) == (1, 2)
+        assert [item["code"] for item in runtime.connection_diagnostics] == [
+            "connect_timeout", "postgres_error_08p01"]
+    else:
+        assert runtime.failure_codes == {"connect_timeout": 1}
+        assert runtime.connection_diagnostics == [
+            {"ordinal": 0, "stage": "connect", "code": "connect_timeout"}]
+
+
+async def test_the_two_journals_each_keep_to_their_own_code(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # As the entry point and each worker wrap the harness, in that order: an XX000 is journaled in
+    # the server's words, a timeout on its own line, each once, and the slot's story is the
+    # harness's: two retries from its three, then logged in.
+    lines: list[str] = []
+    gcp_runner.retry_internal_error_logins(fanin)
+    gcp_runner.journal_internal_error_logins(fanin, report=lines.append)
+    gcp_runner.retry_timed_out_logins(fanin)
+    gcp_runner.journal_timed_out_logins(fanin, report=lines.append)
+    scripted_logins(monkeypatch, INTERNAL_ERROR, NO_ANSWER, LOGGED_IN)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    assert lines == [
+        "FANIN_LOGIN_INTERNAL_ERROR:lakebase:0:connect_retry:internal error: pooled login failed",
+        "FANIN_LOGIN_TIMED_OUT:lakebase:0:connect_retry"]
+    assert (runtime.authenticated, runtime.retries, runtime.terminal_failures) == (1, 2, 0)
+    assert runtime.connection_diagnostics == [
+        {"ordinal": 0, "stage": "connect_retry", "code": "postgres_error_xx000"},
+        {"ordinal": 0, "stage": "connect_retry", "code": "connect_timeout"}]
+
+
+async def test_a_timeout_journal_that_fails_changes_nothing_about_the_login(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    gcp_runner.retry_timed_out_logins(fanin)
+
+    def journal(line: str) -> None:
+        raise OSError("the journal's socket is gone")
+
+    gcp_runner.journal_timed_out_logins(fanin, report=journal)
+    scripted_logins(monkeypatch, NO_ANSWER, LOGGED_IN)
+    runtime = lane_runtime()
+
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    # The login's story is the harness's: retried under its own code, then logged in.
+    assert (runtime.authenticated, runtime.retries, runtime.terminal_failures) == (1, 1, 0)
+    assert runtime.connection_diagnostics == [
+        {"ordinal": 0, "stage": "connect_retry", "code": "connect_timeout"}]
+
+
+async def test_a_lane_whose_one_retry_was_a_timeout_verifies_on_the_server(
+        fanin: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The claim surfaces: the server's fan-in contract checks a diagnostic's shape and the lane's
+    # retries against its 100, and names no code, so the lane verifies, and the App's verdict on
+    # the lane's public evidence agrees. One retry past the 100 fails, whatever the codes.
+    from test_connection_fanin import finalize, raw_lane
+
+    from server.manager import RunManager
+    from server.models import CompetitorId
+
+    gcp_runner.retry_timed_out_logins(fanin)
+    scripted_logins(monkeypatch, NO_ANSWER, LOGGED_IN)
+    runtime = lane_runtime()
+    await fanin._open_client(runtime, runtime.t0_ns)
+
+    raw = raw_lane("lakebase")
+    raw["retries"] = runtime.retries
+    # As the parent's aggregate carries a shard's diagnostics: with the shard's index.
+    raw["connection_diagnostics"] = [
+        {"worker_index": 3, **item} for item in runtime.connection_diagnostics]
+    lane = finalize(raw)
+    assert lane.verified and lane.retries == 1 and lane.failure_codes == {}
+    assert lane.connection_diagnostics == ({
+        "worker_index": 3, "ordinal": 0, "stage": "connect_retry", "code": "connect_timeout"},)
+    evidence = RunManager._round_five_lane_evidence(
+        lane, lane_id="lakebase", competitor=CompetitorId.ALLOYDB_POSTGRES)
+    assert evidence["retries"] == 1
+    assert evidence["connection_diagnostics"] == lane.connection_diagnostics
+    assert RunManager._round_five_lane_valid(lane, evidence)
+    over = finalize({**raw, "retries": fanin.MAX_RETRIES + 1})
+    assert not over.verified
+    assert not RunManager._round_five_lane_valid(over, RunManager._round_five_lane_evidence(
+        over, lane_id="lakebase", competitor=CompetitorId.ALLOYDB_POSTGRES))
 
 
 # The control plane's connections, kept between the harness's calls (FINDINGS 65) ----------------
@@ -1635,6 +1943,46 @@ def test_the_gcp_files_are_outside_the_digest_aws_seals() -> None:
     assert set(gcp_runner.GCP_RUNNER_ASSETS).isdisjoint(
         connection_spike_runner.RUNNER_HARNESS_ASSETS)
     assert gcp_runner.gcp_runner_sha256() == gcp_runner.gcp_runner_sha256(RUNNER)
+
+
+#: The harness's own files as main has them (d6d892a, v1.3.1), by their SHA-256. AWS seals these,
+#: and the Google edition changes them by not one byte: its shims change the harness in their own
+#: process (Ryan, 2026-10-20: "leave AWS untouched"). When AWS changes its harness on main, this is
+#: where the Google shims are read against it again, and these move with it.
+SEALED_HARNESS_SHA256 = {
+    "connection_spike_runner.py":
+        "404e11ccde938e19525a9d5803a705801714db73e447b9e6e69b9e137bb2ba07",
+    "round5_fanin.py":
+        "fda765e8792edd3213c108a6325a6036518638c000beeeed98621493c2029900",
+    "external_io.py":
+        "df663e7c9efd8c54cd66fbacbdaa3dcd22aeb3675c039e8be0e3569d4b4a87c9",
+    "run_connection_spike.sh":
+        "61915ea01c78d0d0c28a853c397ba7c69d0ca7b1bf10672b23b15d29e4ffa975",
+    "requirements-round5.txt":
+        "7c864241ca65c457fd8b5477c59e4f6a5ee673ca370ef01dec6e0520fa8f8984",
+}
+
+
+def file_sha256s(root: Path, names: Iterable[str]) -> dict[str, str]:
+    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+
+
+def test_the_harness_files_are_mains_byte_for_byte(tmp_path: Path) -> None:
+    # The five files AWS seals are every file under runner/ that is neither Google's nor Azure's,
+    # and each is main's to the byte, whatever the shims retry (FINDINGS 79 and 96). A copy one
+    # byte off reads otherwise.
+    import connection_spike_runner
+
+    assert tuple(SEALED_HARNESS_SHA256) == connection_spike_runner.RUNNER_HARNESS_ASSETS
+    assert {item.name for item in RUNNER.iterdir()
+            if item.suffix in {".py", ".sh", ".txt"}
+            and "gcp" not in item.name and "azure" not in item.name} == set(SEALED_HARNESS_SHA256)
+    assert file_sha256s(RUNNER, SEALED_HARNESS_SHA256) == SEALED_HARNESS_SHA256
+    for name in SEALED_HARNESS_SHA256:
+        (tmp_path / name).write_bytes((RUNNER / name).read_bytes())
+    with (tmp_path / "round5_fanin.py").open("ab") as copy:
+        copy.write(b"\n")
+    assert file_sha256s(tmp_path, SEALED_HARNESS_SHA256) != SEALED_HARNESS_SHA256
 
 
 def test_the_entry_point_refuses_to_run_without_the_project_or_the_pooled_port(

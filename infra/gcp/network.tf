@@ -168,10 +168,9 @@ resource "google_compute_router_nat" "installation" {
   # other time. The kernel sends a dropped connection attempt again at 1, 3, 7, 15 and 31 s, and
   # the lane's slowest percent of logins sits on those rungs: 7.2 s in most bouts, and the two
   # worst (7.9 s, and 9.9 s, a percentile between the 7 s and 15 s rungs) were among the seven
-  # with drops. The harness fails a login at 20 s and the rung after 15 s is 31 s, so one more lost
-  # retransmission would fail a bout, though none has yet. Lakebase's side also loses some first
-  # attempts (the 7 s rung shows in bouts with no drop here); this removes only the drops this NAT
-  # adds.
+  # with drops. A dropped attempt slows a login and does not fail it: the harness's 20 s start once
+  # a login's connection is made. Lakebase's side also loses some first attempts (the 7 s rung
+  # shows in bouts with no drop here); this removes only the drops this NAT adds.
   #
   # So every VM holds 16,384 ports from its start, what the Lakebase runner grew to, and nothing is
   # allocated during the ramp. A VM's ports can come from several of the gateway's addresses at

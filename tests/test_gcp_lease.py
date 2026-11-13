@@ -829,8 +829,8 @@ def test_every_vm_holds_its_nat_ports_before_round_5s_ramp() -> None:
     """At a minimum of 4,096 ports per VM, dynamic allocation grew the Lakebase runner to 16,384
     during its ramp, and in 7 of about 25 bouts the NAT dropped 36 to 57 connection attempts
     meanwhile (OUT_OF_RESOURCES), each retried by the kernel on its 1, 3, 7, 15 and 31 s rungs
-    against the harness's 20 s login limit (FINDINGS 85). Holding 16,384 from the start leaves the
-    ramp nothing to allocate; four addresses reserve that for every VM that can stand at once."""
+    (FINDINGS 85). Holding 16,384 from the start leaves the ramp nothing to allocate; four addresses
+    reserve that for every VM that can stand at once."""
 
     network = _terraform("network.tf")
     gateway = _block(network, 'resource "google_compute_router_nat" "installation"')

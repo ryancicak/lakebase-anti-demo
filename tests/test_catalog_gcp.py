@@ -27,7 +27,7 @@ from server.catalog import (
     recommend_round,
     round_by_id,
 )
-from server.connection_fanin import MAX_RETRIES
+from server.connection_fanin import CONNECT_TIMEOUT_SECONDS, MAX_RETRIES
 from server.models import CompetitorId, Corner, RoundId, competitor_cloud
 
 #: Words that name AWS's products, and Azure's. None may reach a GCP room.
@@ -189,7 +189,43 @@ def test_round_five_says_a_login_answered_with_an_internal_error_is_retried_on_g
         "So on Google Cloud the runner retries such a login in its slot like a refused one, on "
         "both lanes and inside the lane's 100 retried logins, and each retry is counted in the "
         "bout's evidence. The harness itself is the AWS edition's, unchanged: the runner's Google "
-        "shim adds that one code to the logins it retries, in its own process.")
+        "shim adds that code to the logins it retries, in its own process.")
+
+
+def test_round_five_says_a_login_that_times_out_is_retried_on_gcp() -> None:
+    # FINDINGS 96 (Ryan, 2026-11-13: "Retry it, both lanes"): on Google Cloud the runner retries a
+    # login still unfinished at the harness's 20 s, which start once its connection is made, like
+    # a refused one, inside the lane's retry budget. The card says so right after XX000's item, in
+    # its words; no other edition's card says it, nor any other round.
+    five = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud="gcp")
+    [xx000] = [index for index, claim in enumerate(five.non_claims) if "XX000" in claim]
+    assert five.non_claims[xx000 + 1] == (
+        "On Google Cloud a login still unfinished 20 seconds after it connects is retried on a new "
+        "connection like a refused one, on both lanes, inside those 100 retried logins.")
+    assert (CONNECT_TIMEOUT_SECONDS, MAX_RETRIES) == (20.0, 100)
+    assert [claim for claim in five.non_claims if "20 seconds" in claim] == [
+        five.non_claims[xx000 + 1]]
+    others = [*ROUNDS, *AZURE_ROUNDS,
+              *(item for item in GCP_ROUNDS if item.id is not RoundId.SURVIVE_CONNECTION_SPIKE)]
+    for item in others:
+        assert "20 seconds" not in _words(item) and "unfinished" not in _words(item), item.id
+
+    # The guide's bullet, right after XX000's: when the 20 s start, what was seen, what the runner
+    # does, and that the harness and its 20 s are the AWS edition's.
+    guide = (Path(__file__).resolve().parents[1] / "docs" / "GCP.md").read_text(encoding="utf-8")
+    internal = guide.index("- **Round 5: a login answered with an internal error is tried again.**")
+    start = guide.index("- **Round 5: a login that times out is tried again.**")
+    assert guide.index("\n- **", internal) + 1 == start
+    bullet = " ".join(guide[start:guide.index("\n- **", start)].split())
+    assert bullet == (
+        "- **Round 5: a login that times out is tried again.** The harness gives each login 20 "
+        "seconds from the moment its connection is made and does not retry one that runs out of "
+        "them. In the edition's first 75 or so full Round 5 bouts, one login ran out of that time, "
+        "and that one login failed the bout. So on Google Cloud the runner retries such a login in "
+        "its slot like a refused one, on a new connection, on both lanes and inside the lane's 100 "
+        "retried logins, and each retry is counted in the bout's evidence. The harness and its 20 "
+        "seconds are the AWS edition's, unchanged: the runner's Google shim adds a login that "
+        "times out to the logins it retries, in its own process.")
 
 
 def test_round_four_says_the_batch_reaches_alloydb_by_its_public_address() -> None:

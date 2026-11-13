@@ -10,7 +10,7 @@ from .capacity import (
     GCP_ROUND5_RUNNER_SIZE,
     LAKEBASE_MIN_CU,
 )
-from .connection_fanin import MAX_RETRIES
+from .connection_fanin import CONNECT_TIMEOUT_SECONDS, MAX_RETRIES
 from .home_cloud import by_cloud
 from .models import (
     Availability,
@@ -734,6 +734,12 @@ GCP_ROUNDS = [
             (
                 "On Google Cloud a login the server answers with an internal error (SQLSTATE "
                 "XX000) is retried like a refused one, on both lanes, inside those "
+                f"{MAX_RETRIES} retried logins."
+            ),
+            (
+                "On Google Cloud a login still unfinished "
+                f"{CONNECT_TIMEOUT_SECONDS:g} seconds after it connects is retried on a new "
+                "connection like a refused one, on both lanes, inside those "
                 f"{MAX_RETRIES} retried logins."
             ),
             (

@@ -260,8 +260,15 @@ take no labels, and removal finds them by name.
   at that size, and each time that one login failed the bout. So on Google Cloud the runner
   retries such a login in its slot like a refused one, on both lanes and inside the lane's 100
   retried logins, and each retry is counted in the bout's evidence. The harness itself is the AWS
-  edition's, unchanged: the runner's Google shim adds that one code to the logins it retries, in
-  its own process.
+  edition's, unchanged: the runner's Google shim adds that code to the logins it retries, in its
+  own process.
+- **Round 5: a login that times out is tried again.** The harness gives each login 20 seconds from
+  the moment its connection is made and does not retry one that runs out of them. In the edition's
+  first 75 or so full Round 5 bouts, one login ran out of that time, and that one login failed the
+  bout. So on Google Cloud the runner retries such a login in its slot like a refused one, on a new
+  connection, on both lanes and inside the lane's 100 retried logins, and each retry is counted in
+  the bout's evidence. The harness and its 20 seconds are the AWS edition's, unchanged: the
+  runner's Google shim adds a login that times out to the logins it retries, in its own process.
 - **Round 6: Datastream plus a Spark merge, both cold at the bell.** Google has log-based change
   capture for PostgreSQL, so the AlloyDB lane uses it: Datastream reads the round's cluster's
   logical replication slot through a publication, both owned by a replication role because

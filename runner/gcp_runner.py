@@ -78,7 +78,10 @@ What this process wraps, the harness's files staying as sealed:
 - Google's alone too, a login the server answers with an internal error (SQLSTATE XX000) retried
   in its slot like a refused one, on both lanes, inside the harness's own budgets
   (`retry_internal_error_logins`), and each such login journaled in the server's own words
-  (`journal_internal_error_logins`).
+  (`journal_internal_error_logins`);
+- and a login that times out, still unfinished at the harness's 20 s, retried the same way on a new
+  connection (`retry_timed_out_logins`), and each such login journaled
+  (`journal_timed_out_logins`).
 
 **The watcher** (``--watch``, Phase 0 FINDINGS 17): the App has no SSM or Run Command on Google, so
 each VM runs a resident watcher that reads a request from instance metadata (``anti-demo-request``,
@@ -808,6 +811,82 @@ def journal_internal_error_logins(fanin: Any, *,
     lane.record_connection_diagnostic = record_journaled
 
 
+# --- A login that times out, tried again (Google's alone) ---------------------------------------
+
+#: The fan-in's code for a login that timed out: the harness names a failed login's TimeoutError
+#: ``connect_timeout`` (`_connect_failure_code`).
+TIMED_OUT_LOGIN_CODE = "connect_timeout"
+
+
+def retry_timed_out_logins(fanin: Any) -> None:
+    """Retry a login that times out as the harness retries one the pooler refused: in its slot, on
+    a new connection, inside the harness's own budgets.
+
+    The harness gives a login `CONNECT_TIMEOUT_SECONDS` (20 s) from the moment its TCP connection
+    is made (`_open_client` awaits the connect before the deadline starts) to its ReadyForQuery,
+    and counts one still unfinished then as terminal on the first ("so does a login timeout, which
+    is congestion a retry would only lengthen", at `RETRYABLE_CONNECT_CODES`). That holds on AWS.
+    On Google Cloud the Lakebase lane's logins are slow now and then, on the kernel's
+    retransmission rungs: the slowest percent took 3 to 10 s (FINDINGS 85 and 87) where the median
+    takes about 70 ms (FINDINGS 89). On 2026-11-13 one login of a bout's 10,000 was still unfinished
+    at 20 s, the first in about 75 full bouts: its shard had begun 700 logins and logged in 699,
+    and that one failed the bout (FINDINGS 96). Ryan, 2026-11-13: "Retry it, both lanes".
+
+    So this process's fan-in takes that one code into the set, beside XX000's. The harness names
+    any TimeoutError of a failed login ``connect_timeout``: its own deadline's, and a TCP connect
+    the kernel gave up on after its own retries (ETIMEDOUT, which Python raises as a TimeoutError;
+    about two minutes at Linux's defaults), so both are retried. It reads the set when a login
+    fails, in a first login (`_open_client`) and in the reconnect of a held client the server
+    reset (`_reconnect_client`). Each such retry is the harness's own, as for a refusal: it closes
+    the timed-out client, pauses `CONNECT_RETRY_BACKOFF_SECONDS`, spends one of its slot's
+    `MAX_RETRIES_PER_CLIENT` (3) and of its shard's `PARTITION_RETRY_BUDGET` (25), so of the lane's
+    `MAX_RETRIES` (100), is recorded as a ``connect_retry`` diagnostic carrying the code and
+    counted in the lane's ``retries``, and logs in again from a new client on a new socket. Its
+    time is the lane's: the slot's connect latency and the lane's clock count the 20 s and the
+    retry. A reconnect that times out is tried again with the reconnect's own patience, each try a
+    retry from the same budget, and a hold its reconnects never settle still ends at the hold's
+    own limit (`HOLD_RESTART_LIMIT_SECONDS`). Both lanes' runners run this file, so the AlloyDB
+    lane's logins are under the same rule. The card and the guide say so.
+
+    What it does not do: it adds no budget, takes in no other code and moves no deadline. A login
+    that keeps timing out past its slot's three tries, or once its shard's budget is spent, is
+    terminal as before, under its own code (``connect_timeout``). None of the four digests the arm
+    seals (contract, config, generator, capacity model) reads the set, the harness's files stay as
+    sealed, and AWS's and Azure's runners never load this file. Applied twice, it changes nothing.
+    """
+
+    fanin.RETRYABLE_CONNECT_CODES = frozenset(
+        {*fanin.RETRYABLE_CONNECT_CODES, TIMED_OUT_LOGIN_CODE})
+
+
+def journal_timed_out_logins(fanin: Any, *,
+                             report: Callable[[str], None] = report_slow) -> None:
+    """Journal each login that timed out, and what the harness decided for it.
+
+    The harness keeps a timed-out login's code alone, among the 16 diagnostics a lane carries
+    (`CONNECTION_DIAGNOSTIC_LIMIT`) and, once one is terminal, in the lane's failure codes, so a
+    retried one past the sixteenth would leave nothing but the lane's count. A timeout passes where
+    XX000's journal reads a failed login: when the harness records it
+    (`LaneRuntime.record_connection_diagnostic`: once per failed login, on both paths), one line is
+    journaled, ``FANIN_LOGIN_TIMED_OUT:<lane>:<ordinal>:<stage>``. The stage is the harness's
+    decision (``connect_retry`` retried in its slot, ``connect`` terminal, ``reconnect_retry`` or
+    ``reconnect`` for a reset client's reconnect). It carries no message, as no server said one;
+    the journal's own time says when. A journal that fails changes nothing about the login.
+    """
+
+    lane = fanin.LaneRuntime
+    record = lane.record_connection_diagnostic
+
+    @functools.wraps(record)
+    def record_journaled(self: Any, *, ordinal: int, stage: str, code: str) -> None:
+        if code == TIMED_OUT_LOGIN_CODE:
+            with contextlib.suppress(Exception):
+                report(f"FANIN_LOGIN_TIMED_OUT:{self.lane_id}:{ordinal}:{stage}")
+        record(self, ordinal=ordinal, stage=stage, code=code)
+
+    lane.record_connection_diagnostic = record_journaled
+
+
 def pooled_port() -> int | None:
     value = os.environ.get(POOLED_PORT_ENVIRONMENT, "")
     return int(value) if value.isdigit() and 1 <= int(value) <= 65535 else None
@@ -1225,6 +1304,8 @@ def main() -> int:
     journal_held_client_losses(round5_fanin)
     retry_internal_error_logins(round5_fanin)
     journal_internal_error_logins(round5_fanin)
+    retry_timed_out_logins(round5_fanin)
+    journal_timed_out_logins(round5_fanin)
     return connection_spike_runner.main()
 
 
@@ -1234,10 +1315,10 @@ if __name__ == "__mp_main__":
     # A fan-in worker, before it imports the harness. Its parent passed main()'s check on the same
     # environment, and a worker reads no secret: what it must not do is find a boto3 of its own,
     # and its clients to the competitor's addresses take the same TLS mode as the parent's. The
-    # workers make the bout's logins, so a login answered with an internal error is retried, and
-    # journaled, here above all. A worker makes no control-plane call, so nothing here keeps a
-    # connection, and a spawned interpreter holds none of its parent's (nor would a forked one use
-    # it: `_ControlConnections._unfit`).
+    # workers make the bout's logins, so a login answered with an internal error, or one that times
+    # out, is retried, and journaled, here above all. A worker makes no control-plane call, so
+    # nothing here keeps a connection, and a spawned interpreter holds none of its parent's (nor
+    # would a forked one use it: `_ControlConnections._unfit`).
     install(os.environ.get(PROJECT_ENVIRONMENT, ""), MetadataCredential())
     import round5_fanin
 
@@ -1245,3 +1326,5 @@ if __name__ == "__mp_main__":
     journal_held_client_losses(round5_fanin)
     retry_internal_error_logins(round5_fanin)
     journal_internal_error_logins(round5_fanin)
+    retry_timed_out_logins(round5_fanin)
+    journal_timed_out_logins(round5_fanin)
