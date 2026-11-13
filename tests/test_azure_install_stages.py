@@ -7,7 +7,9 @@ reaches Azure or Databricks; the live install is the release bar's.
 from __future__ import annotations
 
 import base64
+import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,6 +17,7 @@ import pytest
 from test_manifest_v8 import azure_manifest
 
 from server import lifecycle
+from server.azure_arm import Response as ArmResponse
 from server.azure_deploy import (
     ADMIN_PASSWORD_SECRET,
     MANIFEST_SECRET,
@@ -26,6 +29,7 @@ from server.azure_lanes_setup import AzureLaneSetupError, make_source_readable, 
 from server.azure_lifecycle import ensure_unity_catalog, uc_names
 from server.azure_runtime import ROUND4_SOURCE_PROPERTIES
 
+REPO = Path(__file__).resolve().parents[1]
 GROUP = "/subscriptions/00000000-1111-2222-3333-444444444444/resourceGroups/rg-test/providers/"
 OUTPUTS = {
     "access_connector": {"value": {"id": f"{GROUP}Microsoft.Databricks/accessConnectors/ac-uc"}},
@@ -145,6 +149,118 @@ def test_a_proof_run_past_its_bound_is_parked() -> None:
     assert job.parked == 1
 
 
+class Postgres:
+    """The Azure servers as psycopg reaches them, and each connection's options.
+
+    A connection is this object itself. Its cursor answers the reads a lane's setup makes: no role
+    exists yet, a new role holds no attribute, and the ledger holds the proof run's row at `head`.
+    """
+
+    def __init__(self, head: int) -> None:
+        self.head = head
+        self.opened: list[dict[str, Any]] = []
+        self.description: Any = None
+        self._rows: list[tuple[Any, ...]] = []
+
+    async def connect(self, **options: Any) -> Any:
+        self.opened.append(options)
+        return self
+
+    async def __aenter__(self) -> Any:
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        return None
+
+    def cursor(self) -> Any:
+        return self
+
+    async def execute(self, statement: Any, parameters: Any = None) -> None:
+        text = str(statement)
+        self.description = ("column",) if "SELECT" in text else None
+        self._rows = ([(False,) * 5] if "SELECT rolsuper" in text
+                      else [(self.head,)] if "SELECT delta_commit_version" in text else [])
+
+    async def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+
+class FactoryArm:
+    """The factory as a lane's setup writes it: every object it puts is accepted."""
+
+    def factory_path(self, factory: str) -> str:
+        return f"{GROUP}Microsoft.DataFactory/factories/{factory}"
+
+    def request(self, method: str, url: str, body: Any = None, **_: Any) -> ArmResponse:
+        assert method == "PUT", f"a lane's setup asked the factory to {method} {url}"
+        return ArmResponse(200, {}, {})
+
+
+def test_the_lanes_connect_with_the_generations_password_when_the_env_file_names_the_app(
+    monkeypatch, tmp_path
+) -> None:
+    # The fresh install of 2026-11-12 stopped 45 minutes in, at "CREATE/VERIFY Round 4's writer
+    # role": its env file named the App, bootstrap.sh exported DATABRICKS_APP_NAME to the
+    # installer, and the installer took itself for the App, whose password is a binding no laptop
+    # has. Both lanes are set up here as `AzureSetup._rounds` sets them up, Round 4's then Round
+    # 6's, with only the network and the factory's run faked.
+    import psycopg
+    from test_azure_runtime import sealed
+    from test_manifest import _v7_round6
+
+    from server import azure_lanes_setup, azure_runtime
+    from server.azure_lanes_setup import ensure_round4_lane, ensure_round6_lane
+    from server.azure_lifecycle import Generation
+
+    # The password the installer makes is the very file the runtime reads.
+    assert azure_runtime.ADMIN_PASSWORD_FILE == Generation().admin_password
+    generation = Generation(tmp_path / ".anti-demo-azure")
+    generation.ensure()
+    generation.admin_password.write_text("generation-password\n", encoding="utf-8")
+    monkeypatch.setattr(azure_runtime, "ADMIN_PASSWORD_FILE", generation.admin_password)
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "lakebase-anti-demo")
+    postgres = Postgres(head=7)
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", staticmethod(postgres.connect))
+
+    def warehouse(profile: str, warehouse_id: str, statement: str) -> list[dict[str, str]]:
+        # Round 4's source is readable already, at version 7; Round 6's history holds the
+        # baseline order once.
+        if statement.startswith("DESCRIBE HISTORY"):
+            return [{"version": "7"}]
+        return [{"n": "1"}] if "count(*)" in statement else []
+
+    monkeypatch.setattr(lifecycle, "_sql_statement", warehouse)
+    monkeypatch.setattr(lifecycle, "_sql_rows", lambda rows: rows)
+    monkeypatch.setattr(azure_lanes_setup, "AdfDataFlowJob", lambda *_args: Job(["Succeeded"]))
+    manifest = sealed(round6=_v7_round6(azure_manifest().round_lakebase(6)))
+    folder = "catalog/__unitystorage/tables/source"
+    source = SimpleNamespace(table_id="table-uid-example", storage_location=(
+        f"abfss://r4source@{manifest.azure.storage_account}.dfs.core.windows.net/{folder}"))
+    workspace = SimpleNamespace(tables=SimpleNamespace(get=lambda _name: source))
+    arm = FactoryArm()
+    lane = {"runtime": "ir-test", "factory": "adf-test", "warehouse_id": "warehouse"}
+
+    round4 = ensure_round4_lane(manifest, arm, workspace,  # type: ignore[arg-type]
+                                writer_password="writer-password", **lane)
+    round6 = ensure_round6_lane(manifest, arm,  # type: ignore[arg-type]
+                                reader_password="reader-password", **lane)
+
+    r4, r6 = manifest.azure.servers["r4"].host, manifest.azure.servers["r6"].host
+    assert [(options["host"], options["user"], options["password"])
+            for options in postgres.opened] == [
+        (r4, "antidemo_admin", "generation-password"),  # the writer role, ledger and staging
+        (r4, "antidemo_admin", "generation-password"),  # the proof run's row in the ledger
+        (r6, "antidemo_admin", "generation-password"),  # Round 6's source and its reader
+    ]
+    # Still verified against the pinned roots, as every Azure connection is.
+    assert {options["sslmode"] for options in postgres.opened} == {"verify-full"}
+    assert (round4.pipeline, round4.folder, round6.pipeline) == (
+        "r4_pipeline", folder, "r6_pipeline")
+
+
 class Secrets:
     def __init__(self) -> None:
         self.scopes: list[str] = []
@@ -220,6 +336,29 @@ def test_the_deploy_syncs_the_built_frontend_and_asks_the_workspace_it_arrived(
     assert asked == [["databricks", "workspace", "get-status", index, "-p", "p"]]
     # A tree without the frontend is never deployed.
     assert any(call[:3] == ["databricks", "apps", "deploy"] for call in calls) is arrived
+
+
+def test_the_staged_app_yaml_is_what_makes_the_deployed_process_the_app(tmp_path) -> None:
+    # `azure_runtime._app_mode` reads ANTI_DEMO_ENV alone, since the installer names the App as
+    # well (2026-11-12). So the deploy must ship it, in the same env list as the two bindings.
+    import yaml
+
+    from server.azure_deploy import stage_source
+    from server.azure_runtime import ADMIN_PASSWORD_ENV, _app_mode
+
+    root = tmp_path / "root"
+    (root / "frontend" / "dist").mkdir(parents=True)
+    (root / "frontend" / "dist" / "index.html").write_text("<html></html>", encoding="utf-8")
+    shutil.copy2(REPO / "app.azure.yaml", root / "app.azure.yaml")
+    staged = stage_source(root)
+    try:
+        document = yaml.safe_load((staged / "app.yaml").read_text(encoding="utf-8"))
+    finally:
+        shutil.rmtree(staged.parent, ignore_errors=True)
+    env = {item["name"]: item for item in document["env"]}
+    assert _app_mode({name: str(item["value"]) for name, item in env.items() if "value" in item})
+    assert env["ANTI_DEMO_MANIFEST_JSON"]["valueFrom"] == MANIFEST_SECRET
+    assert env[ADMIN_PASSWORD_ENV]["valueFrom"] == ADMIN_PASSWORD_SECRET
 
 
 class Warehouse:

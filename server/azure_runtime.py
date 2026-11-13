@@ -9,7 +9,8 @@ lane is Azure's (design section 6):
   instance: `AzurePostgresSafeChangeAdapter` and `AzurePostgresRecoveryAdapter`, built only through
   `config_from_manifest`, so the manifest's tag rules always apply.
 * **ARM tokens:** the deployed App's come from its Unity Catalog service credential, the laptop's
-  from `az login` (`server/azure_identity.py`). Neither is an Azure secret.
+  from `az login` (`server/azure_identity.py`). Neither is an Azure secret. A process is the App
+  only when `app.azure.yaml` says so (`_app_mode`), never because it names the App.
 * **Rounds 4 and 6** race their sealed ADF pipelines, cold at the bell: `AdfWriterLane` into the
   r4 server, `AdfExtractLane` out of the r6 server into Delta. Round 4's settle bound is 900 s,
   sized for an ADF cold run (up to 408 s in Phase 0), not Glue's 420 s.
@@ -49,9 +50,17 @@ class AzureRuntimeError(RuntimeError):
 
 
 def _app_mode(env: Mapping[str, str]) -> bool:
-    return env.get("ANTI_DEMO_ENV", "").strip() == "databricks-app" or bool(
-        env.get("DATABRICKS_APP_NAME", "").strip()
-    )
+    """Whether this process is the deployed App, which only `app.azure.yaml` says.
+
+    The deploy ships that file as the App's `app.yaml` (`azure_deploy.stage_source`), and it sets
+    `ANTI_DEMO_ENV` in the same `env` list as the manifest's and the password's bindings, so a
+    process the App starts always has it. `DATABRICKS_APP_NAME` is no sign of the App: it is also
+    the operator's setting for the App's name, which `bootstrap.sh` exports to the installer. An
+    install whose env file named its App took itself for the App, ignored the generation's
+    password, and stopped at Round 4's writer role on a binding only the App has (2026-11-12).
+    """
+
+    return env.get("ANTI_DEMO_ENV", "").strip() == "databricks-app"
 
 
 def azure_section(manifest: DemoManifest) -> AzureManifest:
