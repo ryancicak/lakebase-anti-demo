@@ -1945,15 +1945,16 @@ def test_the_gcp_files_are_outside_the_digest_aws_seals() -> None:
     assert gcp_runner.gcp_runner_sha256() == gcp_runner.gcp_runner_sha256(RUNNER)
 
 
-#: The harness's own files as main has them (d6d892a, v1.3.1), by their SHA-256. AWS seals these,
+#: The harness's own files as main has them (b81b18a, the commit after v1.3.1 that lets Round 5
+#: wait up to 25 minutes for a slow Proxy hostname), by their SHA-256. AWS seals these,
 #: and the Google edition changes them by not one byte: its shims change the harness in their own
 #: process (Ryan, 2026-10-20: "leave AWS untouched"). When AWS changes its harness on main, this is
 #: where the Google shims are read against it again, and these move with it.
 SEALED_HARNESS_SHA256 = {
     "connection_spike_runner.py":
-        "404e11ccde938e19525a9d5803a705801714db73e447b9e6e69b9e137bb2ba07",
+        "616d33d90c9113bc3583fee50c337336b286813206e1e44e2a3af99051552dc2",
     "round5_fanin.py":
-        "fda765e8792edd3213c108a6325a6036518638c000beeeed98621493c2029900",
+        "357c4993012d442c22e47071c309229904480eab9f231fbda4ea7c2bb4d6606c",
     "external_io.py":
         "df663e7c9efd8c54cd66fbacbdaa3dcd22aeb3675c039e8be0e3569d4b4a87c9",
     "run_connection_spike.sh":

@@ -543,6 +543,9 @@ def _resident_registry() -> tuple[
         dispatcher,
         sleep=lambda _delay: asyncio.sleep(0),
         deadline_seconds=0.01,
+        # These tests stage the competitor too (`on_lane_stage`), which waits on its own limit:
+        # kept as short as every other wait here, so a missed PREPARED fails fast.
+        competitor_stage_deadline_seconds=0.01,
     )
     return store, resident, transport
 

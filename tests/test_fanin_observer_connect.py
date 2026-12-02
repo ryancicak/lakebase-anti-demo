@@ -109,18 +109,24 @@ def test_the_worker_ready_barrier_outlasts_the_observer_preflight() -> None:
     the observer owns both budgets. When the barrier was a bare 60 seconds against those
     two 120-second budgets, a slow observer was reported as a missing worker: a live bout
     died on `fanin_worker_ready_timeout`, which sends an operator looking for a dead
-    process instead of a cold database.
+    process instead of a cold database. The observer's worst case includes one connect
+    attempt that started just inside its ready budget.
 
     The relation is asserted, not the number, so changing an observer budget cannot
-    silently reintroduce this.
+    silently reintroduce this. The hostname wait the barrier also bounds is held in
+    tests/test_round5_readiness_limits.py.
+
+    This test once also required the scored run budget to exceed this one. That no longer
+    holds (the barrier outlasts the 25-minute hostname wait) and it guarded nothing: the
+    scored budget has started at the release, on its own clock, since the two were split;
+    the STAGE message is acknowledged when it is accepted, not when the barrier ends; and
+    nothing else reads the relation.
     """
 
     from runner import connection_spike_runner as runner
 
     assert runner.FANIN_WORKER_READY_BUDGET_SECONDS > (
-        fanin.OBSERVER_READY_TIMEOUT_SECONDS + fanin.OBSERVER_QUIESCE_TIMEOUT_SECONDS
-    )
-    assert (
-        runner.FANIN_WORKER_RUN_TIMEOUT_SECONDS
-        > runner.FANIN_WORKER_READY_BUDGET_SECONDS
+        fanin.OBSERVER_READY_TIMEOUT_SECONDS
+        + fanin.CONNECT_TIMEOUT_SECONDS
+        + fanin.OBSERVER_QUIESCE_TIMEOUT_SECONDS
     )

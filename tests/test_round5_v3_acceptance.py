@@ -1273,6 +1273,28 @@ async def test_run_returns_one_bell_and_two_advancing_clocks_without_provider_pr
         ("runner_unknown_lane", "A Round 5 lane did not verify its 10,000-client proof; "
             "no comparison was declared."),
         ("setup", "The Round 5 setup phase failed; no comparison was declared."),
+        (
+            "before_release_unresolved",
+            "Round 5's Aurora Serverless v2 + RDS Proxy lane never started its 10,000 "
+            "clients: the address of its new endpoint did not appear in time; "
+            "no comparison was declared.",
+        ),
+        (
+            "before_release_unresolved_wrapped",
+            "Round 5's Aurora Serverless v2 + RDS Proxy lane never started its 10,000 "
+            "clients: the address of its new endpoint did not appear in time; "
+            "no comparison was declared.",
+        ),
+        (
+            "before_release",
+            "Round 5's Aurora Serverless v2 + RDS Proxy lane stopped before its 10,000 "
+            "clients started; no comparison was declared.",
+        ),
+        (
+            "before_release_unknown_lane",
+            "A Round 5 lane stopped before its 10,000 clients started; "
+            "no comparison was declared.",
+        ),
     ],
 )
 async def test_a_lane_pipeline_failure_tells_the_room_whose_proof_failed(
@@ -1284,9 +1306,24 @@ async def test_a_lane_pipeline_failure_tells_the_room_whose_proof_failed(
     resident runner reported `fanin_worker_partial_result`, and because V4 runs each
     lane's whole pipeline in the setup task, the room was told "The Round 5 setup
     phase failed". A runner's failure is its lane's 10,000-client proof; only a
-    failure from anywhere else is still the setup phase's."""
+    failure from anywhere else is still the setup phase's.
+
+    2026-12-01: the Aurora lane's runner gave up before its release, still waiting for
+    its new Proxy's address, and the room was told the lane "did not verify its
+    10,000-client proof" for a proof that never started. A failure the runner reported
+    before the release is a lane that never started, and is said so."""
 
     from server.round5_control import Round5ResidentRunnerError
+
+    def chained(runner_error: Round5ResidentRunnerError) -> BaseException:
+        # As the release bar logged it: the sibling lane's cancellation chained on.
+        try:
+            try:
+                raise runner_error
+            except Round5ResidentRunnerError as cause:
+                raise RuntimeError("lane pipeline stopped") from cause
+        except RuntimeError as wrapped:
+            return wrapped
 
     def error() -> BaseException:
         if raised == "runner":
@@ -1294,16 +1331,26 @@ async def test_a_lane_pipeline_failure_tells_the_room_whose_proof_failed(
         if raised == "runner_unknown_lane":
             return Round5ResidentRunnerError("fanin_worker_partial_result")
         if raised == "runner_wrapped":
-            # As the release bar logged it: the sibling lane's cancellation chained on.
-            try:
-                try:
-                    raise Round5ResidentRunnerError(
-                        "fanin_worker_partial_result", lane_id="lakebase"
-                    )
-                except Round5ResidentRunnerError as runner_error:
-                    raise RuntimeError("lane pipeline stopped") from runner_error
-            except RuntimeError as wrapped:
-                return wrapped
+            return chained(
+                Round5ResidentRunnerError("fanin_worker_partial_result", lane_id="lakebase")
+            )
+        unresolved = Round5ResidentRunnerError(
+            "competitor_host_resolution_failed", lane_id="competitor", before_release=True
+        )
+        if raised == "before_release_unresolved":
+            return unresolved
+        if raised == "before_release_unresolved_wrapped":
+            return chained(unresolved)
+        if raised == "before_release":
+            return Round5ResidentRunnerError(
+                "fanin_worker_ready_timeout_observer_preflight",
+                lane_id="competitor",
+                before_release=True,
+            )
+        if raised == "before_release_unknown_lane":
+            return Round5ResidentRunnerError(
+                "competitor_host_resolution_failed", before_release=True
+            )
         return RuntimeError("CreateDBProxy was refused")
 
     class Engine:
@@ -1406,6 +1453,140 @@ async def test_a_lane_pipeline_failure_tells_the_room_whose_proof_failed(
     assert finished.state == SessionState.FAILED
     assert finished.failure == told
     await manager.close()
+
+
+def test_the_wait_for_a_new_proxys_address_is_a_public_competitor_phase() -> None:
+    phase = RunManager._round_five_public_phase("waiting_for_proxy_endpoint")
+
+    assert phase == "waiting_for_proxy_endpoint"
+    assert RunManager._round_five_setup_status(
+        "competitor", phase, CompetitorId.AURORA_SERVERLESS_V2
+    ) == "Waiting for AWS to publish the new Proxy's address"
+    assert RunManager._round_five_setup_status(
+        "competitor", phase, CompetitorId.RDS_POSTGRES
+    ) == "Waiting for AWS to publish the new Proxy's address"
+
+
+async def test_a_lane_waiting_for_its_proxys_address_says_so_while_it_waits() -> None:
+    """2026-12-01: for the five minutes the competitor's runner waited for the new Proxy's
+    hostname, the lane read "Registering the database with the Proxy", which had finished in
+    two seconds."""
+
+    reported = asyncio.Event()
+    finish = asyncio.Event()
+
+    class Engine:
+        has_timed_setup = True
+        _armed = object()
+
+        def bind_claim(self, claim) -> None:
+            del claim
+
+        async def prepare(self, bout_id, fencing_token) -> None:
+            del bout_id, fencing_token
+
+        async def precommit_launch_intent(self, bout_id, fencing_token) -> None:
+            del bout_id, fencing_token
+
+        async def setup(
+            self,
+            bout_id,
+            fencing_token,
+            on_setup_progress,
+            on_lane_progress,
+            on_lane_result,
+        ):
+            del bout_id, fencing_token, on_lane_progress, on_lane_result
+            await on_setup_progress(
+                SimpleNamespace(
+                    lane_id="competitor",
+                    phase="waiting_for_proxy_endpoint",
+                    status="running",
+                    setup_elapsed_ms=3_000.0,
+                )
+            )
+            reported.set()
+            await finish.wait()
+            raise RuntimeError("CreateDBProxy was refused")
+
+        async def cancel_setup_and_settle(self, bout_id) -> None:
+            del bout_id
+
+    engine = Engine()
+    claim = SimpleNamespace(
+        claim_id="claim-one",
+        lakebase_job_id="a" * 64,
+        competitor_job_id="b" * 64,
+    )
+    capsule = SimpleNamespace(
+        variant_contexts={Round5Variant.AURORA: engine, Round5Variant.RDS: engine}
+    )
+
+    class Warm:
+        ring_ready = True
+        store = SimpleNamespace()
+
+        async def claim(self, **kwargs):
+            del kwargs
+            return SimpleNamespace(claim=claim), capsule
+
+        def release_claim_active(self, claim_id):
+            del claim_id
+
+        def require_dispatchable(self, claim):
+            del claim
+
+        async def accept_bell(self, claim_id):
+            return BellContext(
+                bell_id="bell-one",
+                claim_id=claim_id,
+                warm_generation=4,
+                bout_id="bout-one",
+                bout_fence=1,
+                bell_at_utc=datetime(2026, 12, 1, tzinfo=UTC),
+                t0_monotonic_ns=1_000_000_000,
+            )
+
+    manager = RunManager(
+        connection_spike_factory=lambda competitor: engine,
+        round5_warm_coordinator=Warm(),
+        clock_ns=lambda: 1_050_000_000,
+    )
+
+    async def no_cost_bout(*_args, **_kwargs):
+        return None
+
+    manager._open_cost_bout = no_cost_bout
+    operator = BoutOperator(display_name="Owner", subject="owner")
+    created = await manager.create(
+        SessionCreate(
+            competitor=CompetitorId.AURORA_SERVERLESS_V2,
+            primary_persona="sre",
+            corners=[Corner.PERFORMANCE],
+            round_id=RoundId.SURVIVE_CONNECTION_SPIKE,
+        )
+    )
+    try:
+        await manager.start_arm(created.id, operator)
+        for _ in range(100):
+            armed = await manager.get(created.id)
+            if armed.state == SessionState.ARMED:
+                break
+            await asyncio.sleep(0)
+        assert armed.state == SessionState.ARMED
+        await asyncio.wait_for(manager.start_run(created.id, operator), timeout=1)
+        await asyncio.wait_for(reported.wait(), timeout=1)
+
+        waiting = await manager.get(created.id)
+        competitor = waiting.lanes["competitor"]
+        assert competitor.status == "Waiting for AWS to publish the new Proxy's address"
+        assert competitor.activity is not None
+        assert competitor.activity.phase == "waiting_for_proxy_endpoint"
+        assert waiting.round5_runtime is not None
+        assert waiting.round5_runtime.lanes["competitor"].phase == "provisioning_proxy"
+    finally:
+        finish.set()
+        await manager.close()
 
 
 async def test_a_towel_freezes_both_clocks_at_the_towel_not_at_their_last_milestone() -> None:

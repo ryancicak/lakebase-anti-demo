@@ -29,8 +29,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import queue
+import random
+import re
 import threading
+from dataclasses import dataclass
 
 import pytest
 
@@ -287,3 +291,374 @@ async def test_post_release_ramp_stall_times_out_and_cleans_up(
     assert pool.release_ns.value != 0
     assert pool.release_event.is_set()
     assert all(not proc.is_alive() for proc in pool.processes)
+
+
+# --------------------------------------------------------------------------- #
+# The readiness barrier says how far preparation got. On 2026-12-01 a competitor
+# bout failed on a bare `fanin_worker_ready_timeout` after 300 seconds, and which
+# step was still running (the observer, or the new Proxy's hostname lookup) had
+# to be reconstructed from AWS's database metrics.
+# --------------------------------------------------------------------------- #
+WORKERS = range(runner.fanin.WORKER_COUNT)
+RUNNER_CODE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+def _step(index: int, step: str, elapsed_ms: float = 0.0) -> tuple:
+    return ("prepare_step", index, {"step": step, "elapsed_ms": elapsed_ms})
+
+
+def _ready_message(index: int, **extra: object) -> tuple:
+    return (
+        "ready",
+        index,
+        {
+            "run_id": _RUN_ID,
+            "worker_index": index,
+            "worker_pid": 4096 + index,
+            "runner_harness_sha256": runner.LOADED_RUNNER_HARNESS_SHA256,
+            "request_sha256": _DIGEST,
+            **extra,
+        },
+    )
+
+
+class _BarrierClock:
+    """The parent barrier's clock (`asyncio.get_running_loop().time()`), moved only by the test."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+
+@dataclass(frozen=True)
+class _Tick:
+    """In a scripted queue: move the barrier's clock before handing out the next message."""
+
+    seconds: float
+
+
+class _ScriptedControlQueue:
+    """Hands the parent its messages in order; once they run out, its readiness budget passes."""
+
+    def __init__(self, clock: _BarrierClock, *messages: object) -> None:
+        self.clock = clock
+        self.messages = list(messages)
+
+    def get(self, block: bool = True, timeout: float | None = None) -> object:
+        del block, timeout
+        while self.messages:
+            message = self.messages.pop(0)
+            if not isinstance(message, _Tick):
+                return message
+            self.clock.now += message.seconds
+        self.clock.now += runner.FANIN_WORKER_READY_BUDGET_SECONDS + 1
+        raise queue.Empty
+
+
+def _use_barrier_clock(monkeypatch: pytest.MonkeyPatch, clock: _BarrierClock) -> None:
+    """Give `_execute_sharded_fanin` the test's clock without touching the event loop's.
+
+    Only the runner module's own `asyncio` name is replaced, so the loop running the test, and
+    every timer on it, keeps real time.
+    """
+
+    real = asyncio
+
+    class Loop:
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+            self._loop = loop
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._loop, name)
+
+        def time(self) -> float:
+            return clock.now
+
+    class AsyncioOnTheTestsClock:
+        def __getattr__(self, name: str) -> object:
+            return getattr(real, name)
+
+        def get_running_loop(self) -> Loop:
+            return Loop(real.get_running_loop())
+
+    monkeypatch.setattr(runner, "asyncio", AsyncioOnTheTestsClock())
+
+
+async def _run_until_prepared(pool: _FakePool) -> list[dict]:
+    """Drive the barrier; the towel the callback throws ends the bout before its release."""
+
+    cancelled = asyncio.Event()
+    prepared: list[dict] = []
+
+    async def on_prepared(evidence) -> None:
+        prepared.append(dict(evidence))
+        cancelled.set()
+
+    with pytest.raises(runner.RunnerCancelled):
+        await runner._execute_sharded_fanin(
+            _request(),
+            cancelled,
+            resident_pool=pool,
+            resident_release_gate=asyncio.Event(),
+            on_resident_prepared=on_prepared,
+        )
+    assert pool.release_ns.value == 0  # never released: no client was opened
+    return prepared
+
+
+MALFORMED_PREPARE_STEPS = (
+    ("prepare_step",),
+    ("prepare_step", "1", {"step": "started"}),
+    ("prepare_step", True, {"step": "started"}),
+    ("prepare_step", 7, {"step": "started"}),
+    ("prepare_step", 2, {"step": "teleporting"}),
+    ("prepare_step", 2, {"step": "ready"}),
+    ("prepare_step", 3, "started"),
+    ("prepare_step", 3, {"step": "started"}, "extra"),
+)
+
+
+@pytest.mark.parametrize("seed", range(12))
+async def test_prepare_steps_in_any_interleaving_never_disturb_the_ready_barrier(
+    seed: int,
+) -> None:
+    """Advisory: any mix across workers, malformed or unknown ones included, is accepted, and a
+    worker whose ready carries no prepare evidence (an older harness's) still counts."""
+
+    shuffle = random.Random(seed)
+    # Each worker's own messages stay in order, as one process's queue writes do.
+    per_worker = [
+        [
+            _step(index, "started"),
+            _step(index, "observer_ready", 15_000.0),
+            _ready_message(index),
+        ]
+        for index in WORKERS
+    ]
+    noise = list(MALFORMED_PREPARE_STEPS)
+    messages: list[tuple] = []
+    while any(per_worker) or noise:
+        sources = [pending for pending in (*per_worker, noise) if pending]
+        messages.append(shuffle.choice(sources).pop(0))
+    pool = _FakePool()
+    for message in messages:
+        pool.control_queue.put(message)
+
+    prepared = await _run_until_prepared(pool)
+
+    assert len(prepared) == 1
+    assert prepared[0]["observer_preflight_ms"] == 0.0
+    assert prepared[0]["endpoint_resolution_ms"] == 0.0
+    assert prepared[0]["endpoint_resolution_attempts"] == 0
+    assert prepared[0]["stage_to_ready_ms"] >= 0.0
+
+
+@pytest.mark.parametrize(
+    ("messages", "worker_steps", "pending_step"),
+    [
+        (
+            # Worker 3 never said it had started.
+            (
+                _ready_message(0),
+                _step(1, "started"),
+                _step(1, "observer_ready"),
+                _step(2, "started"),
+            ),
+            ["ready", "observer_ready", "started", "none"],
+            "worker_start",
+        ),
+        (
+            # Worker 2's observer had not seen the database quiet.
+            (
+                _ready_message(0),
+                _step(1, "observer_ready"),
+                _step(2, "started"),
+                _step(3, "started"),
+                _step(3, "observer_ready"),
+            ),
+            ["ready", "observer_ready", "started", "observer_ready"],
+            "observer_preflight",
+        ),
+        (
+            # 2026-12-01: every observer was ready, and the hostname never resolved.
+            (
+                *(_step(index, "started") for index in WORKERS),
+                *(_step(index, "observer_ready", 15_000.0) for index in WORKERS),
+                _ready_message(0),
+                _ready_message(2),
+            ),
+            ["ready", "observer_ready", "ready", "observer_ready"],
+            "endpoint_resolution",
+        ),
+    ],
+    ids=["worker_start", "observer_preflight", "endpoint_resolution"],
+)
+async def test_a_ready_timeout_names_the_step_the_slowest_worker_was_in(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    messages: tuple,
+    worker_steps: list[str],
+    pending_step: str,
+) -> None:
+    clock = _BarrierClock()
+    _use_barrier_clock(monkeypatch, clock)
+    pool = _FakePool()
+    pool.control_queue = _ScriptedControlQueue(clock, *messages)
+
+    with pytest.raises(runner.RunnerContractError) as raised:
+        await runner._execute_sharded_fanin(
+            _request(),
+            asyncio.Event(),
+            resident_pool=pool,
+            resident_release_gate=asyncio.Event(),
+            on_resident_prepared=None,
+        )
+
+    code = str(raised.value)
+    assert code == f"fanin_worker_ready_timeout_{pending_step}"
+    assert RUNNER_CODE.fullmatch(code)
+    traces = [
+        json.loads(line.removeprefix("FANIN_READY_TIMEOUT_JSON:"))
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("FANIN_READY_TIMEOUT_JSON:")
+    ]
+    assert traces == [
+        {
+            "budget_seconds": runner.FANIN_WORKER_READY_BUDGET_SECONDS,
+            "pending_step": pending_step,
+            "worker_steps": worker_steps,
+        }
+    ]
+    assert pool.release_ns.value == 0
+    assert all(not proc.is_alive() for proc in pool.processes)
+
+
+def test_every_ready_timeout_code_survives_the_resident_agents_sanitizer() -> None:
+    """The resident agent replaces a code that is longer than 64 characters, or holds anything
+    but letters, digits and underscores, with `resident_runner_failed`."""
+
+    for pending_step in runner._PENDING_PREPARE_STEP.values():
+        code = f"fanin_worker_ready_timeout_{pending_step}"
+        assert RUNNER_CODE.fullmatch(code), code
+        assert code.replace("_", "").isalnum() and len(code) <= 64
+
+
+@pytest.mark.parametrize(
+    ("message", "code"),
+    [
+        (
+            (
+                "crashed",
+                1,
+                "competitor_host_resolution_failed",
+                {"operation": "endpoint_resolution"},
+            ),
+            "competitor_host_resolution_failed",
+        ),
+        (
+            ("partial_result", 2, "fanin_worker_partial_result", {"lanes": []}),
+            "fanin_worker_partial_result",
+        ),
+    ],
+    ids=["crashed", "partial_result"],
+)
+async def test_a_workers_own_failure_before_the_deadline_still_decides_the_code(
+    monkeypatch: pytest.MonkeyPatch,
+    message: tuple,
+    code: str,
+) -> None:
+    clock = _BarrierClock()
+    _use_barrier_clock(monkeypatch, clock)
+    pool = _FakePool()
+    pool.control_queue = _ScriptedControlQueue(
+        clock,
+        *(_step(index, "started") for index in WORKERS),
+        *(_step(index, "observer_ready") for index in WORKERS),
+        _ready_message(0),
+        message,
+    )
+
+    with pytest.raises(runner.RunnerContractError) as raised:
+        await runner._execute_sharded_fanin(
+            _request(),
+            asyncio.Event(),
+            resident_pool=pool,
+            resident_release_gate=asyncio.Event(),
+        )
+
+    assert str(raised.value) == code
+    assert pool.cancel_event.is_set()
+
+
+async def test_prepared_carries_the_slowest_workers_figures_printed_before_it_is_published(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clock = _BarrierClock()
+    _use_barrier_clock(monkeypatch, clock)
+    pool = _FakePool()
+    pool.control_queue = _ScriptedControlQueue(
+        clock,
+        _ready_message(
+            0,
+            prepare={
+                "observer_preflight_ms": 14_500.0,
+                "endpoint_resolution_ms": 1_000.0,
+                "endpoint_resolution_attempts": 1,
+            },
+        ),
+        _ready_message(
+            1,
+            prepare={
+                "observer_preflight_ms": 15_000.5,
+                "endpoint_resolution_ms": float("nan"),
+                "endpoint_resolution_attempts": 3,
+            },
+        ),
+        _ready_message(
+            2,
+            prepare={
+                "observer_preflight_ms": -5.0,
+                "endpoint_resolution_ms": 90_000.25,
+                "endpoint_resolution_attempts": True,
+                "unexpected": "ignored",
+            },
+        ),
+        _Tick(123.456),
+        _ready_message(
+            3,
+            prepare={
+                "observer_preflight_ms": float("inf"),
+                "endpoint_resolution_ms": "120000",
+                "endpoint_resolution_attempts": 10**400,
+            },
+        ),
+    )
+    expected = {
+        "observer_preflight_ms": 15_000.5,
+        "endpoint_resolution_ms": 90_000.25,
+        "endpoint_resolution_attempts": 3,
+        "stage_to_ready_ms": 123_456.0,
+    }
+    printed_first: list[object] = []
+    cancelled = asyncio.Event()
+
+    async def on_prepared(evidence) -> None:
+        printed_first.extend(
+            json.loads(line.removeprefix("FANIN_PREPARE_TRACE_JSON:"))
+            for line in capsys.readouterr().out.splitlines()
+            if line.startswith("FANIN_PREPARE_TRACE_JSON:")
+        )
+        assert dict(evidence) == expected
+        cancelled.set()
+
+    with pytest.raises(runner.RunnerCancelled):
+        await runner._execute_sharded_fanin(
+            _request(),
+            cancelled,
+            resident_pool=pool,
+            resident_release_gate=asyncio.Event(),
+            on_resident_prepared=on_prepared,
+        )
+
+    assert printed_first == [expected]
+    assert pool.release_ns.value == 0

@@ -4,10 +4,12 @@ import asyncio
 import base64
 import gc
 import inspect
+import socket
 import ssl
 import struct
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -3373,27 +3375,334 @@ def test_malformed_counts_and_monotonic_times_fail_closed() -> None:
         finalize({**raw_lane("lakebase"), "time_to_target_ms": -1.0})
 
 
-def test_proxy_endpoint_resolution_retries_on_gaierror_within_a_bounded_window() -> None:
-    """The per-bout Proxy endpoint's DNS can lag CreateDBProxy; prepare must not
-    crash on the first gaierror. Resolution retries under a bounded deadline, and
-    the RELEASE gate still keeps any client from connecting before the Proxy is
-    available."""
+# --------------------------------------------------------------------------- #
+# The endpoint lookup during preparation. The per-bout Proxy's name appears a minute or more
+# after CreateDBProxy, around the time RDS creates the Proxy's first network interface (87 to
+# 95 seconds after CreateDBProxy in October 2026); on 2026-12-01 it never resolved, and a
+# 300-second limit ended the bout before one client opened. Driven on an injected clock, sleep
+# and resolver: no DNS, no real waiting.
+# --------------------------------------------------------------------------- #
+POLL = runner.PROXY_ENDPOINT_RESOLVE_POLL_SECONDS
+
+
+def address(host: str) -> tuple[object, ...]:
+    """One `getaddrinfo` entry, as the event loop returns it."""
+
+    return (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (host, 5432))
+
+
+class LookupClock:
+    """A clock that moves only when the lookup sleeps on it."""
+
+    def __init__(self, now: float = 1_000.0) -> None:
+        self.now = now
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class ScriptedResolver:
+    """Stands in for `loop.getaddrinfo`: each call takes the next answer, the last one repeats."""
+
+    def __init__(self, clock: LookupClock, *answers: object) -> None:
+        self.clock = clock
+        self.answers = list(answers)
+        self.calls: list[tuple[str, int, int, float]] = []
+
+    async def __call__(self, host: str, port: int, *, type: int) -> list[tuple[object, ...]]:
+        self.calls.append((host, port, type, self.clock.now))
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return list(answer)
+
+
+async def resolve(resolver: ScriptedResolver, *, deadline: float) -> tuple[list[str], int]:
+    return await runner._resolve_endpoint_addresses(
+        "proxy.example.test",
+        5432,
+        lane_id="competitor",
+        deadline=deadline,
+        resolve=resolver,
+        clock=resolver.clock,
+        sleep=resolver.clock.sleep,
+    )
+
+
+async def test_a_name_that_fails_then_resolves_returns_its_addresses_and_attempts() -> None:
+    clock = LookupClock()
+    resolver = ScriptedResolver(
+        clock,
+        socket.gaierror(socket.EAI_NONAME, "not yet"),
+        [],  # an empty answer is not resolved either
+        socket.gaierror(socket.EAI_NONAME, "not yet"),
+        [address("192.0.2.11"), address("192.0.2.10"), address("192.0.2.11"), ("short",)],
+    )
+    started = time.monotonic()
+
+    hosts, attempts = await resolve(resolver, deadline=clock.now + 1_500)
+
+    assert hosts == ["192.0.2.10", "192.0.2.11"]  # sorted, unique: the caller takes the first
+    assert attempts == 4
+    assert clock.sleeps == [POLL, POLL, POLL]
+    assert [call[:3] for call in resolver.calls] == [
+        ("proxy.example.test", 5432, socket.SOCK_STREAM)
+    ] * 4
+    # Every pause was the injected one: a single real poll would have taken POLL seconds.
+    assert time.monotonic() - started < POLL
+
+
+async def test_a_name_that_never_resolves_fails_only_once_the_deadline_has_passed() -> None:
+    clock = LookupClock()
+    deadline = clock.now + 5 * POLL
+    resolver = ScriptedResolver(clock, socket.gaierror(socket.EAI_NONAME, "never"))
+
+    with pytest.raises(runner.FanInProtocolError, match="^competitor_host_resolution_failed$"):
+        await resolve(resolver, deadline=deadline)
+
+    tried_at = [call[3] for call in resolver.calls]
+    # It kept trying for as long as the deadline had not passed, and failed on the first try
+    # made at or after it.
+    assert all(moment < deadline for moment in tried_at[:-1])
+    assert tried_at[-1] >= deadline
+    assert len(tried_at) == 6
+    assert clock.sleeps == [POLL] * 5
+
+
+async def test_a_lookup_that_starts_after_its_deadline_still_gets_one_attempt() -> None:
+    """The deadline is taken before the observer step, so a slow observer can spend all of it.
+    A name that already resolves then is not failed for that; one that does not is."""
+
+    clock = LookupClock()
+    resolves = ScriptedResolver(clock, [address("192.0.2.10")])
+    assert await resolve(resolves, deadline=clock.now - 1) == (["192.0.2.10"], 1)
+
+    never = ScriptedResolver(clock, socket.gaierror(socket.EAI_NONAME, "not yet"))
+    with pytest.raises(runner.FanInProtocolError, match="^competitor_host_resolution_failed$"):
+        await resolve(never, deadline=clock.now - 1)
+    assert len(never.calls) == 1
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [OSError("network is unreachable"), RuntimeError("resolver broke")],
+    ids=["oserror", "runtime_error"],
+)
+async def test_only_gaierror_is_retried(failure: BaseException) -> None:
+    clock = LookupClock()
+    resolver = ScriptedResolver(clock, failure)
+
+    with pytest.raises(type(failure), match=str(failure)):
+        await resolve(resolver, deadline=clock.now + 1_500)
+
+    assert len(resolver.calls) == 1
+    assert clock.sleeps == []
+
+
+class PreparationReached(Exception):
+    """Raised from `await_release` to stop `execute_fanin` once preparation is over."""
+
+
+def ignore_gc(phase: str, info: dict[str, object]) -> None:
+    del phase, info
+
+
+def preparation_request() -> dict[str, object]:
+    def descriptor(user: str) -> dict[str, object]:
+        return {
+            "host": "proxy.example.test",
+            "port": 5432,
+            "dbname": "databricks_postgres",
+            "user": user,
+            "password": "fixture-only",
+            "credential_sha256": SHA,
+        }
+
+    return {
+        "schema_version": runner.SCHEMA_VERSION,
+        "protocol": runner.PROTOCOL,
+        "action": "run_lane_v3",
+        "run_id": "preparation-fixture",
+        "contract_sha256": runner.contract_sha256(),
+        "config_sha256": runner.config_sha256(),
+        "generator_sha256": runner.generator_sha256(),
+        "capacity_model_sha256": runner.capacity_model_sha256(),
+        "targets": [
+            {
+                "lane_id": "competitor",
+                "database": descriptor(runner.CLIENT_ROLE),
+                "observer_database": descriptor(runner.OBSERVER_ROLE),
+            }
+        ],
+    }
+
+
+async def drive_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    on_prepare_step=None,
+    observer_seconds: float = 200.0,
+    lookup_seconds: float = 30.0,
+    lookup_attempts: int = 4,
+) -> dict[str, object]:
+    """Run `execute_fanin` from its start to `await_release` on a clock the fakes move."""
+
+    clock = LookupClock()
+    seen: dict[str, object] = {}
+
+    class TimeWithFakeMonotonic:
+        def __getattr__(self, name: str) -> object:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            return clock.now
+
+    class Observer:
+        def __init__(self, *unused: object) -> None:
+            pass
+
+        async def open_and_preflight(self) -> None:
+            seen["operation_during_observer"] = runner._worker_execution_context["operation"]
+            clock.now += observer_seconds
+
+    class Diagnostics:
+        gc_callback = staticmethod(ignore_gc)
+
+        def __getattr__(self, name: str):
+            return lambda *unused: None
+
+    class ControlledGC:
+        def __init__(self, *unused: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+    async def lookup(host, port, *, lane_id, deadline, resolve):
+        del resolve
+        seen["operation_during_lookup"] = runner._worker_execution_context["operation"]
+        seen["lookup"] = (host, port, lane_id, deadline)
+        clock.now += lookup_seconds
+        return ["192.0.2.10", "192.0.2.11"], lookup_attempts
+
+    async def await_release() -> int:
+        seen["operation_at_release"] = runner._worker_execution_context["operation"]
+        seen["evidence"] = runner.worker_prepare_evidence()
+        seen["connect_host"] = runner._worker_execution_context["lanes"][0].connect_host
+        raise PreparationReached
+
+    monkeypatch.setattr(runner, "time", TimeWithFakeMonotonic())
+    monkeypatch.setattr(runner.ssl, "create_default_context", lambda **unused: SimpleNamespace())
+    monkeypatch.setattr(runner, "DirectObserver", Observer)
+    monkeypatch.setattr(runner, "RuntimeDiagnostics", Diagnostics)
+    monkeypatch.setattr(runner, "ControlledGC", ControlledGC)
+    monkeypatch.setattr(runner, "_network_bytes", lambda: (0, 0))
+    monkeypatch.setattr(runner, "_resolve_endpoint_addresses", lookup)
+    # `execute_fanin` sets both and resets them only once its measured run has begun.
+    monkeypatch.setattr(runner, "_worker_execution_context", None)
+    monkeypatch.setattr(runner, "_runtime_diagnostics", None)
+    seen["prepare_started"] = clock.now
+    try:
+        with pytest.raises(PreparationReached):
+            await runner.execute_fanin(
+                preparation_request(),
+                cancelled=asyncio.Event(),
+                trust_bundle_path=Path("/opt/lakebase-anti-demo/round5/round5-ca.pem"),
+                worker_index=0,
+                worker_count=runner.WORKER_COUNT,
+                partition_target_clients=runner.PARTITION_CLIENTS_PER_LANE,
+                await_release=await_release,
+                capacity_preflight_verified=True,
+                on_prepare_step=on_prepare_step,
+            )
+    finally:
+        while ignore_gc in gc.callbacks:
+            gc.callbacks.remove(ignore_gc)
+    return seen
+
+
+def test_the_lookup_deadline_is_taken_before_the_observer_step() -> None:
+    """The ordering read from the source; the next test drives the same behavior."""
 
     source = inspect.getsource(runner.execute_fanin)
-    getaddr = source.index("loop.getaddrinfo(")
-    # The resolve is wrapped in a retry that tolerates gaierror and polls until a
-    # bounded deadline rather than raising on the first failure.
-    assert "except socket.gaierror" in source
-    deadline = source.index("PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS")
-    poll = source.index("PROXY_ENDPOINT_RESOLVE_POLL_SECONDS")
-    failure = source.index("_host_resolution_failed")
-    # The bounded deadline and poll are set up before the resolve loop, and the
-    # hard failure is only raised once the deadline is exceeded.
-    assert deadline < getaddr < failure
-    assert poll > getaddr
-    assert runner.PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS > 0
-    assert 0 < runner.PROXY_ENDPOINT_RESOLVE_POLL_SECONDS
-    assert (
-        runner.PROXY_ENDPOINT_RESOLVE_POLL_SECONDS
-        < runner.PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS
+    deadline = source.index(
+        "resolve_deadline = prepare_started + PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS"
     )
+    preflight = source.index("open_and_preflight()")
+    lookup_call = source.index("deadline=resolve_deadline")
+    assert deadline < preflight < lookup_call
+    # Taken once, and never again after the observer step.
+    assert source.count("+ PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS") == 1
+    # The lookup is handed that deadline and never makes its own.
+    names = runner._resolve_endpoint_addresses.__code__.co_names
+    assert "PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS" not in names
+    assert "monotonic" not in names
+
+
+async def test_the_lookup_is_counted_from_the_start_of_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When AWS publishes a name has nothing to do with how long the observer took."""
+
+    seen = await drive_preparation(monkeypatch, observer_seconds=200.0)
+
+    host, port, lane_id, deadline = seen["lookup"]
+    assert (host, port, lane_id) == ("proxy.example.test", 5432, "competitor")
+    assert deadline == seen["prepare_started"] + runner.PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS
+    assert seen["connect_host"] == "192.0.2.10"
+
+
+async def test_preparation_records_its_step_and_what_each_step_took(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash envelope names the step the worker was really in: on 2026-12-01 every worker
+    still said `observer_preflight` while it waited for the hostname."""
+
+    seen = await drive_preparation(
+        monkeypatch, observer_seconds=14.5, lookup_seconds=301.25, lookup_attempts=151
+    )
+
+    assert seen["operation_during_observer"] == "observer_preflight"
+    assert seen["operation_during_lookup"] == "endpoint_resolution"
+    assert seen["operation_at_release"] == "await_release"
+    assert seen["evidence"] == {
+        "observer_preflight_ms": 14_500.0,
+        "endpoint_resolution_ms": 301_250.0,
+        "endpoint_resolution_attempts": 151,
+    }
+
+
+def test_prepare_evidence_is_zero_before_anything_is_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner, "_worker_execution_context", None)
+    assert runner.worker_prepare_evidence() == {
+        "observer_preflight_ms": 0.0,
+        "endpoint_resolution_ms": 0.0,
+        "endpoint_resolution_attempts": 0,
+    }
+
+
+async def test_preparation_reports_its_steps_and_a_failing_report_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reported: list[tuple[str, float]] = []
+
+    def failing_report(step: str, elapsed_ms: float) -> None:
+        reported.append((step, elapsed_ms))
+        raise RuntimeError("the parent's queue is gone")
+
+    seen = await drive_preparation(
+        monkeypatch, on_prepare_step=failing_report, observer_seconds=200.0
+    )
+
+    assert reported == [("started", 0.0), ("observer_ready", 200_000.0)]
+    # Preparation went on to the lookup and to its release, as if nothing had been reported.
+    assert seen["operation_at_release"] == "await_release"
+    assert seen["evidence"]["endpoint_resolution_attempts"] == 4
