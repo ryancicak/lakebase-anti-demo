@@ -1110,6 +1110,260 @@ async def test_competitor_can_prepare_exact_request_while_release_stays_closed()
     assert store.outbox[release.event_id][1] is None
 
 
+def prepared_event(
+    event_binding: Round5ControlBinding,
+    *,
+    sequence: int = 1,
+    worker_ready_count: int = 4,
+    **extra: object,
+) -> Round5RunnerEvent:
+    return Round5RunnerEvent(
+        event_id=hashlib.sha256(f"{event_binding.job_id}:{sequence}".encode()).hexdigest(),
+        binding=event_binding,
+        sequence=sequence,
+        kind=Round5RunnerEventKind.PREPARED,
+        occurred_at=datetime.now(UTC),
+        payload={
+            "state": "prepared",
+            "worker_ready_count": worker_ready_count,
+            "request_sha256": event_binding.request_sha256,
+            **extra,
+        },
+    )
+
+
+async def test_the_competitors_stage_waits_for_prepared_past_the_ordinary_deadline() -> None:
+    """The competitor is staged seconds after CreateDBProxy returns and is prepared only once
+    the new Proxy's hostname resolves: 74 to 175 seconds in October 2026, more than 300 on
+    2026-12-01. Its stage waits on its own limit; every other stage keeps the ordinary one.
+
+    Ordering only, so a slow machine cannot fail it: the competitor's PREPARED is written only
+    after a plain stage that began later has already timed out on the ordinary deadline.
+    """
+
+    store = InMemoryRound5ControlStore()
+    dispatcher = Round5ControlDispatcher(store, lambda _event: asyncio.sleep(0))
+    transport = Round5ResidentTransport(
+        store,
+        dispatcher,
+        sleep=lambda _delay: asyncio.sleep(0),
+        deadline_seconds=0.05,
+        competitor_stage_deadline_seconds=60.0,
+    )
+    competitor_request = canonical_request(targets=[{"lane_id": "competitor"}])
+    competitor = binding(lane_id="competitor", job_id="2" * 64, request=competitor_request)
+    plain_request = canonical_request()
+    plain = binding(job_id="3" * 64, request=plain_request)
+    try:
+        staged = asyncio.create_task(
+            transport.stage_for_release(binding=competitor, request=competitor_request)
+        )
+        await asyncio.sleep(0)
+        with pytest.raises(TimeoutError):
+            await transport.stage(binding=plain, request=plain_request)
+        assert not staged.done()
+
+        await store.append_runner_event(prepared_event(competitor))
+        release = await asyncio.wait_for(staged, timeout=5)
+    finally:
+        await dispatcher.close()
+
+    assert release.kind == Round5ControlKind.RELEASE
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [Round5RunnerEventKind.FAILED, Round5RunnerEventKind.QUARANTINED],
+)
+async def test_a_runner_failure_before_prepared_says_the_lane_never_started(
+    kind: Round5RunnerEventKind,
+) -> None:
+    from server.round5_control import Round5ResidentRunnerError
+
+    store = InMemoryRound5ControlStore()
+    dispatcher = Round5ControlDispatcher(store, lambda _event: asyncio.sleep(0))
+    transport = Round5ResidentTransport(store, dispatcher, sleep=lambda _delay: asyncio.sleep(0))
+    event_binding = binding(lane_id="competitor", job_id="4" * 64)
+    await store.append_runner_event(
+        Round5RunnerEvent(
+            event_id="5" * 64,
+            binding=event_binding,
+            sequence=1,
+            kind=kind,
+            occurred_at=datetime.now(UTC),
+            payload={"code": "competitor_host_resolution_failed"},
+        )
+    )
+
+    with pytest.raises(Round5ResidentRunnerError) as raised:
+        await asyncio.wait_for(transport.wait_prepared(event_binding), timeout=5)
+
+    assert str(raised.value) == "competitor_host_resolution_failed"
+    assert raised.value.lane_id == "competitor"
+    assert raised.value.before_release is True
+
+
+@pytest.mark.parametrize(
+    "terminal",
+    [
+        ((Round5RunnerEventKind.FAILED, {"code": "fanin_worker_partial_result"}),
+         (Round5RunnerEventKind.SETTLED, {"state": "failed"})),
+        ((Round5RunnerEventKind.QUARANTINED, {"code": "resident_control_sequence_invalid"}),),
+    ],
+    ids=["failed", "quarantined"],
+)
+async def test_a_runner_failure_after_release_is_not_before_it(terminal: tuple) -> None:
+    from server.round5_control import Round5ResidentRunnerError
+
+    store = InMemoryRound5ControlStore()
+    dispatcher = Round5ControlDispatcher(store, lambda _event: asyncio.sleep(0))
+    transport = Round5ResidentTransport(store, dispatcher, sleep=lambda _delay: asyncio.sleep(0))
+    event_binding = binding(job_id="6" * 64)
+    for sequence, (kind, payload) in enumerate(terminal, start=1):
+        await store.append_runner_event(
+            Round5RunnerEvent(
+                event_id=str(sequence) * 64,
+                binding=event_binding,
+                sequence=sequence,
+                kind=kind,
+                occurred_at=datetime.now(UTC),
+                payload=payload,
+            )
+        )
+
+    with pytest.raises(Round5ResidentRunnerError) as raised:
+        await asyncio.wait_for(transport.result(event_binding, on_progress=None), timeout=5)
+
+    assert raised.value.lane_id == "lakebase"
+    assert raised.value.before_release is False
+
+
+PREPARE_EVIDENCE = {
+    "observer_preflight_ms": 14_500.0,
+    "endpoint_resolution_ms": 301_250.0,
+    "endpoint_resolution_attempts": 151,
+    "stage_to_ready_ms": 316_000.0,
+}
+
+
+async def logged_when_prepared(
+    caplog: pytest.LogCaptureFixture,
+    **extra: object,
+) -> list[tuple[int, str]]:
+    """Each record, as (level, message), the server logs for a competitor PREPARED whose payload
+    also carries `extra`."""
+
+    store = InMemoryRound5ControlStore()
+    dispatcher = Round5ControlDispatcher(store, lambda _event: asyncio.sleep(0))
+    transport = Round5ResidentTransport(store, dispatcher, sleep=lambda _delay: asyncio.sleep(0))
+    event_binding = binding(lane_id="competitor", job_id="7" * 64)
+    await store.append_runner_event(prepared_event(event_binding, **extra))
+
+    with caplog.at_level(logging.INFO, logger="server.round5_control"):
+        await asyncio.wait_for(transport.wait_prepared(event_binding), timeout=5)
+
+    return [(record.levelno, record.getMessage()) for record in caplog.records]
+
+
+def prepare_figures(stage_to_ready_ms: float) -> str:
+    return (
+        f"lane_id=competitor stage_to_ready_ms={stage_to_ready_ms:.3f} "
+        "observer_preflight_ms=14500.000 endpoint_resolution_ms=301250.000 "
+        "endpoint_resolution_attempts=151"
+    )
+
+
+async def test_a_prepared_that_says_what_preparation_took_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """316 seconds is slower than any bout of October 2026, so it is said twice: at INFO, and at
+    WARNING, the only level the operator log keeps, with the same figures."""
+
+    assert await logged_when_prepared(caplog, prepare=PREPARE_EVIDENCE) == [
+        (logging.INFO, "round5_resident_prepared " + prepare_figures(316_000.0)),
+        (logging.WARNING, "round5_resident_prepared_slow " + prepare_figures(316_000.0)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "stage_to_ready_ms",
+    [175_000.0, 180_000.0],
+    ids=["slowest_of_october", "at_the_limit"],
+)
+async def test_an_ordinary_preparation_logs_only_its_info_line(
+    caplog: pytest.LogCaptureFixture,
+    stage_to_ready_ms: float,
+) -> None:
+    """The slowest of the 31 bouts recorded in October 2026 took 175 seconds, and the warning
+    begins only after 180, so an ordinary bout stays quiet in the operator log."""
+
+    assert await logged_when_prepared(
+        caplog, prepare={**PREPARE_EVIDENCE, "stage_to_ready_ms": stage_to_ready_ms}
+    ) == [(logging.INFO, "round5_resident_prepared " + prepare_figures(stage_to_ready_ms))]
+
+
+@pytest.mark.parametrize(
+    ("extra", "logged"),
+    [
+        ({}, False),  # an older runner sends none
+        ({"prepare": "slow"}, False),
+        ({"prepare": None}, False),
+        (
+            {
+                "prepare": {
+                    "stage_to_ready_ms": "proxy.example.test",
+                    "observer_preflight_ms": float("nan"),
+                    "endpoint_resolution_ms": -1.0,
+                    "endpoint_resolution_attempts": True,
+                }
+            },
+            True,
+        ),
+        (
+            {
+                "prepare": {
+                    "stage_to_ready_ms": 1e22,
+                    "observer_preflight_ms": float("inf"),
+                    "endpoint_resolution_ms": 1e13,
+                    "endpoint_resolution_attempts": 10**400,
+                }
+            },
+            True,
+        ),
+    ],
+    ids=["absent", "text", "null", "bad_numbers", "beyond_the_ceiling"],
+)
+async def test_a_prepared_without_good_evidence_is_accepted_as_before(
+    caplog: pytest.LogCaptureFixture,
+    extra: dict[str, object],
+    logged: bool,
+) -> None:
+    """Accepted exactly as before, and never a warning: a figure that is not a number above 0
+    and at most the ceiling is reported as 0, so no runner text reaches the log either."""
+
+    zeros = (
+        "round5_resident_prepared lane_id=competitor stage_to_ready_ms=0.000 "
+        "observer_preflight_ms=0.000 endpoint_resolution_ms=0.000 "
+        "endpoint_resolution_attempts=0"
+    )
+    assert await logged_when_prepared(caplog, **extra) == (
+        [(logging.INFO, zeros)] if logged else []
+    )
+
+
+async def test_evidence_never_makes_an_incomplete_prepared_proof_acceptable() -> None:
+    store = InMemoryRound5ControlStore()
+    dispatcher = Round5ControlDispatcher(store, lambda _event: asyncio.sleep(0))
+    transport = Round5ResidentTransport(store, dispatcher, sleep=lambda _delay: asyncio.sleep(0))
+    event_binding = binding(lane_id="competitor", job_id="9" * 64)
+    await store.append_runner_event(
+        prepared_event(event_binding, worker_ready_count=3, prepare=PREPARE_EVIDENCE)
+    )
+
+    with pytest.raises(RuntimeError, match="resident preparation proof is incomplete"):
+        await asyncio.wait_for(transport.wait_prepared(event_binding), timeout=5)
+
+
 async def test_conflicting_logical_event_reuse_is_rejected() -> None:
     store = InMemoryRound5ControlStore()
     request = canonical_request()

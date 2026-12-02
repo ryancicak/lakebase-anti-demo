@@ -22,7 +22,7 @@ import stat
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -178,19 +178,36 @@ RUNNER_HARNESS_ASSETS = (
 )
 #: The pre-release readiness budget: the deadline `await_stage("ready")` runs
 #: under, before the authoritative release exists.  It bounds ONLY the readiness
-#: barrier (process spawn, CPU pinning, the observer connect+quiesce), never the
-#: unscored dwell behind the Proxy exact gate and never the scored ramp.
+#: barrier, which is everything a worker does before it reports ready: its
+#: observer connects to the database and waits for the lane to be quiet, then it
+#: looks up the endpoint's hostname. It never bounds the unscored dwell behind the
+#: Proxy exact gate and never the scored ramp.
 #:
-#: A worker reports ready only once its observer has connected and seen the lane quiet, and
-#: the observer owns both of those budgets. Derived from them rather than chosen, because a
-#: barrier shorter than the work it waits for does not bound anything: it just relabels a
-#: slow observer as a missing worker, and `fanin_worker_ready_timeout` sends the operator
-#: looking for a dead process instead of a cold database.
+#: Derived from the two steps' own limits rather than chosen, because a barrier shorter than
+#: the work it waits for does not bound anything: it relabels a slow step as a missing worker,
+#: and a bare `fanin_worker_ready_timeout` sends the operator looking for a dead process. The
+#: first proof was a cold database's observer; the second, on 2026-12-01, a new RDS Proxy whose
+#: hostname had not appeared when this barrier, then 300 seconds, fired before the lookup's own
+#: limit could.
 #:
-#: The margin covers process spawn, CPU pinning and the queue write. Ceiling, not cost: an
-#: observer on a warm lane connects and quiesces in well under a second.
+#: A `max`, not a sum: the steps run one after the other, but the lookup's limit
+#: (PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS) is counted from the start of preparation, so the
+#: later of the two bounds decides. The observer's worst case includes one connect attempt that
+#: started just inside its ready limit. The margin covers handing the request to the workers,
+#: one last lookup attempt, one poll sleep and the queue write. Ceiling, not cost: on a warm lane
+#: the observer is ready in under a second, and the hostname resolves once AWS publishes it.
+#:
+#: The server's wait for PREPARED (`ROUND5_COMPETITOR_STAGE_DEADLINE_SECONDS` in
+#: server/round5_control.py) must outlast this, so the runner's own, specific failure reaches it
+#: first; tests/test_round5_readiness_limits.py holds that relation.
 FANIN_WORKER_READY_BUDGET_SECONDS = (
-    fanin.OBSERVER_READY_TIMEOUT_SECONDS + fanin.OBSERVER_QUIESCE_TIMEOUT_SECONDS + 60.0
+    max(
+        fanin.OBSERVER_READY_TIMEOUT_SECONDS
+        + fanin.CONNECT_TIMEOUT_SECONDS
+        + fanin.OBSERVER_QUIESCE_TIMEOUT_SECONDS,
+        fanin.PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS,
+    )
+    + 60.0
 )
 # The scored worker deadline covers ramp, the fresh hold prepare, hold, sampling
 # and result transfer.  It is anchored at the authoritative release (T0), NOT at
@@ -802,7 +819,7 @@ async def _execute_fanin_request(
     *,
     resident_pool: ResidentShardPool | None = None,
     resident_release_gate: asyncio.Event | None = None,
-    on_resident_prepared: Callable[[], Awaitable[None]] | None = None,
+    on_resident_prepared: Callable[[Mapping[str, object]], Awaitable[None]] | None = None,
 ) -> dict[str, object]:
     expanded_targets: list[dict[str, object]] = []
     for target in targets:
@@ -1163,6 +1180,12 @@ def _fanin_worker_process(
             # instead of waiting for the next phase boundary.
             owner.cancel()
 
+        def report_prepare_step(step: str, elapsed_ms: float) -> None:
+            # Advisory, so a readiness timeout can name the step still running (await_stage).
+            control_queue.put(
+                ("prepare_step", worker_index, {"step": step, "elapsed_ms": elapsed_ms})
+            )
+
         async def await_release() -> int:
             control_queue.put(
                 (
@@ -1174,6 +1197,7 @@ def _fanin_worker_process(
                         "worker_pid": os.getpid(),
                         "runner_harness_sha256": LOADED_RUNNER_HARNESS_SHA256,
                         "request_sha256": str(request.get("prepared_request_digest") or ""),
+                        "prepare": fanin.worker_prepare_evidence(),
                     },
                 )
             )
@@ -1260,6 +1284,7 @@ def _fanin_worker_process(
                 worker_cpu=worker_cpu,
                 capacity_preflight_verified=True,
                 hold_window=_shared_hold_window(reconnect_latest_ns, reconnects_in_flight),
+                on_prepare_step=report_prepare_step,
             )
             return result
         finally:
@@ -1501,13 +1526,87 @@ class ResidentShardPool:
             request_queue.put(dict(request))
 
 
+#: How far a worker's preparation has got, least advanced first: what its `prepare_step`
+#: messages (round5_fanin.execute_fanin's `on_prepare_step`) and then its "ready" say.
+_PREPARE_STEPS = ("none", "started", "observer_ready", "ready")
+#: The step still running in a worker that has reported only this far, which a readiness
+#: timeout names (`fanin_worker_ready_timeout_<step>`).
+_PENDING_PREPARE_STEP = {
+    "none": "worker_start",
+    "started": "observer_preflight",
+    "observer_ready": "endpoint_resolution",
+}
+
+
+def _prepare_step_reported(message: tuple[object, ...]) -> tuple[int, str] | None:
+    """The worker and step a `prepare_step` message reports, or None for a malformed one."""
+
+    if len(message) != 3:
+        return None
+    _kind, index, detail = message
+    step = detail.get("step") if isinstance(detail, Mapping) else None
+    if (
+        isinstance(index, bool)
+        or not isinstance(index, int)
+        or index not in range(fanin.WORKER_COUNT)
+        or step not in _PREPARE_STEPS[1:-1]
+    ):
+        return None
+    return index, str(step)
+
+
+#: The largest advisory measure kept, about 31 years in milliseconds: anything larger is a bug,
+#: and counts as 0. A float of 1e16 or more is written with an exponent, which PostgreSQL's
+#: numeric hands back as a plain integer, so the PREPARED event's identity would change and the
+#: server could not read that event at all.
+ADVISORY_MEASURE_CEILING = 1e12
+
+
+def _advisory_measure(value: object) -> float:
+    """A number above 0 and at most ADVISORY_MEASURE_CEILING, to three places; anything else,
+    NaN and infinity included, is 0.
+
+    Rounded so that no figure is written with an exponent either: the event's identity is
+    computed from this JSON and recomputed from what the database hands back.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        number = float(value)
+    except OverflowError:
+        return 0.0
+    return round(number, 3) if 0 < number <= ADVISORY_MEASURE_CEILING else 0.0
+
+
+def _bout_prepare_evidence(
+    reports: Iterable[object],
+    stage_to_ready_ms: float,
+) -> dict[str, float | int]:
+    """The slowest worker's figure for each prepare measure, beside the parent's own.
+
+    Advisory, like the reports it reduces: a worker that sent none, or sent anything
+    `_advisory_measure` does not keep, counts as 0 and never fails the bout. The parent's own
+    measure passes through the same reduction.
+    """
+
+    mappings = [report for report in reports if isinstance(report, Mapping)]
+    evidence: dict[str, float | int] = {
+        field: max((_advisory_measure(report.get(field)) for report in mappings), default=0.0)
+        for field in fanin.PREPARE_EVIDENCE_FIELDS
+    }
+    evidence["endpoint_resolution_attempts"] = int(evidence["endpoint_resolution_attempts"])
+    evidence["stage_to_ready_ms"] = _advisory_measure(stage_to_ready_ms)
+    return evidence
+
+
 async def _execute_sharded_fanin(
     request: Mapping[str, object],
     cancelled: asyncio.Event,
     *,
     resident_pool: ResidentShardPool | None = None,
     resident_release_gate: asyncio.Event | None = None,
-    on_resident_prepared: Callable[[], Awaitable[None]] | None = None,
+    on_resident_prepared: Callable[[Mapping[str, object]], Awaitable[None]] | None = None,
 ) -> dict[str, object]:
     context = resident_pool.context if resident_pool is not None else mp.get_context("spawn")
     control_queue = resident_pool.control_queue if resident_pool is not None else context.Queue()
@@ -1574,8 +1673,9 @@ async def _execute_sharded_fanin(
     # exact gate between "ready" and release; anchoring FANIN_WORKER_RUN_TIMEOUT
     # at stage burned that budget on the wait and made await_stage("ramp_ready")
     # time out mechanically the instant release fired.  Pre-release, run_deadline
-    # holds only the readiness budget (process spawn + observer connect/quiesce);
-    # it is re-based off the release instant below.  See _release_run below.
+    # holds only the readiness budget (each worker's observer step and hostname
+    # lookup, FANIN_WORKER_READY_BUDGET_SECONDS); it is re-based off the release
+    # instant below.
     stage_entered_at = asyncio.get_running_loop().time()
     ready_reached_at: float | None = None
     run_deadline = stage_entered_at + FANIN_WORKER_READY_BUDGET_SECONDS
@@ -1583,6 +1683,10 @@ async def _execute_sharded_fanin(
     last_parent_safety_at = 0.0
     teardown_ready: set[int] = set()
     teardown_safety_sampled = False
+    # Advisory, by worker: the furthest prepare step each has reported, and the prepare
+    # evidence its "ready" carried. Neither can fail the bout (await_stage).
+    prepare_steps: dict[int, str] = {}
+    ready_evidence: dict[int, object] = {}
 
     async def sample_parent_safety(*, force: bool = False) -> None:
         nonlocal last_parent_safety_at
@@ -1801,6 +1905,41 @@ async def _execute_sharded_fanin(
             raise RunnerCancelled("fanin_cancelled")
         raise RunnerContractError(code)
 
+    def observe_prepare_step(message: tuple[object, ...]) -> None:
+        reported = _prepare_step_reported(message)
+        if reported is not None:
+            index, step = reported
+            prepare_steps[index] = max(
+                prepare_steps.get(index, "none"), step, key=_PREPARE_STEPS.index
+            )
+
+    def ready_timeout(ready: set[int]) -> RunnerContractError:
+        # Name the step the least advanced worker was still in. On 2026-12-01 a bare
+        # `fanin_worker_ready_timeout` was all the runner said, and which step was slow had to
+        # be reconstructed from AWS's database metrics.
+        worker_steps = [
+            "ready" if index in ready else prepare_steps.get(index, "none")
+            for index in range(fanin.WORKER_COUNT)
+        ]
+        least_advanced = min(
+            (step for step in worker_steps if step != "ready"),
+            key=_PREPARE_STEPS.index,
+            default="none",
+        )
+        pending_step = _PENDING_PREPARE_STEP[least_advanced]
+        print(
+            "FANIN_READY_TIMEOUT_JSON:"
+            + _canonical_json(
+                {
+                    "pending_step": pending_step,
+                    "worker_steps": worker_steps,
+                    "budget_seconds": FANIN_WORKER_READY_BUDGET_SECONDS,
+                }
+            ).decode("utf-8"),
+            flush=True,
+        )
+        return RunnerContractError(f"fanin_worker_ready_timeout_{pending_step}")
+
     async def await_stage(
         stage: str,
     ) -> dict[int, dict[str, dict[str, object]]]:
@@ -1811,6 +1950,8 @@ async def _execute_sharded_fanin(
             if cancelled.is_set():
                 raise RunnerCancelled("fanin_cancelled")
             if asyncio.get_running_loop().time() >= run_deadline:
+                if stage == "ready":
+                    raise ready_timeout(observed)
                 raise RunnerContractError(f"fanin_worker_{stage}_timeout")
             try:
                 message = await asyncio.to_thread(
@@ -1824,6 +1965,10 @@ async def _execute_sharded_fanin(
                 ]
                 if crashed:
                     raise RunnerContractError("fanin_worker_crashed") from None
+                continue
+            if isinstance(message, tuple) and message and message[0] == "prepare_step":
+                # Advisory: recorded if well formed, otherwise ignored, and never an error.
+                observe_prepare_step(message)
                 continue
             if not isinstance(message, tuple) or len(message) < 2:
                 raise RunnerContractError("fanin_worker_message_invalid")
@@ -1885,6 +2030,12 @@ async def _execute_sharded_fanin(
             if index in observed:
                 raise RunnerContractError("fanin_worker_barrier_duplicate")
             observed.add(index)
+            if stage == "ready":
+                # Advisory, beside the proof checked above (_bout_prepare_evidence).
+                report = detail[0] if detail else None
+                ready_evidence[index] = (
+                    report.get("prepare") if isinstance(report, Mapping) else None
+                )
         return proofs
 
     if resident_pool is None:
@@ -1894,8 +2045,18 @@ async def _execute_sharded_fanin(
         await sample_parent_safety(force=True)
         await await_stage("ready")
         ready_reached_at = asyncio.get_running_loop().time()
+        # What preparation took, said before PREPARED is published: on 2026-12-01 the runner's
+        # log held nothing between the STAGE and its failure.
+        prepare_evidence = _bout_prepare_evidence(
+            ready_evidence.values(),
+            (ready_reached_at - stage_entered_at) * 1000.0,
+        )
+        print(
+            "FANIN_PREPARE_TRACE_JSON:" + _canonical_json(prepare_evidence).decode("utf-8"),
+            flush=True,
+        )
         if on_resident_prepared is not None:
-            await on_resident_prepared()
+            await on_resident_prepared(prepare_evidence)
         if resident_release_gate is not None:
             # Wait for release-or-cancel WITHOUT subtracting the scored run
             # budget.  This dwell is the competitor's Proxy build (~10-11 min);
@@ -4525,7 +4686,7 @@ async def _resident_agent(
         RESIDENT_LOCK_PATH.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         lock_file = RESIDENT_LOCK_PATH.open("a+", encoding="utf-8")  # noqa: ASYNC230
 
-        async def mark_prepared() -> None:
+        async def mark_prepared(evidence: Mapping[str, object]) -> None:
             await publish(
                 binding,
                 "prepared",
@@ -4533,6 +4694,9 @@ async def _resident_agent(
                     "state": "prepared",
                     "worker_ready_count": fanin.WORKER_COUNT,
                     "request_sha256": binding["request_sha256"],
+                    # Advisory: what preparation took (_bout_prepare_evidence). The server
+                    # checks only the three fields above.
+                    "prepare": dict(evidence),
                 },
             )
             prepared_jobs.add(job_id)
@@ -4584,6 +4748,9 @@ async def _resident_agent(
                     code = str(exc)
                     if not code or len(code) > 64 or not code.replace("_", "").isalnum():
                         code = "resident_runner_failed"
+                    # The runner's own log says so too: on 2026-12-01 it was silent from the
+                    # STAGE to the failure, and the code was only in the coordination database.
+                    print(f"RESIDENT_JOB_FAILED:{code}", flush=True)
                     terminal_kind: str = "failed"
                     terminal_payload: dict[str, object] = {"code": code}
                     settlement: dict[str, object] = {"state": "failed", "code": code}

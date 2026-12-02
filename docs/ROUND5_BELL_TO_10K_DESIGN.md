@@ -369,6 +369,28 @@ the Proxy is provisioning but may not add work after the dispatch gate.
 Only non-safety evidence serialization may finish asynchronously after dispatch. Any check that could
 change whether the endpoint is the intended secure pooled path belongs in the gate.
 
+### Limits before the release
+
+The competitor's resident is staged seconds after `CreateDBProxy` returns and reports PREPARED only
+after each worker's observer has seen the database quiet and the new Proxy's hostname resolves. Every
+limit on that wait is derived from the one below it, in code and in
+`tests/test_round5_readiness_limits.py`:
+
+| # | Limit | Seconds | Derived from |
+| --- | --- | --- | --- |
+| 1 | Observer step, worst case | 260 | ready limit 120 + one connect attempt 20 + quiesce limit 120 |
+| 2 | Hostname lookup | 1,500 | the owner's 25 minutes, counted from the start of preparation |
+| 3 | Runner readiness barrier | 1,560 | `max(1, 2) + 60` for handoff, one last lookup, one poll, the queue write |
+| 4 | Server's wait for the competitor's PREPARED | 1,620 | 3 + 60 to deliver the STAGE and publish a failure, so the runner's own failure arrives first |
+| 5 | Whole setup, both lanes | 1,800 | `SETUP_DEADLINE_SECONDS`, unchanged; 4 ends inside it |
+
+STAGE to PREPARED took 74 to 175 seconds in all 31 bouts of three release runs in October 2026; on
+2026-12-01 the new Proxy's hostname had not appeared after 300 seconds, when the old limits ended the
+bout before one client opened. The lookup is counted from the start of preparation because AWS
+publishes the name on its own clock, whatever the observer took, and because a sum
+(260 + 1,500 + 60 = 1,820) would outlast the 30-minute setup limit that every Round 5 lease and
+credential is sized by.
+
 ### Physical independence
 
 The normative topology is two distinct sealed `c7i.2xlarge` instances. Each runner is evaluated with a

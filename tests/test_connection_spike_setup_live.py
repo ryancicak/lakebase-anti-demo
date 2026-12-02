@@ -2438,6 +2438,101 @@ async def test_aurora_pending_proxy_capacity_is_woken_before_strict_topology_che
     assert stop.endpoint_host == "dynamic-proxy.test"
 
 
+async def test_the_competitor_says_it_waits_for_its_new_proxys_address() -> None:
+    """Its runner's PREPARED waits for the observer, then for the new Proxy's hostname: 74 to
+    175 seconds in October 2026, more than 300 on 2026-12-01, when the lane read "Registering
+    the database with the Proxy" the whole time. The rest of the order is unchanged."""
+
+    orchestrator = object.__new__(LiveConnectionSpikeSetupOrchestrator)
+    orchestrator.config = SimpleNamespace(
+        competitor_id="rds_postgres",
+        competitor_credential_id="rds",
+        competitor_direct_host="direct.example.test",
+        competitor_credential_sha256="b" * 64,
+    )
+    orchestrator._monotonic_ns = lambda: 1_000_000_001
+    order: list[str] = []
+
+    class Coordinator:
+        async def complete_prestaged(self, scope, spec, *, intent) -> None:
+            del scope, intent
+            order.append(f"mutate:{spec.resource_kind}")
+
+        async def create_resource(self, scope, spec) -> None:
+            del scope
+            order.append(f"mutate:{spec.resource_kind}")
+
+    async def progress(value) -> None:
+        order.append(f"progress:{value.phase}")
+
+    async def lane_stage(stop: ConnectionSpikeSetupLaneStop) -> None:
+        assert stop.endpoint_host == "proxy.example.test"
+        order.append("resident_prepared")
+
+    async def lane_ready(stop: ConnectionSpikeSetupLaneStop) -> None:
+        del stop
+        order.append("dispatch_scheduled")
+
+    async def available(clients, resources, **kwargs) -> str:
+        del clients, resources, kwargs
+        order.append("proxy_available")
+        return "available"
+
+    async def journal(*args) -> None:
+        del args
+        order.append("journal_exact")
+
+    async def topology(*args) -> None:
+        del args
+        order.append("proxy_gate_exact")
+
+    orchestrator._wait_proxy_available = available
+    orchestrator._verify_journaled_resources = journal
+    orchestrator._verify_proxy_topology = topology
+    specs = tuple(
+        ResourceSpec(ordinal, kind, deterministic_name=f"bout-{kind}")
+        for ordinal, kind in enumerate(("rds_proxy", "proxy_target_group", "proxy_target"), 1)
+    )
+
+    await orchestrator._setup_competitor(
+        "bout",
+        CreationScope("bout", 7, "b" * 64),
+        SimpleNamespace(rds=SimpleNamespace(), ssm=SimpleNamespace()),
+        Coordinator(),
+        specs,
+        SimpleNamespace(
+            names=SimpleNamespace(proxy_name="proxy"),
+            proxy_endpoint="proxy.example.test",
+            secret_arn="secret-ref",
+        ),
+        SimpleNamespace(wait=lambda: asyncio.sleep(0)),
+        [1_000_000_000],
+        progress,
+        lane_ready,
+        lane_stage,
+        None,
+        SimpleNamespace(ordinal=1, resource_kind="rds_proxy"),
+    )
+
+    assert order == [
+        "mutate:rds_proxy",
+        "progress:creating_proxy",
+        "progress:freezing_proxy_settings",
+        "mutate:proxy_target_group",
+        "progress:registering_proxy_target",
+        "mutate:proxy_target",
+        "progress:waiting_for_proxy_endpoint",
+        "resident_prepared",
+        "progress:waiting_for_proxy_target",
+        "proxy_available",
+        "journal_exact",
+        "progress:verifying_topology",
+        "proxy_gate_exact",
+        "dispatch_scheduled",
+        "progress:setup_stop",
+    ]
+
+
 async def test_cleanup_inspection_accepts_owned_aurora_provider_target_shape() -> None:
     orchestrator = object.__new__(LiveConnectionSpikeSetupOrchestrator)
     orchestrator.config = SimpleNamespace(

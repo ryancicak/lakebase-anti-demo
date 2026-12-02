@@ -29,8 +29,9 @@ ROUND5_CONTROL_PROTOCOL = "round5-resident-control-v3"
 ROUND5_CONTROL_SCHEMA_VERSION = 3
 ROUND5_CONTROL_OUTBOX_TABLE = f"{COORDINATION_SCHEMA}.round5_control_outbox_v3"
 ROUND5_RUNNER_EVENT_TABLE = f"{COORDINATION_SCHEMA}.round5_runner_event_v3"
-# The bout-execution deadline: a post-bell RELEASE/dispatch may legitimately take
-# this long (cold Proxy build on the competitor lane, etc.).
+# The bout-execution deadline, and the default for every other resident wait: a
+# post-bell RELEASE/dispatch may legitimately take this long. The competitor's
+# wait for PREPARED has its own, longer limit below.
 ROUND5_RESIDENT_DEADLINE_SECONDS = 720.0
 # The bounded budget for the ARM path only. Automatic backstage warm has already
 # staged both resident pools (LiveConnectionSpikeEngine.warm ->
@@ -44,6 +45,28 @@ ROUND5_ARM_STAGE_DEADLINE_SECONDS = 45.0
 # deadline ahead of provider cleanup. CANCEL is durable before settlement is
 # awaited, so this budget may defer observation without losing cleanup intent.
 ROUND5_ABANDONED_ARM_SETTLEMENT_SECONDS = ROUND5_ARM_STAGE_DEADLINE_SECONDS
+# How long the competitor's stage waits for its resident's PREPARED. The runner
+# is prepared only once its observer has seen the database quiet and the new
+# Proxy's hostname resolves, and AWS publishes that name on its own clock:
+# STAGE to PREPARED took 74 to 175 seconds in October 2026, and on 2026-12-01
+# the name had not appeared after 300. This must outlast the runner's readiness
+# budget (its FANIN_WORKER_READY_BUDGET_SECONDS, 1,560 seconds) by enough to
+# deliver the STAGE and publish a failure, so the runner's own, specific failure
+# arrives before this generic timeout; and it must end inside the 30-minute
+# setup limit. The server does not import the runner, so neither number is read
+# from the other: tests/test_round5_readiness_limits.py holds both relations.
+ROUND5_COMPETITOR_STAGE_DEADLINE_SECONDS = 1620.0
+# A preparation slower than this is also said at WARNING. It is longer than any of
+# the 31 bouts recorded in October 2026, whose slowest STAGE to PREPARED was 175
+# seconds. The operator log passes WARNING and above only (server/server_launch.py,
+# configure_operator_logging), so on a morning like 2026-12-01 this is the one
+# line in the server log that says preparation was slow and which step waited. An
+# ordinary bout stays quiet.
+ROUND5_SLOW_PREPARE_WARNING_SECONDS = 180.0
+# The largest advisory preparation measure the log reports, the same bound as the
+# runner's ADVISORY_MEASURE_CEILING (a test holds the two equal): anything larger
+# is a bug, and is reported as 0.
+ROUND5_PREPARE_MEASURE_CEILING = 1e12
 # A RELEASE is process-local permission layered over a durable intent. If the
 # process that held that permission dies, no replacement process may infer the
 # bell from the row alone. Tombstone such rows after the bout deadline so the
@@ -73,16 +96,74 @@ class Round5ResidentRunnerError(RuntimeError):
     one setup task, so without it every runner failure read to the room as "The
     Round 5 setup phase failed": the v1.2.2 release bar's Lakebase lane lost one
     held client of 10,000 during its hold, after setup had verified.
+
+    ``before_release`` is true when the runner reported it while preparing, before
+    the lane's RELEASE: that lane never opened a client. On 2026-12-01 the Aurora
+    lane's runner was still waiting for its new Proxy's hostname when it gave up,
+    and the room was told the lane "did not verify its 10,000-client proof", for a
+    proof that never started. Only ``wait_prepared`` sets it.
     """
 
-    def __init__(self, message: str, *, lane_id: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        lane_id: str | None = None,
+        before_release: bool = False,
+    ) -> None:
         super().__init__(message)
         self.lane_id = lane_id
+        self.before_release = before_release
 
 
 def _runner_code(payload: Mapping[str, object], default: str) -> str:
     code = payload.get("code")
     return code if isinstance(code, str) and _RUNNER_CODE.fullmatch(code) else default
+
+
+def _prepare_measure(value: object) -> float:
+    """A runner's advisory measure, read as the runner reduces it (its `_advisory_measure`):
+    a number above 0 and at most ROUND5_PREPARE_MEASURE_CEILING, to three places; anything
+    else, NaN and infinity included, is 0."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        number = float(value)
+    except OverflowError:
+        return 0.0
+    return round(number, 3) if 0 < number <= ROUND5_PREPARE_MEASURE_CEILING else 0.0
+
+
+#: The four figures every preparation line carries, numbers only.
+_PREPARE_LOG_FIELDS = (
+    "lane_id=%s stage_to_ready_ms=%.3f observer_preflight_ms=%.3f "
+    "endpoint_resolution_ms=%.3f endpoint_resolution_attempts=%d"
+)
+
+
+def _log_resident_prepared(lane_id: str, payload: Mapping[str, object]) -> None:
+    """Say what the runner's preparation took, if its PREPARED says: an older runner does not.
+
+    Advisory, and numbers only, so nothing the runner sends can fail the PREPARED or reach the
+    log as text. On 2026-12-01 which step was slow had to be reconstructed from AWS's metrics.
+    A preparation slower than ROUND5_SLOW_PREPARE_WARNING_SECONDS is said again at WARNING, the
+    only level the operator log keeps.
+    """
+
+    prepare = payload.get("prepare")
+    if not isinstance(prepare, Mapping):
+        return
+    figures = (
+        lane_id,
+        _prepare_measure(prepare.get("stage_to_ready_ms")),
+        _prepare_measure(prepare.get("observer_preflight_ms")),
+        _prepare_measure(prepare.get("endpoint_resolution_ms")),
+        int(_prepare_measure(prepare.get("endpoint_resolution_attempts"))),
+    )
+    logger.info("round5_resident_prepared " + _PREPARE_LOG_FIELDS, *figures)
+    if figures[1] > ROUND5_SLOW_PREPARE_WARNING_SECONDS * 1000:
+        logger.warning("round5_resident_prepared_slow " + _PREPARE_LOG_FIELDS, *figures)
 
 
 class Round5ResidentBindingChangedError(RuntimeError):
@@ -1362,11 +1443,13 @@ class Round5ResidentTransport:
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         deadline_seconds: float = ROUND5_RESIDENT_DEADLINE_SECONDS,
+        competitor_stage_deadline_seconds: float = ROUND5_COMPETITOR_STAGE_DEADLINE_SECONDS,
     ) -> None:
         self.store = store
         self.dispatcher = dispatcher
         self._sleep = sleep
         self.deadline_seconds = deadline_seconds
+        self.competitor_stage_deadline_seconds = competitor_stage_deadline_seconds
 
     async def _enqueue(
         self,
@@ -1415,6 +1498,7 @@ class Round5ResidentTransport:
         *,
         binding: Round5ControlBinding,
         request: Mapping[str, object],
+        prepared_deadline_seconds: float | None = None,
     ) -> None:
         await self._enqueue(
             binding=binding,
@@ -1422,7 +1506,7 @@ class Round5ResidentTransport:
             kind=Round5ControlKind.STAGE,
             payload={"request": dict(request)},
         )
-        await self.wait_prepared(binding)
+        await self.wait_prepared(binding, deadline_seconds=prepared_deadline_seconds)
 
     async def stage_and_release(
         self,
@@ -1439,9 +1523,18 @@ class Round5ResidentTransport:
         binding: Round5ControlBinding,
         request: Mapping[str, object],
     ) -> Round5ControlEvent:
-        """Prepare the resident and durably hold RELEASE behind its exact gate."""
+        """Prepare the resident and durably hold RELEASE behind its exact gate.
 
-        await self.stage(binding=binding, request=request)
+        PREPARED is awaited for ``competitor_stage_deadline_seconds``: this resident is
+        staged seconds after CreateDBProxy returns, and is prepared only once the new
+        Proxy's hostname resolves (ROUND5_COMPETITOR_STAGE_DEADLINE_SECONDS).
+        """
+
+        await self.stage(
+            binding=binding,
+            request=request,
+            prepared_deadline_seconds=self.competitor_stage_deadline_seconds,
+        )
         event = await self._enqueue(
             binding=binding,
             sequence=2,
@@ -1589,9 +1682,16 @@ class Round5ResidentTransport:
                         raise RuntimeError("resident agent preload failed")
                 await self._sleep(0.05)
 
-    async def wait_prepared(self, binding: Round5ControlBinding) -> None:
+    async def wait_prepared(
+        self,
+        binding: Round5ControlBinding,
+        *,
+        deadline_seconds: float | None = None,
+    ) -> None:
         sequence = 0
-        async with asyncio.timeout(self.deadline_seconds):
+        async with asyncio.timeout(
+            self.deadline_seconds if deadline_seconds is None else deadline_seconds
+        ):
             while True:
                 for event in await self.store.runner_events(
                     binding.job_id,
@@ -1607,6 +1707,7 @@ class Round5ResidentTransport:
                             or event.payload.get("request_sha256") != binding.request_sha256
                         ):
                             raise RuntimeError("resident preparation proof is incomplete")
+                        _log_resident_prepared(binding.lane_id, event.payload)
                         return
                     if event.kind in {
                         Round5RunnerEventKind.FAILED,
@@ -1615,6 +1716,7 @@ class Round5ResidentTransport:
                         raise Round5ResidentRunnerError(
                             _runner_code(event.payload, "resident_preparation_failed"),
                             lane_id=binding.lane_id,
+                            before_release=True,
                         )
                 await self._sleep(0.05)
 
