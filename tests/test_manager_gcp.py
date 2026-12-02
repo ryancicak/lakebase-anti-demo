@@ -27,6 +27,7 @@ from server.models import (
     LaneState,
     RoundId,
     SessionCreate,
+    SessionSnapshot,
     SessionState,
 )
 from server.round4_race import COMPETITOR_LANE
@@ -366,6 +367,195 @@ def test_an_aws_and_an_azure_bout_are_exactly_as_they_were() -> None:
     azure = create(RunManager(cloud="azure"), CompetitorId.AZURE_POSTGRES, RoundId.WAKE_IDLE_APP)
     assert azure.lanes["competitor"].name == "Azure PostgreSQL"
     assert azure.cost_receipt is not None and azure.cost_receipt.region == "westus2"
+
+
+# Round 5's timed setup as the room reads it: each edition's own words -----------------------------
+
+#: What a setup phase no edition names still reads, on every edition.
+GENERIC_SETUP = "Preparing and verifying the per-bout pooling path"
+#: A phase no orchestrator reports, as a later one might.
+UNNAMED_PHASE = "rebuilding_the_ring"
+
+# Each line is a phase the competitor's orchestrator reports, the words the room then reads on the
+# lane (as its status, and on its setup and runtime lanes), and the lane's runtime phase.
+AWS_PROXY_TARGET = ("waiting_for_proxy_target",
+                    "Waiting for Proxy and database target to become available",
+                    "provisioning_proxy")
+#: AWS's competitor setup, in its orchestrator's order (`server/connection_spike_live.py`).
+AWS_BUILD = (
+    ("creating_proxy", "AWS is creating a new RDS Proxy", "provisioning_proxy"),
+    ("freezing_proxy_settings", "Configuring the new RDS Proxy", "provisioning_proxy"),
+    ("registering_proxy_target", "Registering the database with the Proxy", "provisioning_proxy"),
+    ("waiting_for_proxy_endpoint", "Waiting for AWS to publish the new Proxy's address",
+     "provisioning_proxy"),
+    AWS_PROXY_TARGET,
+)
+#: Aurora's wake when its new Proxy waits on capacity, and the Proxy waited for again.
+AURORA_WAKE = (("resuming_database", "Waking Aurora for the new Proxy", "provisioning_proxy"),
+               AWS_PROXY_TARGET)
+AWS_CHECK = (("verifying_topology", "Checking the exact Proxy and database bindings",
+              "verifying_proxy"),)
+SETUP_LINES = [
+    pytest.param("gcp", CompetitorId.ALLOYDB_POSTGRES, (
+        ("switching_on_pool", "GCP is switching on AlloyDB's managed connection pool",
+         "provisioning_proxy"),
+        ("waiting_for_pooled_port", "Waiting for the managed pool to answer on port 6432",
+         "provisioning_proxy"),
+    ), id="gcp"),
+    pytest.param("azure", CompetitorId.AZURE_POSTGRES, (
+        ("switching_on_pgbouncer", "Azure is switching on its built-in PgBouncer",
+         "provisioning_proxy"),
+        ("waiting_for_pooled_port", "Waiting for PgBouncer to commit on port 6432",
+         "provisioning_proxy"),
+    ), id="azure"),
+    pytest.param("aws", CompetitorId.AURORA_SERVERLESS_V2, (*AWS_BUILD, *AURORA_WAKE, *AWS_CHECK),
+                 id="aws-aurora"),
+    pytest.param("aws", CompetitorId.RDS_POSTGRES, (*AWS_BUILD, *AWS_CHECK), id="aws-rds"),
+]
+
+
+async def _setup_reads(cloud: str, competitor: CompetitorId,
+                       phases: list[str]) -> list[SessionSnapshot]:
+    """The bout as the room reads it at the bell, then after each of `phases` the competitor's
+    timed setup reports. Each report goes through the manager's own setup progress from a warm
+    bout's bell, as a live orchestrator's does; the bout then stops before either lane is ready."""
+
+    reads: list[SessionSnapshot] = []
+    bout: dict[str, str] = {}
+
+    class Engine:
+        has_timed_setup = True
+        _armed = object()
+
+        def bind_claim(self, claim) -> None:
+            del claim
+
+        async def prepare(self, bout_id, fencing_token) -> None:
+            del bout_id, fencing_token
+
+        async def precommit_launch_intent(self, bout_id, fencing_token) -> None:
+            del bout_id, fencing_token
+
+        async def setup(self, bout_id, fencing_token, on_setup_progress, on_lane_progress,
+                        on_lane_result):
+            del bout_id, fencing_token, on_lane_progress, on_lane_result
+            reads.append(await run_manager.get(bout["id"]))
+            for second, phase in enumerate(phases, start=1):
+                await on_setup_progress(SimpleNamespace(
+                    lane_id="competitor", phase=phase, status="running",
+                    setup_elapsed_ms=second * 1_000.0))
+                reads.append(await run_manager.get(bout["id"]))
+            raise RuntimeError("the bout stops before either lane is ready")
+
+        async def cancel_setup_and_settle(self, bout_id) -> None:
+            del bout_id
+
+    engine = Engine()
+    claim = SimpleNamespace(claim_id="claim-words", lakebase_job_id="e" * 64,
+                            competitor_job_id="f" * 64)
+    capsule = SimpleNamespace(variant_contexts={variant: engine for variant in Round5Variant})
+
+    class Warm:
+        ring_ready = True
+        store = SimpleNamespace()
+
+        async def claim(self, **kwargs):
+            del kwargs
+            return SimpleNamespace(claim=claim), capsule
+
+        def release_claim_active(self, claim_id) -> None:
+            del claim_id
+
+        def require_dispatchable(self, claim) -> None:
+            del claim
+
+        async def accept_bell(self, claim_id):
+            return BellContext(
+                bell_id="bell-words", claim_id=claim_id, warm_generation=9, bout_id="bout-words",
+                bout_fence=1, bell_at_utc=datetime(2026, 12, 2, tzinfo=UTC),
+                t0_monotonic_ns=1_000_000_000)
+
+    run_manager = RunManager(cloud=cloud, connection_spike_factory=lambda _competitor: engine,
+                             round5_warm_coordinator=Warm(), clock_ns=lambda: 11_000_000_000)
+    operator = BoutOperator(display_name="Round Five Owner", subject="round-five-owner")
+    try:
+        created = await run_manager.create(SessionCreate(
+            competitor=competitor, primary_persona="sre", corners=[Corner.PERFORMANCE],
+            round_id=RoundId.SURVIVE_CONNECTION_SPIKE))
+        bout["id"] = created.id
+        await run_manager.start_arm(created.id, operator)
+        for _ in range(100):
+            if (await run_manager.get(created.id)).state == SessionState.ARMED:
+                break
+            await asyncio.sleep(0)
+        await run_manager.start_run(created.id, operator)
+        for _ in range(200):
+            stopped = await run_manager.get(created.id)
+            if stopped.state == SessionState.FAILED:
+                break
+            await asyncio.sleep(0)
+        assert stopped.state == SessionState.FAILED, stopped.state
+        assert len(reads) == len(phases) + 1
+        return reads
+    finally:
+        await run_manager.close()
+
+
+def _competitor_reads(read: SessionSnapshot) -> tuple[object, ...]:
+    """The competitor lane as the room reads it: its activity, its status, the same status on its
+    setup and runtime lanes, and its runtime phase."""
+
+    lane, runtime = read.lanes["competitor"], read.round5_runtime.lanes["competitor"]
+    return (lane.activity.phase, lane.status, read.round5_setup.lanes["competitor"].status,
+            runtime.status, runtime.phase)
+
+
+def _lakebase_reads(read: SessionSnapshot) -> tuple[object, ...]:
+    """Everything the room reads of the Lakebase lane while the competitor sets up."""
+
+    lane, setup = read.lanes["lakebase"], read.round5_setup.lanes["lakebase"]
+    runtime = read.round5_runtime.lanes["lakebase"]
+    return (lane.state, lane.status, lane.activity, setup.state, setup.status, runtime.phase,
+            runtime.status)
+
+
+@pytest.mark.parametrize(("cloud", "competitor", "lines"), SETUP_LINES)
+async def test_each_editions_competitor_setup_reaches_the_room_in_its_own_words(
+    cloud: str, competitor: CompetitorId, lines: tuple[tuple[str, str, str], ...]
+) -> None:
+    # GCP's lane read "Preparing and verifying the per-bout pooling path" through all of AlloyDB's
+    # two-minute switch, and Azure's through PgBouncer's: their phases never passed the manager's
+    # public ones, so the words kept for them were never looked up.
+    phases = [phase for phase, _, _ in lines]
+    bell, *reads = await _setup_reads(cloud, competitor, [*phases, UNNAMED_PHASE])
+    assert [_competitor_reads(read) for read in reads] == [
+        *((phase, words, words, words, runtime) for phase, words, runtime in lines),
+        # A phase no edition names is still read as setup, in the generic words.
+        ("setup", GENERIC_SETUP, GENERIC_SETUP, GENERIC_SETUP, "verifying_proxy"),
+    ]
+    # The competitor's setup says nothing on the Lakebase lane, which reads as it did at the bell.
+    assert [_lakebase_reads(read) for read in reads] == [_lakebase_reads(bell)] * len(reads)
+
+
+@pytest.mark.parametrize(("reported", "public"), [
+    # The Azure and GCP editions' own setup phases pass as themselves.
+    ("switching_on_pool", "switching_on_pool"),
+    ("switching_on_pgbouncer", "switching_on_pgbouncer"),
+    ("waiting_for_pooled_port", "waiting_for_pooled_port"),
+    # AWS's read as they did, and so does everything the burst reports
+    # (`LiveConnectionSpikeEngine.run`).
+    ("waiting_for_proxy_target", "waiting_for_proxy_target"),
+    ("setup_stop", "setup_stop"),
+    ("burst", "burst"),
+    ("verifying", "setup"),
+    ("verified", "setup"),
+    # A phase no edition names is still "setup".
+    (UNNAMED_PHASE, "setup"),
+])
+def test_round_fives_public_phases_add_each_editions_setup_and_nothing_else(
+    reported: str, public: str
+) -> None:
+    assert RunManager._round_five_public_phase(reported) == public
 
 
 # Whether a bout holds the ring: the GCP lease's hold, read from memory alone ----------------------

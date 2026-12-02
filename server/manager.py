@@ -9987,8 +9987,11 @@ class RunManager:
                                 "waiting_for_proxy_endpoint",
                                 "waiting_for_proxy_target",
                                 "resuming_database",
-                                # The Azure edition's: its PgBouncer coming up.
+                                # The Azure and GCP editions' pool coming up, as AWS's Proxy
+                                # build is: PgBouncer's switch or AlloyDB's managed pool's, then
+                                # the wait for port 6432.
                                 "switching_on_pgbouncer",
+                                "switching_on_pool",
                                 "waiting_for_pooled_port",
                             }
                             else "verifying_proxy"
@@ -12483,6 +12486,14 @@ class RunManager:
             "resuming_database",
             "verifying_topology",
             "verifying_transaction",
+            # The Azure and GCP editions' competitor setup, in their orchestrators' names
+            # (`server/azure_round5_setup.py`, `server/gcp_round5_pool.py`). Read as "setup", they
+            # kept each edition's words in `_round_five_setup_status` off the screen, and the room
+            # read the generic line through all of AlloyDB's two-minute switch. The burst reports
+            # none of them.
+            "switching_on_pgbouncer",
+            "switching_on_pool",
+            "waiting_for_pooled_port",
             "setup_stop",
         }:
             return phase
