@@ -9883,6 +9883,7 @@ class RunManager:
                                 "creating_proxy",
                                 "freezing_proxy_settings",
                                 "registering_proxy_target",
+                                "waiting_for_proxy_endpoint",
                                 "waiting_for_proxy_target",
                                 "resuming_database",
                                 # The Azure edition's: its PgBouncer coming up.
@@ -11665,12 +11666,34 @@ class RunManager:
         (the v1.2.2 release bar: Lakebase, 2,499 of 2,500 held on one worker). A
         failure a lane's resident runner reported is that lane's 10,000-client
         proof, so it is named as such; anything else is still the setup phase.
+
+        Unless the runner reported it before the lane's release: then no client was
+        ever opened, and there was no proof to fail. On 2026-12-01 the Aurora lane's
+        runner gave up waiting for its new Proxy's address, and the room was told the
+        lane "did not verify its 10,000-client proof". These sentences name no cloud:
+        the same path serves every edition.
         """
 
         runner_error = _resident_runner_error(error)
         if runner_error is None:
             return "The Round 5 setup phase failed; no comparison was declared."
         lane = record.snapshot.lanes.get(runner_error.lane_id or "")
+        if runner_error.before_release:
+            if lane is None:
+                return (
+                    "A Round 5 lane stopped before its 10,000 clients started; "
+                    "no comparison was declared."
+                )
+            if str(runner_error).endswith("_host_resolution_failed"):
+                return (
+                    f"Round 5's {lane.name} lane never started its 10,000 clients: the "
+                    "address of its new endpoint did not appear in time; "
+                    "no comparison was declared."
+                )
+            return (
+                f"Round 5's {lane.name} lane stopped before its 10,000 clients started; "
+                "no comparison was declared."
+            )
         if lane is None:
             return (
                 "A Round 5 lane did not verify its 10,000-client proof; "
@@ -12319,6 +12342,7 @@ class RunManager:
             "creating_proxy",
             "freezing_proxy_settings",
             "registering_proxy_target",
+            "waiting_for_proxy_endpoint",
             "waiting_for_proxy_target",
             "resuming_database",
             "verifying_topology",
@@ -12363,6 +12387,7 @@ class RunManager:
                 "creating_proxy": "AWS is creating a new RDS Proxy",
                 "freezing_proxy_settings": "Configuring the new RDS Proxy",
                 "registering_proxy_target": "Registering the database with the Proxy",
+                "waiting_for_proxy_endpoint": "Waiting for AWS to publish the new Proxy's address",
                 "waiting_for_proxy_target": (
                     "Waiting for Proxy and database target to become available"
                 ),

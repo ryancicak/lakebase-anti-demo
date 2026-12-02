@@ -1644,21 +1644,30 @@ async def test_resident_pool_executes_real_parent_worker_and_fanin(
     pool = await asyncio.to_thread(runner.ResidentShardPool.start)
     release_gate = asyncio.Event()
     prepared = asyncio.Event()
+    prepared_with: list[dict[str, object]] = []
+
+    async def on_prepared(evidence) -> None:
+        prepared_with.append(dict(evidence))
+        prepared.set()
+
     execution = asyncio.create_task(
         runner._execute_sharded_fanin(
             request,
             asyncio.Event(),
             resident_pool=pool,
             resident_release_gate=release_gate,
-            on_resident_prepared=lambda: asyncio.sleep(
-                0,
-                result=prepared.set(),
-            ),
+            on_resident_prepared=on_prepared,
         )
     )
     await asyncio.wait_for(prepared.wait(), timeout=2)
     assert opened.value == 0
     assert not execution.done()
+    # The real workers' prepare evidence crossed the queue: each resolved its literal
+    # address on its first lookup.
+    assert len(prepared_with) == 1
+    assert prepared_with[0]["endpoint_resolution_attempts"] == 1
+    assert prepared_with[0]["observer_preflight_ms"] >= 0.0
+    assert prepared_with[0]["stage_to_ready_ms"] > 0.0
     release_gate.set()
     result = await asyncio.wait_for(execution, timeout=5)
 
@@ -1669,6 +1678,127 @@ async def test_resident_pool_executes_real_parent_worker_and_fanin(
     assert opened.value == runner.fanin.WORKER_COUNT
     assert result["telemetry"]["telemetry_peak_cpu_capacity_fraction"] == 0.1
     assert len(parent_safety_samples) >= 3
+
+
+async def test_a_hostname_that_never_appears_ends_on_its_own_code_not_a_ready_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2026-12-01, scaled down and end to end: four real worker processes, the real lookup
+    and the real readiness barrier, with a name that never resolves.
+
+    The lookup's own limit ends the bout as `competitor_host_resolution_failed`, which the
+    barrier passes through, because the barrier is derived to outlast the lookup. That
+    morning the barrier fired first, as a bare `fanin_worker_ready_timeout`. The lookup
+    limit and the barrier are patched small, and only the resolver is faked: no DNS.
+    """
+
+    import multiprocessing as multiprocessing_module
+    import socket
+
+    fork_context = multiprocessing_module.get_context("fork")
+    monkeypatch.setattr(runner.mp, "get_context", lambda unused: fork_context)
+    monkeypatch.setattr(runner, "_pin_fanin_worker", lambda index: index)
+
+    class SslContext:
+        check_hostname = True
+        verify_mode = 2
+
+    async def observer_quiet_at_once(self) -> None:
+        del self
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def not_published_yet(host, *args, **kwargs):
+        if host == "proxy.example.test":
+            raise socket.gaierror(socket.EAI_NONAME, "not published yet")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    async def never_prepared(evidence) -> None:
+        raise AssertionError(f"a lane whose hostname never resolved was prepared: {evidence}")
+
+    def idle_host(unused_process_ids):
+        # The parent's safety sample, for a runner with nothing open yet.
+        return {
+            "physical_memory_bytes": 16 * 1024**3,
+            "available_memory_bytes": 8 * 1024**3,
+            "rss_bytes": 256 * 1024**2,
+            "fd_soft_limit": 65_535 * runner.fanin.WORKER_COUNT,
+            "open_fds": 100,
+            "ephemeral_port_count": 28_232,
+            "ephemeral_ports_in_use": 10,
+            "ephemeral_ports_remaining": 28_222,
+            "event_loop_p99_ms": 0.0,
+            "cpu_capacity_fraction": 0.1,
+        }
+
+    monkeypatch.setattr(runner.fanin, "host_safety_telemetry", idle_host)
+    monkeypatch.setattr(runner.fanin.ssl, "create_default_context", lambda **unused: SslContext())
+    monkeypatch.setattr(runner.fanin.DirectObserver, "open_and_preflight", observer_quiet_at_once)
+    monkeypatch.setattr(socket, "getaddrinfo", not_published_yet)
+    monkeypatch.setattr(runner.fanin, "PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(runner.fanin, "PROXY_ENDPOINT_RESOLVE_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(runner, "FANIN_WORKER_READY_BUDGET_SECONDS", 20.0)
+
+    def descriptor(user: str) -> dict[str, object]:
+        return {
+            "host": "proxy.example.test",
+            "port": 5432,
+            "dbname": "databricks_postgres",
+            "user": user,
+            "password": "fixture-only",
+            "credential_sha256": "a" * 64,
+        }
+
+    request = {
+        "schema_version": runner.fanin.SCHEMA_VERSION,
+        "protocol": runner.fanin.PROTOCOL,
+        "action": "run_lane_v3",
+        "run_id": "resident-unpublished-endpoint",
+        "contract_sha256": runner.fanin.contract_sha256(),
+        "config_sha256": runner.fanin.config_sha256(),
+        "generator_sha256": runner.fanin.generator_sha256(),
+        "capacity_model_sha256": runner.fanin.capacity_model_sha256(),
+        "runner_instance_type": runner.fanin.RUNNER_INSTANCE_TYPE,
+        "targets": [
+            {
+                "lane_id": "competitor",
+                "database": descriptor(runner.fanin.CLIENT_ROLE),
+                "observer_database": descriptor(runner.fanin.OBSERVER_ROLE),
+            }
+        ],
+    }
+    pool = await asyncio.to_thread(runner.ResidentShardPool.start)
+
+    try:
+        with pytest.raises(runner.RunnerContractError) as raised:
+            await asyncio.wait_for(
+                runner._execute_sharded_fanin(
+                    request,
+                    asyncio.Event(),
+                    resident_pool=pool,
+                    resident_release_gate=asyncio.Event(),
+                    on_resident_prepared=never_prepared,
+                ),
+                timeout=30,
+            )
+    finally:
+        # The parent's end of each request queue has a feeder thread. Stopped here, so this
+        # test leaves no thread behind for a later test that compares the live threads.
+        for request_queue in pool.request_queues:
+            request_queue.close()
+            request_queue.join_thread()
+
+    assert str(raised.value) == "competitor_host_resolution_failed"
+    crashes = [
+        json.loads(line.removeprefix(runner.WORKER_CRASH_PREFIX))
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith(runner.WORKER_CRASH_PREFIX)
+    ]
+    # The crash envelope names the step the worker was really in.
+    assert crashes
+    assert crashes[0]["operation"] == "endpoint_resolution"
+    assert all(not process.is_alive() for process in pool.processes)
 
 
 async def test_parent_fails_closed_on_retired_telemetry_stop_message(

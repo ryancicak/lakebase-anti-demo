@@ -2831,6 +2831,17 @@ class LiveConnectionSpikeSetupOrchestrator:
             # resident parses and prepares this exact request while AWS is
             # still making the Proxy usable; its RELEASE remains durably held
             # until the topology gate below passes.
+            #
+            # Its PREPARED waits for the observer on the database and then for
+            # the new Proxy's hostname to resolve, which AWS publishes a minute
+            # or more after CreateDBProxy, long before the Proxy is available:
+            # 74 to 175 seconds from STAGE to PREPARED in October 2026, more
+            # than 300 on 2026-12-01. The lane
+            # says so meanwhile rather than "Registering the database with the
+            # Proxy", which finished in seconds. The wait is bounded by the
+            # runner's readiness budget and ROUND5_COMPETITOR_STAGE_DEADLINE_SECONDS,
+            # both derived from the lookup's own limit.
+            await report("waiting_for_proxy_endpoint")
             await on_lane_stage(
                 ConnectionSpikeSetupLaneStop(
                     lane_id="competitor",

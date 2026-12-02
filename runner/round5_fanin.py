@@ -62,12 +62,27 @@ RUNNER_LANE_COUNT = 1
 WORKER_COUNT = 4
 MIN_RUNNER_CPU_COUNT = WORKER_COUNT
 HOLD_SECONDS = 30
-# Bounded window and poll interval for resolving the per-bout RDS Proxy endpoint
-# during prepare. The endpoint's public DNS record can lag CreateDBProxy by a
-# few seconds; the RELEASE gate keeps any client from connecting before the
-# Proxy is available, so retrying resolution here (rather than crashing on the
-# first gaierror) is safe and stays well within the resident's 720s deadline.
-PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS = 300.0
+#: How long a lane waits for its cloud to publish a new endpoint's hostname before the bout is
+#: called, counted from the moment the worker starts preparing the request, not from when its
+#: observer step finishes: when AWS publishes a new Proxy's name has nothing to do with how long
+#: our observer took.
+#:
+#: The competitor's endpoint is the per-bout RDS Proxy, whose hostname the server sends seconds
+#: after CreateDBProxy returns. The name itself appears a minute or more after CreateDBProxy,
+#: around the time RDS creates the Proxy's first network interface: in seven bouts recorded in
+#: October 2026 that was 87 to 95 seconds after CreateDBProxy, and the lookup first succeeded
+#: between 15 seconds before it and 90 seconds after. The wait never took "a few seconds": across
+#: the 31 bouts of three release runs that month, STAGE to PREPARED took 74 to 175 seconds. On
+#: 2026-12-01 RDS had created no interface when the bout was abandoned, 307 seconds after
+#: CreateDBProxy, for the same request, and the name never resolved: AWS was simply slower that
+#: morning. This limit was then 300 seconds, and so was the readiness barrier above it, which
+#: fired first.
+#:
+#: 25 minutes is the owner's decision (2026-12-01), chosen so this wait and the rest of the bout
+#: fit inside the server's 30-minute setup limit. The runner's readiness budget and the server's
+#: wait for PREPARED are derived from it, and a test holds the chain. Retrying is safe: the RELEASE
+#: gate keeps every client from connecting before the Proxy is available.
+PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS = 1500.0
 PROXY_ENDPOINT_RESOLVE_POLL_SECONDS = 2.0
 SAMPLED_QUERIES_PER_LANE = 64
 SAMPLE_GROUPS = 8
@@ -1115,6 +1130,33 @@ def worker_crash_context() -> dict[str, object]:
         "partition_end_exclusive": context.get("partition_end_exclusive"),
         "lanes": lane_counts,
         "observers": observer_states,
+    }
+
+
+#: What a worker's preparation measured, carried in its ready message so the bout's PREPARED says
+#: which step was slow. On 2026-12-01 nothing recorded whether the observer or the hostname lookup
+#: was still running, and it had to be reconstructed from AWS's database metrics. Advisory, and
+#: never scored.
+PREPARE_EVIDENCE_FIELDS = (
+    "observer_preflight_ms",
+    "endpoint_resolution_ms",
+    "endpoint_resolution_attempts",
+)
+
+
+def _record_prepare_evidence(name: str, value: float | int) -> None:
+    if _worker_execution_context is not None:
+        _worker_execution_context[name] = value
+
+
+def worker_prepare_evidence() -> dict[str, float | int]:
+    """What this worker's preparation measured; zeros for anything it has not recorded."""
+
+    context = _worker_execution_context or {}
+    return {
+        "observer_preflight_ms": float(context.get("observer_preflight_ms", 0.0)),
+        "endpoint_resolution_ms": float(context.get("endpoint_resolution_ms", 0.0)),
+        "endpoint_resolution_attempts": int(context.get("endpoint_resolution_attempts", 0)),
     }
 
 
@@ -4218,6 +4260,56 @@ def aggregate_worker_results(
     }
 
 
+async def _resolve_endpoint_addresses(
+    host: str,
+    port: int,
+    *,
+    lane_id: str,
+    deadline: float,
+    resolve: Callable[..., Awaitable[Sequence[Any]]],
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> tuple[list[str], int]:
+    """A lane's endpoint addresses, sorted, and how many lookups it took to get them.
+
+    ``deadline`` is on ``clock``'s scale and is the caller's: it is taken before the observer step
+    and never restarted here (PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS). Each round tries first and
+    checks the deadline after, so a lookup that starts late still gets one attempt, and a name
+    that resolves on it is not failed for time the observer spent.
+    """
+
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            addresses = await resolve(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            addresses = ()
+        connect_hosts = sorted(
+            {str(address[4][0]) for address in addresses if len(address) >= 5 and address[4]}
+        )
+        if connect_hosts:
+            return connect_hosts, attempts
+        if clock() >= deadline:
+            raise FanInProtocolError(f"{lane_id}_host_resolution_failed")
+        await sleep(PROXY_ENDPOINT_RESOLVE_POLL_SECONDS)
+
+
+def _report_prepare_step(
+    on_prepare_step: Callable[[str, float], object] | None,
+    step: str,
+    elapsed_ms: float,
+) -> None:
+    """Tell the parent how far preparation has got. Advisory: a report that fails is dropped."""
+
+    if on_prepare_step is None:
+        return
+    try:
+        on_prepare_step(step, elapsed_ms)
+    except Exception:  # noqa: BLE001 - a lost progress note must never fail the bout
+        return
+
+
 async def execute_fanin(
     request: Mapping[str, object],
     *,
@@ -4242,6 +4334,7 @@ async def execute_fanin(
     worker_cpu: int | None = None,
     capacity_preflight_verified: bool = False,
     hold_window: HoldWindow | None = None,
+    on_prepare_step: Callable[[str, float], object] | None = None,
 ) -> dict[str, object]:
     global _runtime_diagnostics, _socket_states_cache_ns
     global _worker_execution_context
@@ -4335,7 +4428,16 @@ async def execute_fanin(
         "lanes": lanes,
         "observers": observers,
     }
+    # The hostname lookup's deadline starts here, with the request, and nothing restarts it: AWS
+    # publishes a new Proxy's name on its own clock, however long the observer step below takes
+    # (PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS).
+    prepare_started = time.monotonic()
+    resolve_deadline = prepare_started + PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS
+    _report_prepare_step(on_prepare_step, "started", 0.0)
     await asyncio.gather(*(observer.open_and_preflight() for observer in observers))
+    observer_ready_ms = round((time.monotonic() - prepare_started) * 1_000, 3)
+    _record_prepare_evidence("observer_preflight_ms", observer_ready_ms)
+    _report_prepare_step(on_prepare_step, "observer_ready", observer_ready_ms)
     if not capacity_preflight_verified:
         preflight = await capacity_preflight(str(request.get("runner_instance_type") or ""))
         if not preflight["sufficient"]:
@@ -4346,37 +4448,39 @@ async def execute_fanin(
                 else "runner_capacity_insufficient_without_evidence"
             )
     loop = asyncio.get_running_loop()
+    _set_worker_operation("endpoint_resolution")
+    resolution_started = time.monotonic()
+    resolution_attempts = 0
     for lane in lanes:
         # The competitor lane's client target is the per-bout RDS Proxy, whose
         # endpoint the coordinator sends in the STAGE the instant CreateDBProxy
         # returns -- deliberately, so the resident prepares while AWS is still
         # making the Proxy usable (the RELEASE is held behind the topology gate
-        # until the Proxy is available). The endpoint's public DNS record can lag
-        # that creation by seconds, so a single getaddrinfo can raise gaierror and
-        # crash the whole prepare. Resolve under a bounded retry instead: the
-        # RELEASE gate downstream still guarantees no client connects before the
-        # Proxy is actually available, so tolerating a not-yet-propagated record
-        # here is safe and matches the intended overlap.
-        resolve_deadline = time.monotonic() + PROXY_ENDPOINT_RESOLVE_TIMEOUT_SECONDS
-        connect_hosts: list[str] = []
-        while True:
-            try:
-                addresses = await loop.getaddrinfo(
-                    str(lane.database["host"]),
-                    int(lane.database["port"]),
-                    type=socket.SOCK_STREAM,
-                )
-            except socket.gaierror:
-                addresses = ()
-            connect_hosts = sorted(
-                {str(address[4][0]) for address in addresses if len(address) >= 5 and address[4]}
-            )
-            if connect_hosts:
-                break
-            if time.monotonic() >= resolve_deadline:
-                raise FanInProtocolError(f"{lane.lane_id}_host_resolution_failed")
-            await asyncio.sleep(PROXY_ENDPOINT_RESOLVE_POLL_SECONDS)
+        # until the Proxy is available). The name appears a minute or more after
+        # CreateDBProxy, around the time RDS creates the Proxy's first network
+        # interface: in October 2026 that was 87 to 95 seconds after
+        # CreateDBProxy, and the lookup first succeeded between 15 seconds before
+        # it and 90 seconds after. On 2026-12-01 RDS had created no interface
+        # after 307 seconds and the name never resolved. Until the name appears
+        # getaddrinfo raises gaierror, so the lookup is retried up to the
+        # deadline taken before the observer step: the RELEASE gate downstream
+        # still guarantees no client connects before the Proxy is actually
+        # available, so tolerating a not-yet-published record here is safe and
+        # matches the intended overlap.
+        connect_hosts, attempts = await _resolve_endpoint_addresses(
+            str(lane.database["host"]),
+            int(lane.database["port"]),
+            lane_id=lane.lane_id,
+            deadline=resolve_deadline,
+            resolve=loop.getaddrinfo,
+        )
+        resolution_attempts += attempts
         lane.connect_host = connect_hosts[0]
+    _record_prepare_evidence(
+        "endpoint_resolution_ms", round((time.monotonic() - resolution_started) * 1_000, 3)
+    )
+    _record_prepare_evidence("endpoint_resolution_attempts", resolution_attempts)
+    _set_worker_operation("await_release")
     diagnostics = RuntimeDiagnostics()
     _runtime_diagnostics = diagnostics
     gc.callbacks.append(diagnostics.gc_callback)

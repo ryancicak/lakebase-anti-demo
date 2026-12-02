@@ -33,24 +33,34 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import threading
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from runner import connection_spike_runner as runner
-from server import lifecycle
+from server import lifecycle, round5_control
 from server.connection_spike_live import LiveConnectionSpikeEngine
 from server.round5_control import (
     Round5ControlBinding,
     Round5ControlEvent,
     Round5ControlKind,
+    _verified_runner_event,
 )
 
 BOOT_ID = runner.fanin._runner_boot_id()
 HARNESS = runner.LOADED_RUNNER_HARNESS_SHA256
 INSTALLATION = "install-one"
 GENERATION = 9
+#: What `_execute_sharded_fanin` hands `on_resident_prepared` (`_bout_prepare_evidence`).
+PREPARE_EVIDENCE = {
+    "observer_preflight_ms": 14_500.0,
+    "endpoint_resolution_ms": 301_250.0,
+    "endpoint_resolution_attempts": 151,
+    "stage_to_ready_ms": 316_000.0,
+}
 
 
 class _StopLoop(Exception):
@@ -542,7 +552,7 @@ async def test_cancelled_inflight_release_never_opens_gate_and_fifo_cancel_settl
         del resident_pool
         assert resident_release_gate is not None
         assert on_resident_prepared is not None
-        await on_resident_prepared()
+        await on_resident_prepared(PREPARE_EVIDENCE)
         cancel_wait = asyncio.create_task(cancelled.wait())
         release_wait = asyncio.create_task(resident_release_gate.wait())
         done, pending = await asyncio.wait(
@@ -646,7 +656,7 @@ async def test_heartbeat_during_a_new_jobs_first_publish_takes_the_next_sequence
     ):
         del _request, _targets, cancelled, resident_pool, resident_release_gate
         assert on_resident_prepared is not None
-        await on_resident_prepared()
+        await on_resident_prepared(PREPARE_EVIDENCE)
         raise runner.RunnerContractError("resident_cancelled")
 
     monkeypatch.setattr(runner, "_execute_fanin_request", execute)
@@ -675,6 +685,255 @@ async def test_heartbeat_during_a_new_jobs_first_publish_takes_the_next_sequence
     # One number per event, committed in order, so a reader paging by sequence sees all.
     sequences = [event["sequence"] for event in stage_events]
     assert sequences == list(range(1, len(sequences) + 1)), sequences
+
+
+def _stage_one_job(plane: _FakeControlPlane, stage_job: str) -> tuple[list[list[dict]], dict]:
+    """A PRELOAD and a STAGE for `stage_job`, dispatched and current; the receive batches that
+    deliver them, then enough empty receives for the job to finish."""
+
+    preload, request = _preload_event(lane_id="lakebase", token="attempt-A", job_id="a" * 64)
+    claimed = Round5ControlBinding(
+        **{
+            **preload.binding.wire_value(),
+            "job_id": stage_job,
+            "claim_id": "claim-one",
+            "bout_id": "bout-one",
+            "bell_id": "bell-one",
+            "fence": 1,
+            "runner_process_boot_id": "process-" + "0" * 32,
+        }
+    )
+    stage = Round5ControlEvent.create(
+        binding=claimed,
+        sequence=1,
+        kind=Round5ControlKind.STAGE,
+        payload={"request": request},
+    )
+    for event in (preload, stage):
+        plane.dispatch(event)
+    plane.make_current("attempt-A")
+    batches = [
+        [{"Body": preload.encoded_body(), "ReceiptHandle": "preload"}],
+        [{"Body": stage.encoded_body(), "ReceiptHandle": "stage"}],
+        *([[]] * 20),
+    ]
+    return batches, request
+
+
+async def test_prepared_says_what_preparation_took(monkeypatch, tmp_path) -> None:
+    """Beside the three fields the server checks, so that a slow step is on the record. On
+    2026-12-01 nothing recorded whether the observer or the hostname lookup had been slow."""
+
+    plane = _FakeControlPlane()
+    stage_job = "b" * 64
+    batches, request = _stage_one_job(plane, stage_job)
+
+    async def execute(_request, _targets, cancelled, *, on_resident_prepared=None, **unused):
+        del _request, _targets, cancelled, unused
+        assert on_resident_prepared is not None
+        await on_resident_prepared(PREPARE_EVIDENCE)
+        raise runner.RunnerContractError("resident_cancelled")
+
+    monkeypatch.setattr(runner, "_execute_fanin_request", execute)
+    monkeypatch.setattr(
+        runner, "_decode_fanin_request", lambda _encoded: (stage_job, (), "", request)
+    )
+    await _drive(monkeypatch, tmp_path, plane, batches=batches)
+
+    prepared = [
+        event["payload"]
+        for event in plane.events
+        if event["job"] == stage_job and event["kind"] == "prepared"
+    ]
+    assert prepared == [
+        {
+            "state": "prepared",
+            "worker_ready_count": runner.fanin.WORKER_COUNT,
+            "request_sha256": request["prepared_request_digest"],
+            "prepare": PREPARE_EVIDENCE,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raised", "code"),
+    [
+        ("competitor_host_resolution_failed", "competitor_host_resolution_failed"),
+        ("fan-in stopped: 7 clients refused", "resident_runner_failed"),
+    ],
+    ids=["runner_code", "unsafe_text"],
+)
+async def test_a_failed_job_is_said_in_the_runners_own_log(
+    monkeypatch,
+    tmp_path,
+    capsys,
+    raised: str,
+    code: str,
+) -> None:
+    """On 2026-12-01 the runner wrote nothing between the STAGE and its failure; the code was
+    only in the FAILED event. It now prints the same sanitized code the event carries."""
+
+    plane = _FakeControlPlane()
+    stage_job = "b" * 64
+    batches, request = _stage_one_job(plane, stage_job)
+
+    async def execute(*unused, **unused_keywords):
+        del unused, unused_keywords
+        raise runner.RunnerContractError(raised)
+
+    monkeypatch.setattr(runner, "_execute_fanin_request", execute)
+    monkeypatch.setattr(
+        runner, "_decode_fanin_request", lambda _encoded: (stage_job, (), "", request)
+    )
+    await _drive(monkeypatch, tmp_path, plane, batches=batches)
+
+    failed = [
+        event["payload"]
+        for event in plane.events
+        if event["job"] == stage_job and event["kind"] == "failed"
+    ]
+    assert failed == [{"code": code}]
+    assert f"RESIDENT_JOB_FAILED:{code}" in capsys.readouterr().out.splitlines()
+
+
+# --------------------------------------------------------------------------- #
+# Advisory evidence cannot change an event's identity. The server recomputes every runner
+# event's identity from the row the database hands back (`_verified_runner_event`), and a
+# row whose identity changed cannot be read at all. PREPARED carries floats, and a jsonb
+# column hands a float back through PostgreSQL's numeric.
+# --------------------------------------------------------------------------- #
+def _read_back_from_jsonb(document: str) -> object:
+    """What psycopg hands back for `document` once it is stored in a jsonb column.
+
+    A mirror of the database, not the database: PostgreSQL keeps each JSON number as numeric
+    and prints it in plain decimal notation, with no exponent and no negative zero, and psycopg
+    parses that text again, so `1e+22` comes back as an integer. NaN and Infinity are not JSON,
+    and the column refuses them. A plain `json.loads(json.dumps(...))` keeps `1e+22` a float,
+    so it could not show what the database does.
+    """
+
+    def refuse(constant: str) -> object:
+        raise ValueError(f"a jsonb column refuses {constant}")
+
+    def through_numeric(value: object) -> object:
+        if isinstance(value, Decimal):
+            return json.loads(format(value.copy_abs() if value.is_zero() else value, "f"))
+        if isinstance(value, dict):
+            return {key: through_numeric(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [through_numeric(item) for item in value]
+        return value
+
+    return through_numeric(
+        json.loads(document, parse_float=Decimal, parse_int=Decimal, parse_constant=refuse)
+    )
+
+
+#: What a bug could put in a worker's report, or in the parent's own measure.
+HOSTILE_MEASURES = {
+    "1e22": 1e22,
+    "1e300": 1e300,
+    "nan": float("nan"),
+    "inf": float("inf"),
+    "negative": -1,
+    "true": True,
+    "text": "14500",
+    "1e16": 1e16,
+    "1e-05": 1e-05,
+    "negative_zero": -0.0,
+    "huge_int": 10**400,
+}
+
+
+def _reports(observer_ms: object, lookup_ms: object, attempts: object) -> list[dict]:
+    return [
+        {
+            "observer_preflight_ms": observer_ms,
+            "endpoint_resolution_ms": lookup_ms,
+            "endpoint_resolution_attempts": attempts,
+        }
+    ] * runner.fanin.WORKER_COUNT
+
+
+PREPARED_EVIDENCE_CASES = [
+    pytest.param(_reports(0.0, 0.0, 0), 0.0, id="all_zeros"),
+    pytest.param(_reports(0.001, 0.001, 0), 0.001, id="a_thousandth"),
+    pytest.param(_reports(14_500.123, 301_250.5, 151), 316_000.0, id="typical"),
+    pytest.param(_reports(1_559_999.999, 1_559_999.999, 780), 1_559_999.999, id="at_the_barrier"),
+    *(
+        pytest.param(_reports(value, value, value), value, id=f"hostile_{label}")
+        for label, value in HOSTILE_MEASURES.items()
+    ),
+]
+
+
+@pytest.mark.parametrize(("reports", "stage_to_ready_ms"), PREPARED_EVIDENCE_CASES)
+async def test_prepared_evidence_survives_the_round_trip_the_server_verifies(
+    monkeypatch,
+    tmp_path,
+    reports: list[dict],
+    stage_to_ready_ms: object,
+) -> None:
+    """Whatever a bug puts in the reports, the server can still read the PREPARED.
+
+    The payload is built by the runner's own `mark_prepared` from `_bout_prepare_evidence`,
+    and its identity computed by the runner's own `_write_resident_event` (here on a fake
+    connection); the row is read back through a mirror of the jsonb column and verified by
+    the server's own `_verified_runner_event`.
+    """
+
+    plane = _FakeControlPlane()
+    stage_job = "b" * 64
+    batches, request = _stage_one_job(plane, stage_job)
+    handed: list[dict[str, float | int]] = []
+
+    async def execute(_request, _targets, cancelled, *, on_resident_prepared=None, **unused):
+        del _request, _targets, cancelled, unused
+        assert on_resident_prepared is not None
+        handed.append(runner._bout_prepare_evidence(reports, stage_to_ready_ms))
+        await on_resident_prepared(handed[0])
+        raise runner.RunnerContractError("resident_cancelled")
+
+    monkeypatch.setattr(runner, "_execute_fanin_request", execute)
+    monkeypatch.setattr(
+        runner, "_decode_fanin_request", lambda _encoded: (stage_job, (), "", request)
+    )
+    await _drive(monkeypatch, tmp_path, plane, batches=batches)
+
+    (row,) = [
+        event
+        for event in plane.events
+        if event["job"] == stage_job and event["kind"] == "prepared"
+    ]
+
+    def inserted(value: object) -> str:
+        # The JSON text `_write_resident_event` inserted; the fake cursor keeps it parsed.
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+    verified = _verified_runner_event(
+        event_id=row["event_id"],
+        binding=_read_back_from_jsonb(inserted(row["binding"])),
+        sequence=row["sequence"],
+        kind=row["kind"],
+        occurred_at=row["occurred_at"],
+        payload=_read_back_from_jsonb(inserted(row["payload"])),
+    )
+
+    assert verified.payload == row["payload"]
+    assert verified.payload["prepare"] == handed[0]
+    for name, number in verified.payload["prepare"].items():
+        # Plain decimal notation, as the database prints it back: no exponent, no sign.
+        assert re.fullmatch(r"[0-9]+(\.[0-9]+)?", json.dumps(number)), (name, number)
+
+
+def test_the_runner_and_the_server_read_advisory_measures_alike() -> None:
+    """The server's log reads the figures the runner reduced, so both bound them the same way,
+    and below 1e16, where Python starts writing a float with an exponent."""
+
+    assert runner.ADVISORY_MEASURE_CEILING == round5_control.ROUND5_PREPARE_MEASURE_CEILING
+    assert runner.ADVISORY_MEASURE_CEILING < 1e16
+    for value in (0, 0.001, 14_500.123, 1_559_999.999, 780, *HOSTILE_MEASURES.values()):
+        assert runner._advisory_measure(value) == round5_control._prepare_measure(value), value
 
 
 # --------------------------------------------------------------------------- #
