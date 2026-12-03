@@ -8,6 +8,7 @@ stayed False and retention never evicted the record.
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -34,6 +35,13 @@ class RefusingTransitionStore(InMemoryBoutLeaseStore):
 
 
 async def timed_out_round_one(lease_store=None, *, running_lease_ttl: float = 0.3):
+    # Run a full garbage collection before the manager and its 50 ms lease exist.
+    # A full collection of a large test session's heap was measured at 153 ms on
+    # Python 3.12, three times the lease: one that lands inside the arm expires
+    # the lease and the arm fails. After this one, the interpreter needs tens of
+    # thousands of new container objects before its next full collection, far
+    # more than this helper makes.
+    gc.collect()
     manager = RunManager(
         resolver=HangingCooldownResolver(),
         verifier=make_verifier(),

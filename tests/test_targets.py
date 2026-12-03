@@ -936,7 +936,10 @@ async def test_aurora_does_not_reuse_pause_event_followed_by_resume(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     configure_aurora(monkeypatch)
-    started_at = datetime.now(UTC) - timedelta(minutes=2)
+    # The resume lands a full minute before the first sample begins (the fake's
+    # samples begin 90 and 30 seconds ago), so the sampler may decide. A resume
+    # newer than the samples refuses instead: tests/test_aurora_resume_gate.py.
+    started_at = datetime.now(UTC) - timedelta(minutes=3)
     events = [
         {
             "Date": started_at + timedelta(seconds=15),
@@ -956,6 +959,7 @@ async def test_aurora_does_not_reuse_pause_event_followed_by_resume(
     evidence = await AuroraCredentialProvider().assert_armed(not_before=started_at)
 
     assert evidence.get("evidence") != "RDS_EVENT_SUCCESSFULLY_PAUSED"
+    assert evidence["samples"] == 2
     assert session.cloudwatch.dimensions == [
         {"Name": "DBInstanceIdentifier", "Value": "anti-demo-aurora-writer"}
     ]
@@ -969,7 +973,10 @@ async def test_aurora_does_not_reuse_pause_event_followed_by_resume(
 # "Aurora writer has not produced two consecutive zero-capacity samples" -- the
 # CloudWatch fallback's text, from a rule that contributed zero seconds and
 # never fired. These tests pin the explanation to the gate that is blocking and,
-# just as importantly, pin that nothing about the verdict moved with it.
+# just as importantly, pin that nothing about the verdict moved with it. (One
+# verdict moved later, on 2026-12-03: zero samples that began before the
+# writer's newest resume or pause no longer prove scale zero. That is pinned in
+# tests/test_aurora_resume_gate.py.)
 
 
 def _resume_event(when: datetime, *, initiated: bool = False) -> dict[str, object]:
