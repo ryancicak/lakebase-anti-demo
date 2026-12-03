@@ -14645,6 +14645,53 @@ def _setup_once(
     # schema its own tables sit in.
     manifest = _prepare_and_reseal_round6_aws(manifest, timeout=timeout_seconds)
     _keep_lease_current(manifest)
+    failures, reasons = _setup_closing_checks(timeout_seconds)
+    if (
+        failures
+        and manifest.round4 is not None
+        and all(
+            name == "round4_managed_sync" and "SYNCED_TABLE_OFFLINE_FAILED" in detail
+            for name, detail in reasons
+        )
+        and _round4_pipeline_reads_parked(manifest, manifest.round4.pipeline_id)
+    ):
+        # One read of SYNCED_TABLE_OFFLINE_FAILED is not a broken table. On 2026-12-03 a fresh
+        # install's closing check read Round 4's settled, parked synced table as OFFLINE_FAILED,
+        # 43 minutes after its park. Minutes later both views read it online again and the same
+        # check passed, with no update or error in the pipeline's log between. So a closing check
+        # that fails on that alone gives the table what its park gets (`_park_round4_pipeline`:
+        # the post-park wait, and only then one start, settle and re-park) and checks once more,
+        # but only behind a pipeline that reads parked, because setup must never settle and park
+        # a pipeline something else may be using. Any other failure, and anything the second
+        # pass fails, stops setup as before.
+        print(
+            "WAIT  Round 4's synced table read SYNCED_TABLE_OFFLINE_FAILED at the closing "
+            "check, with its pipeline parked; giving it the post-park wait "
+            f"(up to {_ROUND4_POST_PARK_SETTLE_SECONDS:.0f}s), then checking once more",
+            flush=True,
+        )
+        _park_round4_pipeline(
+            manifest,
+            manifest.round4.pipeline_id,
+            settle_names=_round4_names(manifest),
+            repairs_left=_ROUND4_PARK_REPAIRS,
+        )
+        failures, reasons = _setup_closing_checks(timeout_seconds)
+    if failures:
+        detail = "\n".join(f"  {name}: {reason}" for name, reason in reasons)
+        raise RuntimeError("Setup checks failed: " + ", ".join(failures) + "\n" + detail)
+    return manifest
+
+
+def _setup_closing_checks(
+    timeout_seconds: float,
+) -> tuple[list[str], dict[tuple[str, str], None]]:
+    """Setup's closing checks: `doctor` against both competitors, and what failed and why.
+
+    Returns each failed check as ``competitor:check``, and each distinct reason once, as the
+    ``(check, detail)`` it failed with.
+    """
+
     failures: list[str] = []
     # Why, and not only which: a real install stopped on "Setup checks failed:
     # aurora:resource_reconciliation, rds:resource_reconciliation" and nothing
@@ -14660,10 +14707,20 @@ def _setup_once(
             if not check.ok and not check.advisory:
                 failures.append(f"{competitor}:{check.name}")
                 reasons[(check.name, check.detail)] = None
-    if failures:
-        detail = "\n".join(f"  {name}: {reason}" for name, reason in reasons)
-        raise RuntimeError("Setup checks failed: " + ", ".join(failures) + "\n" + detail)
-    return manifest
+    return failures, reasons
+
+
+def _round4_pipeline_reads_parked(manifest: DemoManifest, pipeline_id: str) -> bool:
+    """`_round4_pipeline_parked`, with a pipeline that cannot be read answered as not parked.
+
+    Setup's closing check asks it, and a read that fails leaves the check's own failure as the
+    one the operator sees.
+    """
+
+    try:
+        return _round4_pipeline_parked(manifest, pipeline_id)
+    except Exception:  # unreadable is not parked
+        return False
 
 
 def _inspect_round4_for_cleanup(
