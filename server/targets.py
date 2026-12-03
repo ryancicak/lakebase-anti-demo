@@ -574,13 +574,26 @@ class AuroraCredentialProvider:
             if "pause" not in message.lower() and "resume" not in message.lower():
                 continue
             transitions.append((occurred_at.astimezone(UTC), message))
-        # Why the wait is still running, when the events can say. The sampler
-        # below keeps its verdict -- every return and every refusal stays where
-        # it was -- but it does not get to narrate a wait it is not gating.
+        # What the events say, and what they let the sampler below count.
+        # `wait_reason` says why the wait is still running, when the events can
+        # say. `moved_at` is the newest moment RDS saw this writer up or on its
+        # way up: it resumed, is resuming, or has only begun to pause. A
+        # zero-capacity sample whose minute began before then describes the
+        # writer before it moved, so it cannot prove the writer is asleep now.
+        # On 2026-12-03 two such samples armed Round 1 seconds after something
+        # else had resumed Aurora, and the bell timed a database that was already
+        # awake. Samples that begin after it still count, so a pause event that
+        # never arrives cannot hold the round forever: capacity cannot read zero
+        # while the writer is up.
         wait_reason: str | None = None
+        moved_at: datetime | None = None
         if transitions:
             occurred_at, message = max(transitions, key=lambda item: item[0])
             expected = f"Successfully paused the DB instance: {writer_id}"
+            moved_at = max(
+                (when for when, text in transitions if text != expected),
+                default=None,
+            )
             fresh_for_window = (
                 not_before is None or occurred_at >= not_before.astimezone(UTC)
             )
@@ -626,6 +639,14 @@ class AuroraCredentialProvider:
             raise TargetNotArmedError(
                 wait_reason
                 or "Aurora is waiting for two zero-capacity samples after the re-do clock began"
+            )
+        if moved_at is not None and any(
+            item["Timestamp"].astimezone(UTC) <= moved_at for item in samples
+        ):
+            raise TargetNotArmedError(
+                wait_reason
+                or "Aurora's capacity samples began before its writer last resumed or began "
+                "to pause, so they cannot prove scale zero"
             )
         capacities = [float(item.get("Maximum", -1)) for item in samples]
         if any(capacity != 0 for capacity in capacities):
