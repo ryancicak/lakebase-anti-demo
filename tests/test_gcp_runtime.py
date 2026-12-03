@@ -421,6 +421,72 @@ def test_the_operators_laptop_takes_its_token_from_gcloud() -> None:
     assert isinstance(api, GcpClient) and api._token is None
 
 
+def _answering(api: GcpClient, answer: Any, sends: int) -> tuple[Any, list[float]]:
+    """`api`, its token and transport stood in for, answering `sends` calls with `answer`."""
+
+    from test_gcp_api import ScriptedTransport
+
+    from server.gcp_api import AccessToken
+
+    slept: list[float] = []
+    transport = ScriptedTransport([("GET", "/clusters/c", answer)] * sends)
+    api._token_source = lambda: AccessToken("tok")
+    api._transport, api._sleep = transport, slept.append
+    return transport, slept
+
+
+def test_the_installers_clients_wait_a_throttle_out_and_the_deployed_apps_never_do(
+        capsys) -> None:
+    # The installer, the uninstaller, and the coordination step's operator client build their
+    # clients in their own functions, the App only in `app_gcp_client` (deployed, or on the laptop
+    # that serves it), so the two are told apart where each is made.
+    from test_gcp_api import OWN_RETRIES, throttled
+    from test_gcp_manifest import manifest as gcp_section_values
+
+    from server import gcp_lifecycle, gcp_round5_setup, gcp_uninstall
+    from server.gcp_api import THROTTLE_WAIT_SECONDS, GcpError
+    from server.gcp_manifest import GcpUnityCatalogSeal
+
+    inputs = gcp_lifecycle.GcpInputs(databricks_profile="anti-demo-gcp-test",
+                                     project_id="example-project", owner="operator@example.com",
+                                     operator_cidr="198.51.100.7/32")
+    manifest = gcp_manifest()
+    installers = {
+        "installer": gcp_lifecycle.gcp_client(inputs),
+        "uninstaller": gcp_uninstall.gcp_client(inputs, manifest),
+        "coordination": gcp_round5_setup.operator_gcp_client(manifest),
+    }
+    uc = GcpUnityCatalogSeal(storage_credential="anti_demo_test_uc", external_locations={},
+                             catalog="anti_demo_test", app_service_credential="anti_demo_test_app")
+    deployed = gcp_manifest(gcp=gcp_section_values(unity_catalog=uc.model_dump()))
+    apps = {
+        "deployed App": app_gcp_client(deployed, environment={"ANTI_DEMO_ENV": "databricks-app"},
+                                       workspace=object()),
+        "App on the laptop": app_gcp_client(manifest, environment={}),
+    }
+    assert {name: api.throttle_waits for name, api in installers.items()} == dict.fromkeys(
+        installers, THROTTLE_WAIT_SECONDS)
+    assert sum(THROTTLE_WAIT_SECONDS) == 240.0  # minutes of patience, beyond 15 s of retries
+    assert {name: api.throttle_waits for name, api in apps.items()} == dict.fromkeys(apps, ())
+    # What that means for one call Google throttles throughout: the installer's waits it out, a
+    # WAIT line a pause, before it answers the 429; the App's answers it after its own retries.
+    for name, api in installers.items():
+        transport, slept = _answering(api, throttled(), 5 * (len(THROTTLE_WAIT_SECONDS) + 1))
+        with pytest.raises(GcpError):
+            api.get_cluster("us-west1", "c")
+        waits = [pause for pause in slept if pause not in OWN_RETRIES]
+        assert waits == list(THROTTLE_WAIT_SECONDS) and transport.script == [], name
+        printed = capsys.readouterr().out.splitlines()
+        assert len(printed) == len(THROTTLE_WAIT_SECONDS), name
+        assert all(line.startswith("WAIT  ") for line in printed), name
+    for name, api in apps.items():
+        transport, slept = _answering(api, throttled(), 5)
+        with pytest.raises(GcpError):
+            api.get_cluster("us-west1", "c")
+        assert slept == OWN_RETRIES and transport.script == [], name
+        assert capsys.readouterr().out == "", name
+
+
 # The installation's presence: the banner's, /readyz's and `antidemo status`'s one sweep ---------
 
 RUN = "gcp-20261109-test"  # test_manifest_v9's run id

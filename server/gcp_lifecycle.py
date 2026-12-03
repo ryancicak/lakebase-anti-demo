@@ -76,7 +76,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import lifecycle
-from .gcp_api import ALLOYDB, GcpClient, GcpError
+from .gcp_api import ALLOYDB, THROTTLE_WAIT_SECONDS, GcpClient, GcpError
 from .gcp_identity import gcloud_token_source
 from .gcp_manifest import AlloyDbEnvironmentSeal, GcpManifest, GcpUnityCatalogSeal
 from .home_cloud import GCP
@@ -345,9 +345,16 @@ def inputs_from_manifest(manifest: DemoManifest, generation: Generation) -> GcpI
 
 
 def gcp_client(inputs: GcpInputs) -> GcpClient:
-    """The operator's Google client: `gcloud auth login`, no service account key."""
+    """The operator's Google client: `gcloud auth login`, no service account key.
 
-    return GcpClient(inputs.project_id, token_source=gcloud_token_source())
+    It waits a throttle out for minutes, a WAIT line for each pause (`THROTTLE_WAIT_SECONDS`),
+    where a call's own retries give up after about 15 s: a throttle that outlasts those would stop
+    an install half built. The deployed App's clients never wait so long (`gcp_runtime`).
+    """
+
+    return GcpClient(inputs.project_id, token_source=gcloud_token_source(),
+                     throttle_waits=THROTTLE_WAIT_SECONDS,
+                     report=lambda line: print(line, flush=True))
 
 
 def operator_principal(

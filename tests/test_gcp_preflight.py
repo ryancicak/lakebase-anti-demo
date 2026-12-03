@@ -10,14 +10,15 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from test_gcp_api import PROJECT, client, error, ok
+from test_gcp_api import OWN_RETRIES, PROJECT, client, error, ok, patient, throttled
 
-from server.gcp_api import SERVICE_USAGE
+from server.gcp_api import SERVICE_USAGE, THROTTLE_WAIT_SECONDS, GcpClient, GcpError, Response
 from server.gcp_lifecycle import GcpSetupError
 from server.gcp_preflight import (
     ALLOYDB_CLUSTERS_NEEDED,
     CDF_PREVIEW_CHECK,
     CDF_PREVIEW_NAME,
+    PROJECT_READ_WAIT_SECONDS,
     REQUIRED_PERMISSIONS,
     REQUIRED_PRIVILEGES,
     Finding,
@@ -292,6 +293,92 @@ def test_the_project_must_be_active_and_readable() -> None:
     api, _, _ = client([("GET", f"/projects/{PROJECT}",
                          ok({"lifecycleState": "DELETE_REQUESTED"}))])
     assert "DELETE_REQUESTED" in check_project_active(api).detail
+
+
+PROJECT_READ = f"/projects/{PROJECT}"
+UNANSWERED_REMEDY = "Nothing was built. Run the same command again in a few minutes."
+
+
+def never(_: Any) -> None:
+    raise AssertionError("not waited for here")
+
+
+def test_a_throttled_project_read_is_waited_out_and_never_called_a_project_not_active() -> None:
+    # A fresh install, 2026-12-03: "FAIL  project: the project is 429, not ACTIVE" and "Install
+    # into an ACTIVE project.", for a read Google throttled through all five of the client's sends;
+    # the same read answered ACTIVE three minutes later. The installer's client waits a throttle
+    # out itself, a WAIT line a pause, before the 429 reaches the check.
+    sends = 5 * (len(THROTTLE_WAIT_SECONDS) + 1)
+    api, transport, slept, lines = patient([("GET", PROJECT_READ, throttled())] * sends,
+                                           THROTTLE_WAIT_SECONDS)
+    finding = check_project_active(api, sleep=never, echo=lines.append)
+    assert transport.script == [] and len(lines) == len(THROTTLE_WAIT_SECONDS)
+    assert [pause for pause in slept if pause not in OWN_RETRIES] == list(THROTTLE_WAIT_SECONDS)
+    assert all(line.startswith("WAIT  ") and "cloudresourcemanager.googleapis.com" in line
+               and line.endswith("Google throttled it (HTTP 429)") for line in lines)
+    assert not finding.ok and finding.detail == (
+        "Google throttled the project read (HTTP 429) and kept throttling it; nothing is wrong "
+        "with the project as far as is known")
+    assert finding.remedy == UNANSWERED_REMEDY
+    printed: list[str] = []
+    with pytest.raises(GcpSetupError, match="preflight failed on project; nothing was built"):
+        report([finding], echo=printed.append)
+    assert printed == [f"FAIL  project: {finding.detail}", f"      {UNANSWERED_REMEDY}"]
+    # A throttle that lifts inside the waits goes on to the project's own state.
+    api, transport, _, lines = patient([*[("GET", PROJECT_READ, throttled())] * 6,
+                                        ("GET", PROJECT_READ, ok({"lifecycleState": "ACTIVE"}))],
+                                       THROTTLE_WAIT_SECONDS)
+    assert check_project_active(api, sleep=never, echo=lines.append).ok
+    assert len(lines) == 1 and transport.script == []
+
+
+def test_a_project_read_google_failed_or_did_not_answer_is_waited_out_then_read() -> None:
+    api, transport, _ = client([
+        *[("GET", PROJECT_READ, Response(503, None, {}))] * 5,
+        *[("GET", PROJECT_READ, TimeoutError("timed out"))] * 5,
+        ("GET", PROJECT_READ, ok({"lifecycleState": "ACTIVE"})),
+    ])
+    slept: list[float] = []
+    lines: list[str] = []
+    assert check_project_active(api, sleep=slept.append, echo=lines.append).ok
+    assert slept == list(PROJECT_READ_WAIT_SECONDS[:2]) and transport.script == []
+    assert lines == [
+        "WAIT  30s for Google, then the project read again: Google answered HTTP 503",
+        "WAIT  60s for the network, then the project read again: Google gave no answer "
+        "(TimeoutError)"]
+
+
+@pytest.mark.parametrize(("answer", "said"), [
+    (Response(503, None, {}), "Google answered the project read with HTTP 503 however often asked"),
+    (Response(500, {"error": {"code": 500, "status": "INTERNAL", "message": "backend"}}, {}),
+     "Google answered the project read with HTTP 500 however often asked"),
+    (ConnectionResetError("reset"),
+     "Google gave no answer to the project read (ConnectionResetError) however often asked"),
+])
+def test_a_project_read_google_never_answers_fails_as_that_and_not_as_the_project(
+        answer: Response | Exception, said: str) -> None:
+    sends = 5 * (len(PROJECT_READ_WAIT_SECONDS) + 1)
+    api, transport, _ = client([("GET", PROJECT_READ, answer)] * sends)
+    slept: list[float] = []
+    lines: list[str] = []
+    finding = check_project_active(api, sleep=slept.append, echo=lines.append)
+    assert not finding.ok and finding.remedy == UNANSWERED_REMEDY
+    assert finding.detail == f"{said}; nothing is wrong with the project as far as is known"
+    assert slept == list(PROJECT_READ_WAIT_SECONDS) and len(lines) == len(slept)
+    assert transport.script == []
+    assert "ACTIVE" not in finding.detail + (finding.remedy or "")
+
+
+def test_a_project_read_gcloud_cannot_sign_in_for_is_not_waited_out() -> None:
+    # Only Google's own silence is waited out: a token gcloud cannot mint is the operator's to
+    # fix, and its words reach them at once.
+    def no_token() -> Any:
+        raise GcpError("gcloud could not mint an access token: run 'gcloud auth login', then try "
+                       "again")
+
+    api = GcpClient(PROJECT, token_source=no_token, transport=lambda *_: ok({}))
+    with pytest.raises(GcpError, match="gcloud auth login"):
+        check_project_active(api, sleep=never, echo=never)
 
 
 def test_disabled_apis_are_enabled_by_the_installer_when_it_may() -> None:

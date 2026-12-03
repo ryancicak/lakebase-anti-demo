@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -105,6 +105,15 @@ TOKEN_REUSE_SECONDS = 1800.0
 TOKEN_EXPIRY_MARGIN_SECONDS = 120.0
 #: Bounded retries for throttling and transient front-door failures (429, 5xx before a body).
 REQUEST_ATTEMPTS = 5
+#: How long the installer's and the uninstaller's clients wait out a throttle (HTTP 429) once a
+#: call's own retries are spent (about 15 s): a pause of each of these in turn, or of Google's
+#: Retry-After where it asks for longer (up to THROTTLE_PAUSE_CEILING_SECONDS), each followed by
+#: the call's retries again. Four minutes of pauses, about five in all: a fresh install's preflight
+#: stopped on a project read Google throttled through all five sends (2026-12-03), and the same
+#: read answered three minutes later. A client takes none by default, and the deployed App's
+#: clients never do: a wait like this inside a timed bout would change what the App measures.
+THROTTLE_WAIT_SECONDS = (30.0, 60.0, 60.0, 90.0)
+THROTTLE_PAUSE_CEILING_SECONDS = 120.0
 #: Google's front end saying the service behind it didn't answer in time.
 _GATEWAY_STATUSES = frozenset({502, 503, 504})
 #: The server errors an idempotent call is sent again for, as boto3 retries 500-504.
@@ -241,7 +250,12 @@ def _query(**params: Any) -> str:
 
 
 class GcpClient:
-    """One project, one token source."""
+    """One project, one token source.
+
+    `throttle_waits` is how much longer than its own retries a call waits out a throttle (HTTP 429,
+    `request`): none by default. The installer's and the uninstaller's clients take
+    `THROTTLE_WAIT_SECONDS`, and `report` prints each of those pauses as a WAIT line.
+    """
 
     def __init__(
         self,
@@ -252,6 +266,8 @@ class GcpClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], float] = time.time,
+        throttle_waits: Iterable[float] = (),
+        report: Callable[[str], None] | None = None,
     ) -> None:
         if not project.strip():
             raise ValueError("project is empty")
@@ -261,12 +277,21 @@ class GcpClient:
         self._sleep = sleep
         self._clock = clock
         self._now = now
+        self._throttle_waits = tuple(float(pause) for pause in throttle_waits)
+        self._report = report
         #: The token in use: the token, when it was minted, and how long it may be reused.
         self._token: tuple[str, float, float] | None = None
 
     @property
     def project(self) -> str:
         return self._project
+
+    @property
+    def throttle_waits(self) -> tuple[float, ...]:
+        """The pauses a throttled call waits out once its own retries are spent; empty for a
+        client that answers a throttle as soon as those are (the deployed App's)."""
+
+        return self._throttle_waits
 
     @property
     def project_path(self) -> str:
@@ -298,11 +323,48 @@ class GcpClient:
 
         A 401 drops the token, and the call is sent once more with a new one: a token can run out
         between its own reuse check and Google's, and `gcloud`'s says nothing about when.
+
+        A throttle that outlasts those retries is answered as it stands (the 429), unless the
+        client has `throttle_waits`: then each pause is waited out in turn, reported, and the
+        call's retries made again, and only a throttle that outlasts every pause is answered.
         """
 
         data = json.dumps(body).encode() if body is not None else None
         if timeout is None:
             timeout = READ_TIMEOUT_SECONDS if method == "GET" else WRITE_TIMEOUT_SECONDS
+        pauses = iter(self._throttle_waits)
+        while True:
+            last = self._attempts(method, url, data, idempotent=idempotent, timeout=timeout)
+            if last.status != 429 or not self._throttle_pause(pauses, last, method, url):
+                return last
+
+    def _throttle_pause(self, pauses: Iterator[float], response: Response, method: str,
+                        url: str) -> bool:
+        """Wait out the next of the client's throttle pauses after `response`'s 429, saying so; or
+        False, at once, when there is none left (or the client has none).
+
+        The pause is Google's Retry-After where that asks for longer, up to
+        `THROTTLE_PAUSE_CEILING_SECONDS`. The WAIT line names the method and the API's host alone:
+        the URL's path carries the project.
+        """
+
+        scheduled = next(pauses, None)
+        if scheduled is None:
+            return False
+        asked = _header(response.headers, "Retry-After")
+        pause = max(scheduled, min(float(asked), THROTTLE_PAUSE_CEILING_SECONDS)
+                    if asked and asked.isdigit() else 0.0)
+        if self._report is not None:
+            host = urllib.parse.urlsplit(url).hostname or "Google"
+            self._report(f"WAIT  {pause:.0f}s for Google, then the {method} to {host} again: "
+                         "Google throttled it (HTTP 429)")
+        self._sleep(pause)
+        return True
+
+    def _attempts(self, method: str, url: str, data: bytes | None, *, idempotent: bool,
+                  timeout: float) -> Response:
+        """One call's own bounded retries (`request`), and its last answer."""
+
         last: Response | None = None
         reminted = False
         for attempt in range(REQUEST_ATTEMPTS):
@@ -696,10 +758,17 @@ class GcpClient:
         """The VM's guest attributes under `namespace`, by key: the Round 5 reply channel.
 
         Empty when the VM has written none there yet (Compute answers 404 for an unknown path).
+
+        A throttle is answered after the call's own retries alone, whatever the client's
+        `throttle_waits`: the reply channel polls this every 2 s, faster than Compute's ten
+        queries a minute per VM, and waits a throttle out at its own cadence
+        (`gcp_round5_runner.RunnerChannel`).
         """
 
-        response = self.request("GET", f"{COMPUTE}/{self.compute_instance_path(zone, name)}"
-                                f"/getGuestAttributes{_query(queryPath=f'{namespace}/')}")
+        response = self._attempts(
+            "GET", f"{COMPUTE}/{self.compute_instance_path(zone, name)}"
+            f"/getGuestAttributes{_query(queryPath=f'{namespace}/')}", None, idempotent=True,
+            timeout=READ_TIMEOUT_SECONDS)
         if response.status == 404:
             return {}
         if response.status != 200 or not isinstance(response.body, dict):
@@ -968,32 +1037,38 @@ class GcpClient:
         content_type: str = "application/octet-stream",
     ) -> dict[str, Any]:
         """Write one object (a job file, a jar), replacing any object of that name. Returns its
-        metadata. Retried as a write is: on throttling and a front end that didn't answer."""
+        metadata. Retried as a write is: on throttling and a front end that didn't answer; and a
+        throttle that outlasts those retries is waited out as `request` waits one out, by a
+        client with `throttle_waits`."""
 
         url = f"{STORAGE_UPLOAD}/b/{bucket}/o{_query(uploadType='media', name=name)}"
-        last: Response | None = None
-        for attempt in range(REQUEST_ATTEMPTS):
-            headers = {"Authorization": f"Bearer {self._bearer()}", "Content-Type": content_type,
-                       "Content-Length": str(len(data))}
-            try:
-                last = self._transport("POST", url, headers, data, WRITE_TIMEOUT_SECONDS)
-            except _UNANSWERED as error:
-                if attempt == REQUEST_ATTEMPTS - 1:
-                    raise GcpError(f"Google gave no answer to the upload of {name} "
-                                   f"({type(error).__name__})") from error
-                self._sleep(min(2.0 ** attempt, 30.0))
-                continue
-            if last.status == 401 and attempt < REQUEST_ATTEMPTS - 1:
-                self._token = None
-                continue
-            if last.status == 200 and isinstance(last.body, dict):
-                return last.body
-            retryable = last.status == 429 or last.status in _RETRIED_STATUSES
-            if retryable and attempt < REQUEST_ATTEMPTS - 1:
-                self._sleep(min(2.0 ** attempt, 30.0))
-                continue
-            break
-        assert last is not None
+        pauses = iter(self._throttle_waits)
+        while True:
+            last: Response | None = None
+            for attempt in range(REQUEST_ATTEMPTS):
+                headers = {"Authorization": f"Bearer {self._bearer()}",
+                           "Content-Type": content_type, "Content-Length": str(len(data))}
+                try:
+                    last = self._transport("POST", url, headers, data, WRITE_TIMEOUT_SECONDS)
+                except _UNANSWERED as error:
+                    if attempt == REQUEST_ATTEMPTS - 1:
+                        raise GcpError(f"Google gave no answer to the upload of {name} "
+                                       f"({type(error).__name__})") from error
+                    self._sleep(min(2.0 ** attempt, 30.0))
+                    continue
+                if last.status == 401 and attempt < REQUEST_ATTEMPTS - 1:
+                    self._token = None
+                    continue
+                if last.status == 200 and isinstance(last.body, dict):
+                    return last.body
+                retryable = last.status == 429 or last.status in _RETRIED_STATUSES
+                if retryable and attempt < REQUEST_ATTEMPTS - 1:
+                    self._sleep(min(2.0 ** attempt, 30.0))
+                    continue
+                break
+            assert last is not None
+            if last.status != 429 or not self._throttle_pause(pauses, last, "POST", url):
+                break
         code, message = _error_of(last.body)
         raise GcpError(f"object {name} was not uploaded: {code or last.status}: {message}",
                        status=last.status, code=code)

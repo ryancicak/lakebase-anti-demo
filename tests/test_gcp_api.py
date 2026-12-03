@@ -19,6 +19,7 @@ from server.gcp_api import (
     ALLOYDB,
     COMPUTE,
     OPERATION_QUEUE_RETRY_SECONDS,
+    THROTTLE_PAUSE_CEILING_SECONDS,
     TOKEN_EXPIRY_MARGIN_SECONDS,
     TOKEN_REUSE_SECONDS,
     AccessToken,
@@ -142,6 +143,119 @@ def test_throttling_is_retried_after_its_retry_after() -> None:
                     sleep=slept.append)
     assert api.get_cluster(REGION, "a") is None
     assert slept == [3.0]
+
+
+def throttled(retry_after: str | None = None) -> Response:
+    """Google's answer to a call over a quota, with its Retry-After when it gives one."""
+
+    return Response(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                    "message": "Quota exceeded for quota metric 'Read requests'"}},
+                    {"Retry-After": retry_after} if retry_after else {})
+
+
+#: The pauses of one call's own retries, between its five sends: 1, 2, 4 and 8 s.
+OWN_RETRIES = [1.0, 2.0, 4.0, 8.0]
+
+
+def patient(script: list[tuple[str, str, Response | Exception]], waits: tuple[float, ...]
+            ) -> tuple[GcpClient, ScriptedTransport, list[float], list[str]]:
+    """A client with throttle patience, as the installer's has, its pauses and WAIT lines kept."""
+
+    transport = ScriptedTransport(script)
+    slept: list[float] = []
+    lines: list[str] = []
+    api = GcpClient(PROJECT, token_source=lambda: AccessToken("tok"), transport=transport,
+                    sleep=slept.append, throttle_waits=waits, report=lines.append)
+    return api, transport, slept, lines
+
+
+def test_a_client_answers_a_throttle_once_its_own_retries_are_spent_by_default() -> None:
+    # The deployed App's clients: five sends, four short pauses, then the 429 as it stands, as
+    # before any client could wait longer. Inside a timed bout a longer wait would be measured.
+    transport = ScriptedTransport([("GET", "/clusters/a", throttled())] * 5)
+    slept: list[float] = []
+    api = GcpClient(PROJECT, token_source=lambda: AccessToken("tok"), transport=transport,
+                    sleep=slept.append)
+    assert api.throttle_waits == ()
+    with pytest.raises(GcpError) as refused:
+        api.get_cluster(REGION, "a")
+    assert refused.value.status == 429 and refused.value.code == "RESOURCE_EXHAUSTED"
+    assert slept == OWN_RETRIES and len(transport.calls) == 5 and transport.script == []
+
+
+def test_a_patient_client_waits_a_throttle_out_saying_so_and_honoring_retry_after() -> None:
+    # The installer's clients: once the call's own retries are spent, a pause of each of its
+    # throttle waits, a WAIT line each, and the call's retries again. Google's Retry-After counts
+    # where it asks for longer than the pause.
+    api, transport, slept, lines = patient([
+        *[("GET", "/clusters/a", throttled())] * 4,
+        ("GET", "/clusters/a", throttled(retry_after="75")),
+        ("GET", "/clusters/a", throttled()),
+        ("GET", "/clusters/a", ok({"name": "a"})),
+    ], (30.0, 60.0))
+    assert api.get_cluster(REGION, "a") == {"name": "a"}
+    assert slept == [*OWN_RETRIES, 75.0, 1.0] and transport.script == []
+    assert lines == ["WAIT  75s for Google, then the GET to alloydb.googleapis.com again: Google "
+                     "throttled it (HTTP 429)"]
+    # A Retry-After past the ceiling is held to it.
+    api, _, slept, _ = patient([*[("GET", "/clusters/a", throttled(retry_after="86400"))] * 5,
+                                ("GET", "/clusters/a", ok({"name": "a"}))], (30.0,))
+    assert api.get_cluster(REGION, "a") == {"name": "a"}
+    assert slept == [30.0] * 4 + [THROTTLE_PAUSE_CEILING_SECONDS]
+
+
+def test_a_throttle_that_outlasts_the_patience_is_answered_and_nothing_else_is_waited_out() -> None:
+    api, transport, slept, lines = patient([("GET", "/clusters/a", throttled())] * 15,
+                                           (30.0, 60.0))
+    with pytest.raises(GcpError) as refused:
+        api.get_cluster(REGION, "a")
+    assert refused.value.status == 429 and transport.script == []
+    assert slept == [*OWN_RETRIES, 30.0, *OWN_RETRIES, 60.0, *OWN_RETRIES]
+    assert [line.split(" for ")[0] for line in lines] == ["WAIT  30s", "WAIT  60s"]
+    # The WAIT line names the API's host, never the URL's path, which carries the project.
+    assert not [line for line in lines if PROJECT in line]
+    # 429 alone: a gateway that keeps failing, or a refusal, gets the call's own retries and no
+    # more, as from any client.
+    api, transport, slept, lines = patient([("GET", "/clusters/b", Response(503, None, {}))] * 5,
+                                           (30.0, 60.0))
+    assert api.request("GET", f"{ALLOYDB}/projects/{PROJECT}/clusters/b").status == 503
+    assert slept == OWN_RETRIES and lines == [] and transport.script == []
+    api, _, slept, lines = patient([("GET", "/clusters/c", error(403, "PERMISSION_DENIED", "no"))],
+                                   (30.0, 60.0))
+    with pytest.raises(GcpError, match="PERMISSION_DENIED"):
+        api.get_cluster(REGION, "c")
+    assert slept == [] and lines == []
+
+
+def test_a_patient_clients_upload_waits_a_throttle_out_too() -> None:
+    sent: list[str] = []
+    answers = [throttled()] * 5 + [ok({"name": "runner/archive/a.tar.gz", "size": "3"})]
+
+    def transport(method: str, url: str, headers: Mapping[str, str], data: bytes | None,
+                  timeout: float) -> Response:
+        sent.append(method)
+        return answers.pop(0)
+
+    slept: list[float] = []
+    lines: list[str] = []
+    api = GcpClient(PROJECT, token_source=lambda: AccessToken("tok"), transport=transport,
+                    sleep=slept.append, throttle_waits=(30.0,), report=lines.append)
+    assert api.upload_object("example-anti-demo-bucket", "runner/archive/a.tar.gz", b"abc",
+                             content_type="application/gzip")["size"] == "3"
+    assert sent == ["POST"] * 6 and slept == [*OWN_RETRIES, 30.0]
+    assert lines == ["WAIT  30s for Google, then the POST to storage.googleapis.com again: Google "
+                     "throttled it (HTTP 429)"]
+
+
+def test_a_guest_attribute_read_is_answered_after_its_own_retries_whatever_the_patience() -> None:
+    # The reply channel polls these faster than Compute's ten a minute per VM and waits a throttle
+    # out at its own cadence (`RunnerChannel`), so the client's patience is not spent on them.
+    api, transport, slept, lines = patient(
+        [("GET", "/instances/runner-1/getGuestAttributes", throttled())] * 5, (30.0, 60.0))
+    with pytest.raises(GcpError) as refused:
+        api.guest_attributes("us-west1-b", "runner-1", "anti-demo")
+    assert refused.value.status == 429
+    assert slept == OWN_RETRIES and lines == [] and transport.script == []
 
 
 def test_a_gateway_timeout_is_sent_again_only_when_the_call_is_idempotent() -> None:

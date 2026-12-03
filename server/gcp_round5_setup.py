@@ -52,7 +52,7 @@ from . import lifecycle
 from .capacity import GCP_ROUND5_LAKEBASE_MIN_CU, LAKEBASE_MAX_CU
 from .connection_spike import ConnectionSpikeContract
 from .connection_spike_live import TRUST_BUNDLE_PATH, runner_harness_sha256
-from .gcp_api import GcpClient, GcpError
+from .gcp_api import THROTTLE_WAIT_SECONDS, GcpClient, GcpError
 from .gcp_identity import gcloud_token_source
 from .gcp_manifest import Round5GcpResources
 from .gcp_round5 import gcp_round5_config_sha256
@@ -76,12 +76,17 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def operator_gcp_client(manifest: DemoManifest) -> GcpClient:
-    """The operator's Google client for this installation's project (`gcloud auth login`)."""
+    """The operator's Google client for this installation's project (`gcloud auth login`), which
+    the shared coordination step publishes the runners' control DSNs through, during an install
+    and before `antidemo serve`. It waits a throttle out as the installer's does
+    (`gcp_lifecycle.gcp_client`)."""
 
     gcp = manifest.gcp
     if gcp is None:
         raise RunnerInstallError("Round 5 on GCP needs the gcp section sealed first")
-    return GcpClient(gcp.project_id, token_source=gcloud_token_source())
+    return GcpClient(gcp.project_id, token_source=gcloud_token_source(),
+                     throttle_waits=THROTTLE_WAIT_SECONDS,
+                     report=lambda line: print(line, flush=True))
 
 
 def round5_stale(manifest: DemoManifest) -> bool:

@@ -83,6 +83,7 @@ from .gcp_api import (
     ALLOYDB,
     BATCH_ENDED_STATES,
     OPERATION_QUEUE_RETRY_SECONDS,
+    THROTTLE_WAIT_SECONDS,
     GcpClient,
     GcpError,
     _error_of,
@@ -184,10 +185,14 @@ def uc_object_names(manifest: DemoManifest) -> dict[str, Any]:
 
 
 def gcp_client(inputs: GcpInputs, manifest: DemoManifest) -> GcpClient:
-    """The operator's Google API client: `gcloud auth login`'s token, the manifest's project."""
+    """The operator's Google API client: `gcloud auth login`'s token, the manifest's project.
+    It waits a throttle out for minutes, a WAIT line for each pause, as the installer's does
+    (`gcp_lifecycle.gcp_client`): a removal a throttle stopped would leave the rest standing."""
 
     project = manifest.gcp.project_id if manifest.gcp is not None else inputs.project_id
-    return GcpClient(project, token_source=gcloud_token_source())
+    return GcpClient(project, token_source=gcloud_token_source(),
+                     throttle_waits=THROTTLE_WAIT_SECONDS,
+                     report=lambda line: print(line, flush=True))
 
 
 def _short(name: str) -> str:

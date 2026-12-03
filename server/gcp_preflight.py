@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import lifecycle
-from .gcp_api import SERVICE_USAGE, GcpClient, GcpError
+from .gcp_api import _UNANSWERED, SERVICE_USAGE, THROTTLE_WAIT_SECONDS, GcpClient, GcpError
 from .gcp_lifecycle import SUPPORTED_REGIONS, GcpSetupError
 from .gcp_manifest import LABEL_KEY_PATTERN, LABEL_VALUE_PATTERN, OWN_LABELS
 from .targets import TargetConfigurationError, lakebase_region_from_host
@@ -129,6 +129,14 @@ CDF_PROBE_PARENT = ("projects/anti-demo-preflight/branches/production/databases/
 CDF_WAIT_BOUND_SECONDS = 2 * 3600.0
 CDF_POLL_SECONDS = 30.0
 API_ENABLE_BOUND_SECONDS = 300.0
+#: The pauses the preflight waits out a project read that Google answered with a server error or
+#: did not answer at all, a WAIT line each: the pauses the installer's client waits a throttle out
+#: with (`gcp_api.THROTTLE_WAIT_SECONDS`), which it does itself before a 429 reaches here.
+PROJECT_READ_WAIT_SECONDS = THROTTLE_WAIT_SECONDS
+#: What a project read Google throttled or did not answer says once its waits are spent, in place
+#: of "not ACTIVE": the read failed, not the project, and the preflight builds nothing.
+PROJECT_NOT_FAULTED = "nothing is wrong with the project as far as is known"
+PROJECT_READ_REMEDY = "Nothing was built. Run the same command again in a few minutes."
 
 
 @dataclass(frozen=True)
@@ -403,18 +411,59 @@ def check_application_default_credentials(
                    "Run 'gcloud auth application-default login' as the same operator.")
 
 
-def check_project_active(client: GcpClient) -> Finding:
-    response = client.request("GET", f"{CLOUD_RESOURCE_MANAGER}/projects/{client.project}")
-    body = response.body if isinstance(response.body, Mapping) else {}
-    state = str(body.get("lifecycleState") or "")
-    if response.status == 200 and state == "ACTIVE":
-        return Finding("project", True, "the project is ACTIVE")
-    if response.status in (403, 404):
-        return Finding("project", False, f"the project is unreadable ({response.status})",
-                       "Set GCP_PROJECT to a project this operator can read, or ask for Viewer "
-                       "on it.")
-    return Finding("project", False, f"the project is {state or response.status}, not ACTIVE",
-                   "Install into an ACTIVE project.")
+def check_project_active(
+    client: GcpClient,
+    *,
+    waits: Iterable[float] = PROJECT_READ_WAIT_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    echo: Callable[[str], None] = lambda line: print(line, flush=True),
+) -> Finding:
+    """Whether the project is ACTIVE, as Cloud Resource Manager reads it.
+
+    A read Google answered with a server error (5xx), or did not answer at all, says nothing about
+    the project: it is waited out, a pause of each of `waits` with a WAIT line each, and asked
+    again. A throttle (429) is the client's to wait out, and the installer's waits one out for
+    minutes, saying so (`gcp_api.THROTTLE_WAIT_SECONDS`). Any of the three that outlasts its waits
+    fails the check as what it is, never as a project that is not ACTIVE: a fresh install's
+    preflight called a throttled read "the project is 429, not ACTIVE" (2026-12-03).
+    """
+
+    pauses = iter(waits)
+    while True:
+        try:
+            response = client.request("GET", f"{CLOUD_RESOURCE_MANAGER}/projects/{client.project}")
+        except GcpError as error:
+            if not isinstance(error.__cause__, _UNANSWERED):
+                raise  # not Google's silence: gcloud's sign-in, say
+            cause = type(error.__cause__).__name__
+            waited_for, reason = "the network", f"Google gave no answer ({cause})"
+            failure = f"Google gave no answer to the project read ({cause}) however often asked"
+        else:
+            body = response.body if isinstance(response.body, Mapping) else {}
+            state = str(body.get("lifecycleState") or "")
+            if response.status == 200 and state == "ACTIVE":
+                return Finding("project", True, "the project is ACTIVE")
+            if response.status in (403, 404):
+                return Finding("project", False, f"the project is unreadable ({response.status})",
+                               "Set GCP_PROJECT to a project this operator can read, or ask for "
+                               "Viewer on it.")
+            if response.status == 429:
+                return Finding("project", False, "Google throttled the project read (HTTP 429) "
+                               f"and kept throttling it; {PROJECT_NOT_FAULTED}",
+                               PROJECT_READ_REMEDY)
+            if response.status < 500:
+                return Finding("project", False,
+                               f"the project is {state or response.status}, not ACTIVE",
+                               "Install into an ACTIVE project.")
+            waited_for, reason = "Google", f"Google answered HTTP {response.status}"
+            failure = (f"Google answered the project read with HTTP {response.status} however "
+                       "often asked")
+        pause = next(pauses, None)
+        if pause is None:
+            return Finding("project", False, f"{failure}; {PROJECT_NOT_FAULTED}",
+                           PROJECT_READ_REMEDY)
+        echo(f"WAIT  {pause:.0f}s for {waited_for}, then the project read again: {reason}")
+        sleep(pause)
 
 
 def check_apis(
