@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ from server.gcp_round5_runner import (
     agent_unit_text,
     archive_object_name,
     configure_runner,
+    failure_said,
     flat_key,
     gcp_asset_sha256s,
     gcp_runner_sha256,
@@ -337,7 +339,8 @@ def test_the_installer_and_the_runner_build_the_same_guest_attribute_keys() -> N
     for name in ("GUEST_KEY", "GUEST_KEY_PART"):
         assert getattr(installer, name).pattern == getattr(gcp_io, name).pattern, name
     for name in ("GUEST_KEY_SEPARATOR", "GUEST_NAMESPACE", "REQUEST_KEY", "WATCHER_READY_KEY",
-                 "WATCHER_GCP_KEY", "REPLY_CHUNK", "REPLY_COUNT", "REPLY_ERROR", "REPLY_STATUS"):
+                 "WATCHER_GCP_KEY", "REPLY_CHUNK", "REPLY_COUNT", "REPLY_ERROR", "REPLY_STATUS",
+                 "REPLY_CHUNK_CHARS", "REPLY_MAX_CHUNKS"):
         assert getattr(installer, name) == getattr(gcp_io, name), name
     assert (installer.WATCHER_READY_KEY, installer.WATCHER_GCP_KEY) == (
         "watcher__ready", "watcher__gcp")
@@ -386,8 +389,9 @@ def test_a_reply_too_large_for_guest_attributes_is_refused_whole_on_both_ends() 
 
 #: curl, as the startup script calls it: the metadata server's answer for the install nonce, and
 #: every other attribute refused, which ends the script at its first stage before it touches the
-#: machine. Each guest-attribute write is recorded; a key with a slash is refused as the metadata
-#: server refuses it (400, so curl -f exits 22).
+#: machine; unless the test serves the install's metadata (`run_startup_script`'s `metadata`).
+#: Each guest-attribute write is recorded; a key with a slash is refused as the metadata server
+#: refuses it (400, so curl -f exits 22). Anything else, the VM's token above all, is refused.
 FAKE_CURL = r"""#!/bin/sh
 method=GET
 data=
@@ -403,6 +407,10 @@ while [ "$#" -gt 0 ]; do
 done
 case "$url" in
   */instance/attributes/anti-demo-install-nonce) printf '%s' "$FAKE_NONCE" ;;
+  */instance/attributes/*)
+    key=${url##*/}
+    [ -n "${FAKE_METADATA:-}" ] && [ -f "$FAKE_METADATA/$key" ] || exit 22
+    cat "$FAKE_METADATA/$key" ;;
   */instance/guest-attributes/*)
     path=${url#*/instance/guest-attributes/}
     printf '%s %s\n' "$method" "$path" >> "$FAKE_GUEST/requests"
@@ -415,29 +423,45 @@ esac
 
 
 def run_startup_script(tmp_path: Path, script: str, nonce: str, *,
-                       publisher: str | None = None) -> tuple[list[str], dict[str, str]]:
+                       publisher: str | None = None, metadata: Mapping[str, str] | None = None,
+                       fakes: Mapping[str, str] | None = None,
+                       environment: Mapping[str, str] | None = None,
+                       shell: str | None = None) -> tuple[list[str], dict[str, str]]:
     """`script` under sh with `FAKE_CURL`: the guest-attribute writes it made, and what they left.
     `publisher` stands in for the venv's python (the script's `--publish-reply`); without one,
-    the script answers through its own fallback writer."""
+    the script answers through its own fallback writer. `metadata` is what the metadata server
+    serves beside the nonce, `fakes` more commands by name (`PACKAGES_FAKES`), and `environment`
+    their settings. The script's install root, log and job root are the test's own folders."""
 
     bin_dir, guest, root = tmp_path / "bin", tmp_path / "guest", tmp_path / "round5"
-    bin_dir.mkdir(parents=True)
-    guest.mkdir()
-    (bin_dir / "curl").write_text(FAKE_CURL, encoding="utf-8")
-    (bin_dir / "curl").chmod(0o755)
+    state, served = tmp_path / "state", tmp_path / "metadata"
+    for folder in (bin_dir, guest, state, served):
+        folder.mkdir(parents=True, exist_ok=True)
+    (state / "now").write_text(f"{START}\n", encoding="utf-8")
+    for name, text in {"curl": FAKE_CURL, **(fakes or {})}.items():
+        (bin_dir / name).write_text(text, encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    for key, value in (metadata or {}).items():
+        (served / key).write_text(value, encoding="utf-8")
     if publisher is not None:
         (root / "venv" / "bin").mkdir(parents=True)
         (root / "venv" / "bin" / "python3.12").write_text(publisher, encoding="utf-8")
         (root / "venv" / "bin" / "python3.12").chmod(0o755)
         (root / "gcp_runner.py").write_text("", encoding="utf-8")
-    assert f"ROOT={INSTALL_ROOT}\n" in script
+    for line, ours in ((f"ROOT={INSTALL_ROOT}\n", f"ROOT={root}\n"),
+                       (f"LOG={installer.INSTALL_LOG}\n", f"LOG={tmp_path / 'install.log'}\n"),
+                       (f"JOB_ROOT={installer.JOB_ROOT}\n", f"JOB_ROOT={tmp_path / 'jobs'}\n")):
+        assert line in script
+        script = script.replace(line, ours, 1)
     path = tmp_path / "startup-script"
-    path.write_text(script.replace(f"ROOT={INSTALL_ROOT}\n", f"ROOT={root}\n", 1),
-                    encoding="utf-8")
+    path.write_text(script, encoding="utf-8")
     environment = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-                   "FAKE_NONCE": nonce, "FAKE_GUEST": str(guest), "TMPDIR": str(tmp_path)}
-    completed = subprocess.run([shutil.which("sh") or "/bin/sh", str(path)], env=environment,
-                               capture_output=True, text=True, timeout=60, check=False)
+                   "FAKE_NONCE": nonce, "FAKE_GUEST": str(guest), "FAKE_STATE": str(state),
+                   "FAKE_METADATA": str(served) if metadata else "", "TMPDIR": str(tmp_path),
+                   **(environment or {})}
+    completed = subprocess.run([shell or shutil.which("sh") or "/bin/sh", str(path)],
+                               env=environment, capture_output=True, text=True, timeout=60,
+                               check=False)
     assert (guest / "requests").exists(), completed.stderr
     attributes = {entry.name.removeprefix("key-"): entry.read_text(encoding="utf-8")
                   for entry in guest.iterdir() if entry.name.startswith("key-")}
@@ -449,14 +473,21 @@ def test_the_startup_scripts_own_answer_reaches_the_installer_in_one_segment_key
         tmp_path: Path) -> None:
     requests, attributes = run_startup_script(tmp_path / "fallback", startup_script(),
                                               "0a1b2c3d4e5f")
+    # Before the venv exists the shell answers alone, its output's chunks too, in the runner's own
+    # writer's encoding (gcp_io.encode_reply: gzip, base64, chunks), which the installer reads.
     assert requests == ["PUT anti-demo/install-0a1b2c3d4e5f__err",
+                        "PUT anti-demo/install-0a1b2c3d4e5f__o__0",
                         "PUT anti-demo/install-0a1b2c3d4e5f__n",
                         "PUT anti-demo/install-0a1b2c3d4e5f__status"]
+    chunk = attributes.pop("install-0a1b2c3d4e5f__o__0")
     assert attributes == {"install-0a1b2c3d4e5f__err": "ANTI_DEMO_STAGE=inputs",
-                          "install-0a1b2c3d4e5f__n": "0",
+                          "install-0a1b2c3d4e5f__n": "1",
                           "install-0a1b2c3d4e5f__status": "done:22"}
+    assert gcp_io.decode_reply([chunk]) == "ANTI_DEMO_EXIT=22\n"
+    attributes["install-0a1b2c3d4e5f__o__0"] = chunk
     reply = channel(Api(attributes)).reply(VM, "install-0a1b2c3d4e5f", bound_seconds=1)
-    assert (reply.status, reply.stdout, reply.stderr) == (22, "", "ANTI_DEMO_STAGE=inputs")
+    assert (reply.status, reply.stdout, reply.stderr) == (
+        22, "ANTI_DEMO_EXIT=22\n", "ANTI_DEMO_STAGE=inputs")
     # The venv's python could not publish (a runner file from before this install, say): the
     # script still answers, and says at which stage it stopped.
     requests, attributes = run_startup_script(tmp_path / "refused", startup_script(),
@@ -467,6 +498,252 @@ def test_the_startup_scripts_own_answer_reaches_the_installer_in_one_segment_key
                           "install-0a1b2c3d4e5f__status": "publish_failed:22"}
     with pytest.raises(RunnerInstallError, match="with 'publish_failed:22' at stage inputs"):
         channel(Api(attributes)).reply(VM, "install-0a1b2c3d4e5f", bound_seconds=1)
+
+
+# --- The packages stage, run under sh -------------------------------------------------------------
+
+#: The fake clock's start, in epoch seconds (`date +%s`), which `sleep` and `apt-get` move on.
+START = 1_000
+NONCE = "0a1b2c3d4e5f"
+#: What the metadata server holds for an install: what the installer writes (`configure_runner`).
+INSTALL_METADATA = {
+    METADATA_KEYS["object"]: "runner/archive/round5-runner-test.tar.gz",
+    METADATA_KEYS["sha256"]: "c" * 64, METADATA_KEYS["bucket"]: "lad-test-bucket",
+    METADATA_KEYS["lane"]: "competitor", METADATA_KEYS["keep_trust"]: "",
+    METADATA_KEYS["agent_unit"]: "W1VuaXRd", METADATA_KEYS["watcher_unit"]: "W1VuaXRd",
+}
+#: apt-get as the packages stage calls it: each call is recorded with its verb and its lock
+#: timeout. A verb fails as many times as FAKE_APT_FAIL_<VERB> says (exit 100, with apt's words
+#: for a lock a boot-time job holds, or $FAKE_STATE/apt-says), each failure taking FAKE_APT_SECONDS
+#: of the fake clock, at most its lock timeout; then it succeeds, and a successful install makes
+#: ensurepip importable.
+FAKE_APT_GET = r"""#!/bin/sh
+lock=
+for word; do
+  case "$word" in DPkg::Lock::Timeout=*) lock=${word#*=} ;; esac
+done
+case " $* " in
+  *" update "*) verb=update; fails=${FAKE_APT_FAIL_UPDATE:-0} ;;
+  *" install python3.12-venv "*) verb=install; fails=${FAKE_APT_FAIL_INSTALL:-0} ;;
+  *) echo "unexpected: apt-get $*" >&2; exit 64 ;;
+esac
+echo "$verb lock=$lock" >> "$FAKE_STATE/apt-calls"
+count=$(( $(cat "$FAKE_STATE/apt-$verb" 2>/dev/null || echo 0) + 1 ))
+echo "$count" > "$FAKE_STATE/apt-$verb"
+if [ "$count" -le "$fails" ]; then
+  took=${FAKE_APT_SECONDS:-0}
+  [ "$took" -le "$lock" ] || took=$lock
+  echo $(( $(cat "$FAKE_STATE/now") + took )) > "$FAKE_STATE/now"
+  if [ -f "$FAKE_STATE/apt-says" ]; then cat "$FAKE_STATE/apt-says" >&2; else
+    held="It is held by process 4242 (packagekitd)"
+    echo "E: Could not get lock /var/lib/apt/lists/lock. $held" >&2
+    echo "E: Unable to lock directory /var/lib/apt/lists/" >&2
+  fi
+  exit 100
+fi
+[ "$verb" != install ] || : > "$FAKE_STATE/ensurepip"
+"""
+#: The commands the startup script runs on its way through the packages stage, none of them
+#: touching this machine: systemctl knows no unit, cloud-init has finished, timeout runs its
+#: command, and `date`, `sleep` and `apt-get` keep one clock in $FAKE_STATE/now, so the stage's
+#: pauses and bound are seen without being waited. python3.12 imports ensurepip once apt-get has
+#: installed python3.12-venv. python3 reads the VM's token at the download stage, which FAKE_CURL
+#: refuses, so every install here stops there at the latest, its stderr the only words it said.
+PACKAGES_FAKES = {
+    "systemctl": '#!/bin/sh\n[ "$1" != cat ]\n',
+    "cloud-init": "#!/bin/sh\nexit 0\n",
+    "timeout": '#!/bin/sh\nshift\nexec "$@"\n',
+    "date": '#!/bin/sh\ncat "$FAKE_STATE/now"\n',
+    "sleep": ('#!/bin/sh\necho "$1" >> "$FAKE_STATE/slept"\n'
+              'echo $(( $(cat "$FAKE_STATE/now") + $1 )) > "$FAKE_STATE/now"\n'),
+    "python3.12": '#!/bin/sh\n[ -e "$FAKE_STATE/ensurepip" ]\n',
+    "python3": ("#!/bin/sh\necho 'json.decoder.JSONDecodeError: Expecting value: line 1 column 1 "
+                "(char 0)' >&2\nexit 1\n"),
+    "apt-get": FAKE_APT_GET,
+}
+LOCK_HELD = ("E: Could not get lock /var/lib/apt/lists/lock. It is held by process 4242 "
+             "(packagekitd) | E: Unable to lock directory /var/lib/apt/lists/")
+#: Every POSIX shell here to run the startup script under: the VM's sh is dash (Ubuntu's), and this
+#: machine's sh may be another (macOS's is bash).
+SHELLS = sorted({path for path in (shutil.which("sh"), shutil.which("dash")) if path})
+
+
+def lines_of(tmp_path: Path, name: str) -> list[str]:
+    path = tmp_path / "state" / name
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+def answer(tmp_path: Path, environment: Mapping[str, str], shell: str | None = None, *,
+           fakes: Mapping[str, str] | None = None) -> tuple[dict[str, str], Any]:
+    """The startup script's answer through the packages stage, and the reply the installer reads."""
+
+    _, attributes = run_startup_script(tmp_path, startup_script(), NONCE,
+                                       metadata=INSTALL_METADATA,
+                                       fakes={**PACKAGES_FAKES, **(fakes or {})},
+                                       environment=environment, shell=shell)
+    return attributes, channel(Api(dict(attributes))).reply(VM, f"install-{NONCE}",
+                                                            bound_seconds=1)
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda path: Path(path).name)
+def test_a_failed_apt_get_is_made_again_after_a_pause_and_the_install_goes_on(
+        tmp_path: Path, shell: str) -> None:
+    # One runner's install failed at stage packages (2026-12-03): apt-get exited 100 while the
+    # image's own boot-time apt jobs ran, and the other runner, same image, same minute, passed.
+    # Here apt-get update fails twice so, then answers.
+    _, reply = answer(tmp_path, {"FAKE_APT_FAIL_UPDATE": "2"}, shell)
+    assert lines_of(tmp_path, "apt-calls") == [
+        "update lock=420", "update lock=420", "update lock=420", "install lock=420"]
+    assert lines_of(tmp_path, "slept") == ["20", "40"]  # a longer pause each time
+    # Past the packages stage: this install stops at the download (the token FAKE_CURL refuses),
+    # and says so in its own words, with nothing of apt's that it got past.
+    assert reply.status == 1 and reply.stderr.endswith("ANTI_DEMO_STAGE=download")
+    assert "ANTI_DEMO_FAILED=" not in reply.stdout
+    assert reply.stdout.splitlines()[-2:] == [
+        "ANTI_DEMO_TAIL=json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+        "ANTI_DEMO_EXIT=1"]
+    # Each failed attempt's words stay in the install log, as the one attempt's used to.
+    assert (tmp_path / "install.log").read_text(encoding="utf-8").count("Could not get lock") == 2
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
+@pytest.mark.parametrize(("failing", "calls", "command"), [
+    # The fifth attempt has 400 s of the stage's 600 left, the pauses having taken 200.
+    ("FAKE_APT_FAIL_UPDATE", ["update lock=420"] * 4 + ["update lock=400"], "apt-get update"),
+    # A failed install refreshes the lists again before it is made again.
+    ("FAKE_APT_FAIL_INSTALL", ["update lock=420", "install lock=420"] * 4
+     + ["update lock=400", "install lock=400"], "apt-get install python3.12-venv"),
+])
+def test_apt_get_failing_every_time_stops_the_install_with_what_apt_said(
+        tmp_path: Path, failing: str, calls: list[str], command: str) -> None:
+    def boot(vm: BootingVm) -> None:
+        _, attributes = run_startup_script(
+            tmp_path, vm.metadata["startup-script"], vm.metadata[METADATA_KEYS["nonce"]],
+            metadata=vm.metadata, fakes=PACKAGES_FAKES, environment={failing: "99"})
+        vm.attributes.update(attributes)
+
+    with pytest.raises(RunnerInstallError) as failed:
+        install(BootingVm(boot), Clock())
+    assert str(failed.value) == (
+        f"Round 5 runner {VM}'s install failed at stage packages: {command} failed on attempt 5 "
+        f"of 5 (exit 100): {LOCK_HELD}")
+    assert lines_of(tmp_path, "apt-calls") == calls
+    assert lines_of(tmp_path, "slept") == ["20", "40", "60", "80"]
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda path: Path(path).name)
+def test_the_packages_stage_never_runs_past_its_bound(tmp_path: Path, shell: str) -> None:
+    # Each failed apt-get takes 250 s of the fake clock, at most the lock timeout it was given:
+    # every command gets what is left of the stage's 600 s (at most 420), and a pause that would
+    # end past the bound is not taken, so the third attempt is the last.
+    _, reply = answer(tmp_path, {"FAKE_APT_FAIL_UPDATE": "99", "FAKE_APT_SECONDS": "250"}, shell)
+    assert lines_of(tmp_path, "apt-calls") == ["update lock=420", "update lock=330",
+                                               "update lock=40"]
+    assert lines_of(tmp_path, "slept") == ["20", "40"]
+    assert lines_of(tmp_path, "now") == [str(START + installer.APT_BOUND_SECONDS)]
+    assert reply.status == 100 and reply.stderr.endswith("ANTI_DEMO_STAGE=packages")
+    assert failure_said(reply.stdout) == (
+        "apt-get update failed on attempt 3 of 5 (exit 100), too little of the stage's 600 s "
+        f"left to try again: {LOCK_HELD}")
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
+def test_a_failed_installs_answer_stays_inside_guest_attributes_limits(tmp_path: Path) -> None:
+    # apt-get saying more than the answer carries: long lines, bytes outside printable ASCII, a
+    # control character. The answer keeps its last lines, each cut, in ASCII alone, in the
+    # runner's own chunks and their count, every key one segment and every value inside its
+    # bound; the installer's error quotes the end of it.
+    noisy = "".join(f"W: line {index} " + "x" * 400 + " é…\x07\n" for index in range(40))
+    (tmp_path / "state").mkdir(parents=True)
+    (tmp_path / "state" / "apt-says").write_text(noisy, encoding="utf-8")
+    attributes, reply = answer(tmp_path, {"FAKE_APT_FAIL_UPDATE": "99"})
+    assert all(installer.GUEST_KEY.fullmatch(key) for key in attributes)
+    chunks = [value for key, value in attributes.items() if "__o__" in key]
+    assert 0 < len(chunks) == int(attributes[f"install-{NONCE}__n"]) <= installer.REPLY_MAX_CHUNKS
+    assert all(len(chunk) <= installer.REPLY_CHUNK_CHARS for chunk in chunks)
+    assert len(attributes[f"install-{NONCE}__err"]) <= 200
+    tail = [line.removeprefix("ANTI_DEMO_TAIL=") for line in reply.stdout.splitlines()
+            if line.startswith("ANTI_DEMO_TAIL=")]
+    assert len(tail) == installer.FAILURE_TAIL_LINES
+    assert tail[-1].startswith("W: line 39 ") and tail[0].startswith("W: line 28 ")
+    assert all(len(line) <= installer.FAILURE_TAIL_CHARS and line.isascii()
+               and line.isprintable() for line in tail)
+    said = failure_said(reply.stdout)
+    assert said.startswith("apt-get update failed on attempt 5 of 5 (exit 100): ...")
+    assert len(said) <= len("apt-get update failed on attempt 5 of 5 (exit 100): ...") + (
+        installer.FAILURE_QUOTE_CHARS)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
+def test_an_answer_too_large_for_guest_attributes_carries_no_chunk_and_still_its_stage(
+        tmp_path: Path) -> None:
+    # The shell refuses to cut its answer as the runner's writer does (gcp_io.publish_reply): an
+    # output past the chunks it may send (an old unit's MainPID read as 60,000 random characters,
+    # here) is not sent at all, and the answer still names the stage it stopped at.
+    (tmp_path / "state").mkdir(parents=True)
+    (tmp_path / "state" / "main-pid").write_text(random.Random(7).randbytes(30_000).hex(),
+                                                 encoding="utf-8")
+    systemctl = '#!/bin/sh\nif [ "$1" = show ]; then cat "$FAKE_STATE/main-pid"; fi\n'
+    attributes, reply = answer(tmp_path, {"FAKE_APT_FAIL_UPDATE": "99"},
+                               fakes={"systemctl": systemctl})
+    assert not [key for key in attributes if "__o__" in key]
+    assert attributes[f"install-{NONCE}__n"] == "0"
+    assert attributes[f"install-{NONCE}__status"] == "done:100"
+    assert (reply.status, reply.stdout) == (100, "")
+    assert reply.stderr.endswith("ANTI_DEMO_STAGE=packages")
+
+
+def test_the_installers_wait_outlasts_everything_the_startup_script_bounds() -> None:
+    # A first install runs the packages stage's apt-get and all three pip attempts: the VM cannot
+    # outlast the installer's wait for its answer by its own bounds, with two minutes and more
+    # left for the boot and the steps no bound covers. The apt-get attempts and their pauses fit
+    # the stage's bound too, so the bound, not the count, is what stops a slow one.
+    script = startup_script()
+    assert 'until timeout 300 "$STAGE_ROOT/venv/bin/pip"' in script
+    assert '[ "$attempt" -lt 3 ]' in script and "sleep $((attempt * 5))" in script  # 5 + 10 s
+    bounded = (installer.CLOUD_INIT_WAIT_SECONDS + installer.APT_BOUND_SECONDS
+               + 3 * installer.PIP_ATTEMPT_SECONDS + 5 + 10 + installer.ATTESTATION_WAIT_SECONDS)
+    assert bounded == 1905 and installer.INSTALL_BOUND_SECONDS - bounded >= 120
+    pauses = installer.APT_RETRY_SECONDS * sum(range(1, installer.APT_ATTEMPTS))
+    assert pauses == 200 < installer.APT_BOUND_SECONDS
+    assert installer.APT_SECONDS <= installer.APT_BOUND_SECONDS
+
+
+@pytest.mark.parametrize(("stdout", "said"), [
+    ("OLD_PID=0\nANTI_DEMO_EXIT=22\n", ""),
+    ("ANTI_DEMO_TAIL=sha256sum: WARNING: 1 computed checksum did NOT match\nANTI_DEMO_EXIT=1\n",
+     "sha256sum: WARNING: 1 computed checksum did NOT match"),
+    ("ANTI_DEMO_FAILED=apt-get update failed on attempt 5 of 5 (exit 124)\nANTI_DEMO_EXIT=124\n",
+     "apt-get update failed on attempt 5 of 5 (exit 124)"),
+    ("ANTI_DEMO_FAILED=apt-get update failed on attempt 2 of 5 (exit 100)\n"
+     "ANTI_DEMO_TAIL=E: one\nANTI_DEMO_TAIL=  \nANTI_DEMO_TAIL=E: two\nANTI_DEMO_EXIT=100\n",
+     "apt-get update failed on attempt 2 of 5 (exit 100): E: one | E: two"),
+])
+def test_what_a_failed_install_said_is_its_failed_command_then_its_last_lines(
+        stdout: str, said: str) -> None:
+    assert failure_said(stdout) == said
+    long = "".join(f"ANTI_DEMO_TAIL={index:03d} " + "y" * 150 + "\n" for index in range(12))
+    quoted = failure_said(long)
+    assert quoted.startswith("...") and quoted.endswith("011 " + "y" * 150)
+    assert len(quoted) == 3 + installer.FAILURE_QUOTE_CHARS
+
+
+def test_the_runner_archive_goes_up_through_the_clients_own_upload() -> None:
+    # It was sent once, around the client, so a single throttled or dropped upload stopped the
+    # install; through the client it is retried as every write is, and waited out when throttled.
+    uploads: list[tuple[str, str, bytes, str]] = []
+
+    class Storage:
+        def upload_object(self, bucket: str, name: str, data: bytes, *,
+                          content_type: str) -> dict[str, Any]:
+            uploads.append((bucket, name, data, content_type))
+            return {"name": name}
+
+    name, digest = installer.ensure_archive(Storage(), bucket="lad-test-bucket",  # type: ignore[arg-type]
+                                            prefix="runner/archive",
+                                            exists=lambda *_: False)
+    assert uploads == [("lad-test-bucket", name, runner_archive(), "application/gzip")]
+    assert name == archive_object_name("runner/archive", digest)
 
 
 # --- The install, end to end over a booting VM ----------------------------------------------------

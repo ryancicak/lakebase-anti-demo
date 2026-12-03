@@ -45,7 +45,6 @@ import tarfile
 import threading
 import time
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -119,7 +118,12 @@ METADATA_KEYS = {
     "watcher_unit": "anti-demo-watcher-unit",
 }
 #: Each step's bound, from the App or the laptop.
-INSTALL_BOUND_SECONDS = 1500.0  # a reset, a first boot's apt, three bounded pip attempts
+#: The install's, from the end of the VM's reset: everything the startup script bounds on a first
+#: install, 1,905 s (the cloud-init wait 300, the packages stage's apt-get 600, three pip attempts
+#: of 300 and their 15 s of pauses, the attestation wait 90), and 195 s for the boot and the few
+#: steps no bound covers, so the VM's answer, a failure's above all, arrives inside it. It was
+#: 1,500 s, already short of one apt-get attempt's worst case before apt-get was tried again.
+INSTALL_BOUND_SECONDS = 2100.0
 RESET_OPERATION_BOUND_SECONDS = 180.0
 METADATA_OPERATION_BOUND_SECONDS = 120.0
 #: SSM's 120 s execution bound for one runner request, plus the channel's own round trip.
@@ -137,9 +141,29 @@ THROTTLED_POLL_SECONDS = 10.0
 WATCHER_ATTESTATION_BOUND_SECONDS = 60.0
 #: The same bounds on the VM, inside the startup script.
 CLOUD_INIT_WAIT_SECONDS = 300
+#: The packages stage's apt-get. Boot-time apt jobs (packagekit, update-notifier, apt-news,
+#: esm-cache) can hold apt's locks or leave its lists half fetched, and apt-get then exits 100: one
+#: of two runners installing the same image in the same minute failed so (2026-12-03). So each
+#: attempt refreshes the lists, then installs; a failed one is made again after a pause of
+#: APT_RETRY_SECONDS times its number (20, 40, 60, 80 s), up to APT_ATTEMPTS, and every command runs
+#: and waits on dpkg's lock for what is left of APT_BOUND_SECONDS, at most APT_SECONDS. A pause
+#: that would end past the bound is not taken: the stage fails then, with the last attempt's words.
 APT_SECONDS = 420
+APT_ATTEMPTS = 5
+APT_RETRY_SECONDS = 20
+APT_BOUND_SECONDS = 600
 PIP_ATTEMPT_SECONDS = 300
 ATTESTATION_WAIT_SECONDS = 90
+#: A failed install's answer carries the last lines the failed step printed: at most this many, each
+#: cut to this many characters and to printable ASCII, so the answer stays well inside what guest
+#: attributes take. The installer's error quotes their end, up to FAILURE_QUOTE_CHARS.
+FAILURE_TAIL_LINES = 12
+FAILURE_TAIL_CHARS = 200
+FAILURE_QUOTE_CHARS = 600
+#: runner/gcp_io.py's reply chunks (REPLY_CHUNK_CHARS, REPLY_MAX_CHUNKS), which the startup script
+#: writes itself before the venv exists. Mirrored, as the key grammar is; the tests pin the two.
+REPLY_CHUNK_CHARS = 240
+REPLY_MAX_CHUNKS = 96
 
 _LANE_ID = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _VM_NAME = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
@@ -161,7 +185,8 @@ LANE_RUNNERS = {"lakebase": "runner-0", "competitor": "runner-1"}
 
 
 class RunnerInstallError(RuntimeError):
-    """A runner's install, request or reply failed. The message names the VM and stage alone."""
+    """A runner's install, request or reply failed. The message names the VM and stage, and for an
+    install that failed on the VM, what its failed step printed last (`failure_said`)."""
 
 
 def secret_identifier(region: str, name: str) -> str:
@@ -396,6 +421,10 @@ LOG=@INSTALL_LOG@
 JOB_ROOT=@JOB_ROOT@
 OUT=$(mktemp)
 ERR=$(mktemp)
+# What the step that ran last printed, and which command and attempt failed, for a failed install's
+# answer (publish): the packages stage's apt-get keeps both.
+STEP_OUT=$(mktemp)
+FAILED_STEP=
 stage=bootstrap
 md() { curl -sf -H 'Metadata-Flavor: Google' "$MD/instance/attributes/$1"; }
 # One field of this install's answer: the key is one segment, <reply id>__<field> (a guest
@@ -405,6 +434,23 @@ ga() {
     "$MD/instance/guest-attributes/@GUEST_NAMESPACE@/${REPLY_ID}@KEY_SEPARATOR@$1" \
     >/dev/null 2>&1 || true
 }
+# One apt-get command of the packages stage, given what is left of the stage's bound (and no more
+# than one command's bound) to run in and to wait on dpkg's lock. Its output goes to the install
+# log and is kept in STEP_OUT; a failure names itself in FAILED_STEP.
+apt_get() {
+  left=$(( apt_until - $(date +%s) ))
+  [ "$left" -le @APT_SECONDS@ ] || left=@APT_SECONDS@
+  [ "$left" -ge 1 ] || left=1
+  if env DEBIAN_FRONTEND=noninteractive timeout "$left" apt-get -o DPkg::Lock::Timeout="$left" \
+      -y -qq $* >"$STEP_OUT" 2>&1; then
+    code=0
+  else
+    code=$?
+    FAILED_STEP="apt-get $* failed on attempt $attempt of @APT_ATTEMPTS@ (exit $code)"
+  fi
+  cat "$STEP_OUT" >>"$LOG"
+  return "$code"
+}
 NONCE=$(md @KEY_NONCE@ 2>/dev/null || true)
 if [ -z "$NONCE" ]; then
   exit 0  # created, not yet installed: the installer writes the metadata, then resets
@@ -412,7 +458,16 @@ fi
 REPLY_ID="install-$NONCE"
 publish() {
   status=$?
-  if [ "$status" -ne 0 ]; then echo "ANTI_DEMO_STAGE=$stage" >>"$ERR"; fi
+  if [ "$status" -ne 0 ]; then
+    # What the failed step printed last, for the installer's error: an apt-get command's own
+    # output and which attempt it was, or else the stage's stderr. Printable ASCII alone, and a
+    # bounded number of bounded lines, so the answer stays small.
+    if [ -n "$FAILED_STEP" ]; then echo "ANTI_DEMO_FAILED=$FAILED_STEP" >>"$OUT"; fi
+    if [ -s "$STEP_OUT" ]; then said=$STEP_OUT; else said=$ERR; fi
+    tr -cd '\11\12\40-\176' <"$said" | sed '/^[[:space:]]*$/d' | tail -n @TAIL_LINES@ \
+      | cut -c 1-@TAIL_CHARS@ | sed 's/^/ANTI_DEMO_TAIL=/' >>"$OUT"
+    echo "ANTI_DEMO_STAGE=$stage" >>"$ERR"
+  fi
   echo "ANTI_DEMO_EXIT=$status" >>"$OUT"
   if [ -x "$ROOT/venv/bin/python3.12" ] && [ -f "$ROOT/gcp_runner.py" ]; then
     "$ROOT/venv/bin/python3.12" -I "$ROOT/gcp_runner.py" --publish-reply \
@@ -421,11 +476,22 @@ publish() {
       ga @REPLY_STATUS@ "publish_failed:$status"
     }
   else
+    # No venv yet, so the answer is the shell's, in runner/gcp_io.py's encoding: the output
+    # gzipped, in base64, cut into its chunks; and no chunk at all past the most that writer
+    # sends, as it refuses a reply it would have to cut.
     ga @REPLY_ERROR@ "$(tail -c 200 "$ERR")"
-    ga @REPLY_COUNT@ 0
+    blob=$(gzip -cn "$OUT" | base64 | tr -d '\n')
+    count=0
+    if [ "${#blob}" -le @REPLY_MAX_CHARS@ ]; then
+      for chunk in $(printf '%s' "$blob" | fold -w @REPLY_CHUNK_CHARS@); do
+        ga "@REPLY_CHUNK@@KEY_SEPARATOR@$count" "$chunk"
+        count=$((count + 1))
+      done
+    fi
+    ga @REPLY_COUNT@ "$count"
     ga @REPLY_STATUS@ "done:$status"
   fi
-  rm -f "$OUT" "$ERR"
+  rm -f "$OUT" "$ERR" "$STEP_OUT"
 }
 trap publish EXIT
 exec >>"$OUT" 2>>"$ERR"
@@ -458,10 +524,24 @@ systemctl stop "$WATCHER" >/dev/null 2>&1 || true
 rm -f "$ATTESTATION" "$GCP_ATTESTATION"
 stage=packages
 timeout @CLOUD_INIT_WAIT@ cloud-init status --wait >/dev/null 2>&1 || true
-APT="timeout @APT_SECONDS@ apt-get -o DPkg::Lock::Timeout=@APT_SECONDS@"
 if ! python3.12 -c 'import ensurepip' >/dev/null 2>&1; then
-  env DEBIAN_FRONTEND=noninteractive $APT -qq update >>"$LOG" 2>&1
-  env DEBIAN_FRONTEND=noninteractive $APT -y -qq install python3.12-venv >>"$LOG" 2>&1
+  # Boot-time apt jobs can hold apt's locks or leave its lists half fetched, and apt-get then
+  # exits 100. So a failed attempt is made again, after a longer pause each time, inside the
+  # stage's bound; each attempt refreshes the lists before it installs.
+  apt_until=$(( $(date +%s) + @APT_BOUND@ ))
+  attempt=1
+  until apt_get update && apt_get install python3.12-venv; do
+    pause=$(( attempt * @APT_RETRY@ ))
+    [ "$attempt" -lt @APT_ATTEMPTS@ ] || exit "$code"
+    if [ $(( $(date +%s) + pause )) -ge "$apt_until" ]; then
+      FAILED_STEP="$FAILED_STEP, too little of the stage's @APT_BOUND@ s left to try again"
+      exit "$code"
+    fi
+    sleep "$pause"
+    attempt=$((attempt + 1))
+  done
+  : >"$STEP_OUT"
+  FAILED_STEP=
 fi
 python3.12 -c 'import ensurepip'
 stage=updates
@@ -596,6 +676,14 @@ def startup_script() -> str:
         "@KEY_WATCHER_UNIT@": METADATA_KEYS["watcher_unit"],
         "@CLOUD_INIT_WAIT@": str(CLOUD_INIT_WAIT_SECONDS),
         "@APT_SECONDS@": str(APT_SECONDS),
+        "@APT_ATTEMPTS@": str(APT_ATTEMPTS),
+        "@APT_RETRY@": str(APT_RETRY_SECONDS),
+        "@APT_BOUND@": str(APT_BOUND_SECONDS),
+        "@TAIL_LINES@": str(FAILURE_TAIL_LINES),
+        "@TAIL_CHARS@": str(FAILURE_TAIL_CHARS),
+        "@REPLY_CHUNK@": REPLY_CHUNK,
+        "@REPLY_CHUNK_CHARS@": str(REPLY_CHUNK_CHARS),
+        "@REPLY_MAX_CHARS@": str(REPLY_CHUNK_CHARS * REPLY_MAX_CHUNKS),
         "@PIP_ATTEMPT@": str(PIP_ATTEMPT_SECONDS),
         "@ATTESTATION_WAIT@": str(ATTESTATION_WAIT_SECONDS),
         "@INSTALLED_FILES@": " ".join(installed_files()),
@@ -853,17 +941,11 @@ def _object_exists(api: GcpClient, bucket: str, name: str) -> bool:
 
 
 def _upload_object(api: GcpClient, bucket: str, name: str, data: bytes) -> None:
-    """One media upload to the bucket (a private helper: the client sends JSON bodies alone)."""
+    """The archive's media upload, through the client's own (`GcpClient.upload_object`): retried
+    as its writes are, a throttle waited out as the installer's client waits one out. It was sent
+    once here, around the client, so one throttled or dropped upload stopped the install."""
 
-    url = (f"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o"
-           f"?uploadType=media&name={urllib.parse.quote(name, safe='')}")
-    request = urllib.request.Request(
-        url, data=data, method="POST",
-        headers={"Authorization": f"Bearer {api._bearer()}",  # noqa: SLF001
-                 "Content-Type": "application/gzip"})
-    with urllib.request.urlopen(request, timeout=300) as response:
-        if response.status not in (200, 201):
-            raise RunnerInstallError(f"the runner archive upload answered HTTP {response.status}")
+    api.upload_object(bucket, name, data, content_type="application/gzip")
 
 
 def ensure_archive(api: GcpClient, *, bucket: str, prefix: str,
@@ -877,6 +959,21 @@ def ensure_archive(api: GcpClient, *, bucket: str, prefix: str,
     if not exists(api, bucket, name):
         upload(api, bucket, name, archive)
     return name, digest
+
+
+def failure_said(stdout: str) -> str:
+    """What a failed install's step printed last, from its answer (the startup script's `publish`):
+    the command and attempt that failed, then the step's last lines joined by " | ", kept to their
+    last FAILURE_QUOTE_CHARS, where apt's own error is. Empty when the answer carries neither."""
+
+    lines = stdout.splitlines()
+    failed = [line.removeprefix("ANTI_DEMO_FAILED=") for line in lines
+              if line.startswith("ANTI_DEMO_FAILED=")]
+    tail = " | ".join(text for line in lines if line.startswith("ANTI_DEMO_TAIL=")
+                      if (text := line.removeprefix("ANTI_DEMO_TAIL=").strip()))
+    if len(tail) > FAILURE_QUOTE_CHARS:
+        tail = "..." + tail[-FAILURE_QUOTE_CHARS:]
+    return ": ".join(part for part in (failed[-1] if failed else "", tail) if part)
 
 
 def _checked_install(stdout: str, vm_name: str, expected_harness_sha256: str) -> tuple[str, bool]:
@@ -955,7 +1052,9 @@ def configure_runner(
     if reply.status != 0 or values.get("ANTI_DEMO_EXIT") != "0":
         stages = re.findall(r"ANTI_DEMO_STAGE=([a-z_]{1,32})", reply.stderr)
         stage = f" at stage {stages[-1]}" if stages else ""
-        raise RunnerInstallError(f"Round 5 runner {vm}'s install failed{stage}")
+        said = failure_said(reply.stdout)
+        raise RunnerInstallError(f"Round 5 runner {vm}'s install failed{stage}"
+                                 + (f": {said}" if said else ""))
     trust, kept = _checked_install(reply.stdout, vm, expected_harness_sha256)
     pid = values.get("NEW_PID", "")
     process_boot = values.get("NEW_PROCESS_BOOT", "")
@@ -1042,6 +1141,7 @@ __all__ = [
     "configure_runner",
     "configure_runners",
     "ensure_archive",
+    "failure_said",
     "flat_key",
     "gcp_asset_sha256s",
     "gcp_runner_sha256",
