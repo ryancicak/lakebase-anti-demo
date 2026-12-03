@@ -7412,6 +7412,55 @@ def _sql_string(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+#: The reader features Round 4's source must not carry on AWS. Round 4's AWS Glue writers read the
+#: table's own files with Glue's open-source Delta Lake 3.3.0, which refuses a table with
+#: catalog-managed commits (`DELTA_UNSUPPORTED_FEATURES_FOR_READ`), and this metastore makes every
+#: new MANAGED table that way. The other reader features a new table carries (`v2Checkpoint`,
+#: `vacuumProtocolCheck`, `deletionVectors`) are ones Glue reads, so they're left alone, unlike on
+#: Azure and GCP. Dropped before anything syncs from the table
+#: (`_make_round4_source_readable_by_glue`); it stays MANAGED, and writes don't add it back.
+GLUE_UNREADABLE_FEATURES = ("catalogManaged",)
+
+
+def _make_round4_source_readable_by_glue(
+    profile: str, warehouse_id: str, table: str
+) -> tuple[str, ...]:
+    """Drop each reader feature AWS Glue's Delta reader can't read from Round 4's source, Azure's
+    `azure_lanes_setup.make_source_readable` for the AWS lane's reader.
+
+    Returns the features it dropped; none, once the table is readable, and then it has cost one
+    read and changed nothing. A feature still there after its drop is refused: Round 4's Glue
+    proof could only fail on it.
+    """
+
+    quoted = ".".join(f"`{part}`" for part in table.split("."))
+
+    def carried() -> tuple[str, ...]:
+        rows = _sql_rows(_sql_statement(profile, warehouse_id, f"SHOW TBLPROPERTIES {quoted}"))
+        present = {str(row.get("key") or "") for row in rows}
+        return tuple(
+            feature
+            for feature in GLUE_UNREADABLE_FEATURES
+            if f"delta.feature.{feature}" in present
+        )
+
+    dropped = carried()
+    for feature in dropped:
+        print(
+            f"ALTER Round 4's source: drop {feature}, which AWS Glue's Delta reader can't read",
+            flush=True,
+        )
+        _sql_statement(profile, warehouse_id, f"ALTER TABLE {quoted} DROP FEATURE {feature}")
+    left = carried() if dropped else ()
+    if left:
+        raise RuntimeError(
+            f"Round 4's source {table} still carries the Delta reader feature(s) "
+            f"{', '.join(left)} after ALTER TABLE ... DROP FEATURE, and AWS Glue's Delta reader "
+            "can't read a table that does, so setup stops here rather than at Round 4's Glue proof"
+        )
+    return dropped
+
+
 def _prepare_round4_source_artifacts(
     manifest: DemoManifest, names: dict[str, str], warehouse_id: str
 ) -> None:
@@ -7447,6 +7496,16 @@ TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')
         f"`{names['catalog']}`.`{names['source_schema']}`.`{ROUND4_SOURCE_TABLE}` "
         "SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')",
     )
+    # Before anything syncs from the table and before its baseline MERGE, as on Azure. The Azure
+    # and GCP editions made their source readable by their own lanes before Round 4's setup
+    # (`azure_lifecycle.prepare_round4_source`, `gcp_lifecycle.prepare_round4_source`), so this
+    # is the AWS edition's alone.
+    if by_cloud(installation_cloud(manifest), aws=True, azure=False, gcp=False):
+        _make_round4_source_readable_by_glue(
+            profile,
+            warehouse_id,
+            f"{names['catalog']}.{names['source_schema']}.{ROUND4_SOURCE_TABLE}",
+        )
 
 
 def _repair_round4_baseline(
@@ -7504,7 +7563,15 @@ def _ensure_round4_source_repair_job(
     quoted_table = ".".join(f"`{part.replace('`', '``')}`" for part in table.split("."))
 
     def aws_source_table() -> tuple[str, str]:
-        return "'delta.enableChangeDataFeed' = 'true'", ""
+        # Rebuilt as the installer first made it (`_prepare_round4_source_artifacts`), a table
+        # Round 4's AWS Glue writers can read.
+        return "'delta.enableChangeDataFeed' = 'true'", (
+            "    present = {row.key for row in "
+            'spark.sql(f"SHOW TBLPROPERTIES {TABLE}").collect()}\n'
+            f"    for feature in {GLUE_UNREADABLE_FEATURES!r}:\n"
+            '        if f"delta.feature.{feature}" in present:\n'
+            '            spark.sql(f"ALTER TABLE {TABLE} DROP FEATURE {feature}")\n'
+        )
 
     def azure_source_table() -> tuple[str, str]:
         from .azure_runtime import ADF_UNREADABLE_FEATURES, ROUND4_SOURCE_PROPERTIES

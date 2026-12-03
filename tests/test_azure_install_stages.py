@@ -422,10 +422,13 @@ def test_the_repair_rebuilds_azures_source_as_data_factory_reads_it(monkeypatch)
             < source.index("INSERT INTO"))
 
 
-def test_the_repair_on_aws_rebuilds_the_source_as_it_always_has(monkeypatch) -> None:
+def test_the_repair_on_aws_rebuilds_the_source_as_glue_reads_it(monkeypatch) -> None:
+    # Its one property, as always, and none of Azure's: then only the one feature AWS Glue's
+    # Delta reader can't read is dropped (tests/test_round4_aws_source_readable.py).
     aws = SimpleNamespace(installation_id="018f6f50-7d3a-4cc1-9d5d-4d9ac8d107a1",
                           run_id="run-test", databricks=SimpleNamespace(profile="p"), round4=None)
     source = repair_notebook(monkeypatch, aws)
     assert ("TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')\"\"\")\n"
-            "    spark.sql(f\"\"\"INSERT INTO") in source
-    assert "DROP FEATURE" not in source and "checkpointPolicy" not in source
+            "    present = {row.key for row in ") in source
+    assert "    for feature in ('catalogManaged',):\n" in source
+    assert "checkpointPolicy" not in source and "vacuumProtocolCheck" not in source
