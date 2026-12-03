@@ -1948,9 +1948,11 @@ def _terraform_apply(manifest: DemoManifest, plan_path: Path) -> None:
     )
 
 
-#: The pauses before a Terraform step is asked again when the network is all that failed it:
-#: twelve and a half minutes in all, for a laptop whose DNS or Wi-Fi drops for a few minutes.
-TERRAFORM_NETWORK_RETRY_SECONDS = (30.0, 60.0, 120.0, 240.0, 300.0)
+#: The pauses before a step is asked again when the network is all that failed it: twelve and a
+#: half minutes in all, for a laptop whose DNS or Wi-Fi drops for a few minutes. A Terraform step
+#: waits them out (`_asking_again_on_network_failure`), and so does a Databricks read
+#: (`_asking_a_read_again`).
+NETWORK_RETRY_SECONDS = (30.0, 60.0, 120.0, 240.0, 300.0)
 
 
 def _asking_again_on_network_failure[T](step: Callable[[], T]) -> T:
@@ -1961,7 +1963,7 @@ def _asking_again_on_network_failure[T](step: Callable[[], T]) -> T:
     raises at once, and so does the network's after the last pause.
     """
 
-    pauses = iter(TERRAFORM_NETWORK_RETRY_SECONDS)
+    pauses = iter(NETWORK_RETRY_SECONDS)
     while True:
         try:
             return step()
@@ -3058,6 +3060,62 @@ def _databricks_json(profile: str, *arguments: str, timeout: float = 600) -> dic
     )
 
 
+class _DatabricksReadStalled(RuntimeError):
+    """A Databricks read whose command did not finish within its own `subprocess.run` timeout."""
+
+
+def _databricks_read_may_be_asked_again(failure: RuntimeError) -> bool:
+    """Whether asking a failed Databricks read again can cure it: a lost network, a command that
+    stalled, or a failure the control plane calls transient. A refusal, a bad request or a
+    missing credential cannot."""
+
+    return isinstance(failure, NetworkFailure | _DatabricksReadStalled) or (
+        _sql_statement_error_is_transient(str(failure))
+    )
+
+
+def _databricks_workspace_gone(profile: str) -> bool:
+    """Whether the workspace `profile` names is gone, on the platform's own word
+    (`databricks_workspace_liveness`). A check that cannot say so, or fails, is not a verdict."""
+
+    try:
+        state, _ = databricks_workspace_liveness(_databricks_profile_host(profile))
+    except Exception:  # not known gone, so the read may still be asked again
+        return False
+    return state == WORKSPACE_GONE
+
+
+def _asking_a_read_again[T](profile: str, read: Callable[[], T]) -> T:
+    """Make a Databricks read, and again after each pause of `NETWORK_RETRY_SECONDS`, a Terraform
+    step's, for as long as it fails for a reason asking again can cure: up to six attempts. Any
+    other failure raises at once, and the last attempt's raises as it was.
+
+    On 2026-12-03 a fresh install stopped half an hour in when this laptop lost name lookups for
+    six minutes. The first thing that cost was one read of a Lakebase role, which timed out after
+    the Databricks CLI's 60 s of inactivity, and the installer asked nothing again but a Terraform
+    step. Reads only: a write that timed out may have been applied, so it is never repeated here.
+
+    A read against a workspace that is gone raises at once, as before, because asking again cannot
+    bring it back: so a reaped installation's reads report as fast as they always did, while a
+    read through a dropped network still waits.
+    """
+
+    for pause in NETWORK_RETRY_SECONDS:
+        try:
+            return read()
+        except RuntimeError as failure:
+            if not _databricks_read_may_be_asked_again(failure) or _databricks_workspace_gone(
+                profile
+            ):
+                raise
+            print(
+                f"WAIT  {pause:.0f}s for the network, then the Databricks read again: {failure}",
+                flush=True,
+            )
+            time.sleep(pause)
+    return read()
+
+
 def _databricks_api(
     profile: str,
     method: str,
@@ -3070,19 +3128,32 @@ def _databricks_api(
     if body is not None:
         arguments.extend(["--json", json.dumps(body)])
     arguments.extend(["-p", profile, "-o", "json"])
-    return _run_json(arguments, timeout=timeout)
+    if method.lower() != "get":
+        # A write that failed may still have been applied, so it is never asked again.
+        return _run_json(arguments, timeout=timeout)
+    return _asking_a_read_again(profile, lambda: _run_json(arguments, timeout=timeout))
 
 
 def _databricks_api_optional(profile: str, path: str) -> dict[str, Any] | None:
-    result = subprocess.run(
-        ["databricks", "api", "get", path, "-p", profile, "-o", "json"],
-        cwd=PROJECT_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    if result.returncode != 0:
+    def read() -> subprocess.CompletedProcess[str] | None:
+        try:
+            result = subprocess.run(
+                ["databricks", "api", "get", path, "-p", profile, "-o", "json"],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            # Not chained: the command's own error carries its captured output, unredacted.
+            raise _DatabricksReadStalled(
+                _redact_databricks_secrets(
+                    f"A Databricks API lookup of {path} did not answer within 120s"
+                )
+            ) from None
+        if result.returncode == 0:
+            return result
         detail = f"{result.stderr}\n{result.stdout}".lower()
         if any(
             marker in detail
@@ -3096,6 +3167,10 @@ def _databricks_api_optional(profile: str, path: str) -> dict[str, Any] | None:
         ):
             return None
         raise _safe_failure(result)
+
+    result = _asking_a_read_again(profile, read)
+    if result is None:
+        return None
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
