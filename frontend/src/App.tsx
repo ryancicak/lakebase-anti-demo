@@ -9891,6 +9891,9 @@ function cooldownEvidenceClass(
   if (lane.confirmation_basis === 'observed_idle_dwell') {
     return 'observed upper bound; repeated IDLE checks'
   }
+  if (lane.confirmation_basis === 'cutoff_towel_settled_idle') {
+    return 'observed upper bound; IDLE held without a break after a towel cut off the connection'
+  }
   if (lane.confirmation_basis === 'observed_samples') {
     return 'observed upper bound; repeated zero-capacity samples'
   }

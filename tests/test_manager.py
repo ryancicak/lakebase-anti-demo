@@ -1857,7 +1857,13 @@ async def test_double_rung_bell_opens_exactly_one_run() -> None:
         await asyncio.sleep(0.005)
     assert [event.event for event in events].count("run_started") == 1
 
-    # Settle the in-flight run so the test leaves no dangling task or lease.
+    # Settle the in-flight run so the test leaves no dangling task or lease. The
+    # towel lands after `run_started`, so it cuts off both lanes' connects after the
+    # bell, and Lakebase's IDLE proves rest only once it has held without a break for
+    # the settle time. That and the poll are shortened so the release lands in the
+    # drain below.
+    manager._lakebase_cutoff_settle = 0.001
+    manager._arm_poll = 0.001
     await manager.start_towel(session_id)
     settled = await wait_for_towel(manager, session_id, "ready")
     assert settled.state == SessionState.TOWELLED

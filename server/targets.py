@@ -37,7 +37,18 @@ class TargetConfigurationError(RuntimeError):
 
 
 class TargetNotArmedError(RuntimeError):
-    pass
+    """A target is not in its sealed start state.
+
+    ``observed_state`` is the definite control-plane state it reported instead, such as
+    Lakebase's ``ACTIVE``. It is None for a refusal that carries no state: a disabled
+    endpoint, an answer with no state, and every other target's refusal. Round 1's cooldown
+    reads it to tell a wake that has shown from a read that showed nothing, so it never has
+    to parse the message.
+    """
+
+    def __init__(self, *args: object, observed_state: str | None = None) -> None:
+        super().__init__(*args)
+        self.observed_state = observed_state
 
 
 _LAKEBASE_HOST = re.compile(LAKEBASE_HOST_PATTERN, re.IGNORECASE)
@@ -308,7 +319,10 @@ class LakebaseCredentialProvider:
         if disabled:
             raise TargetNotArmedError("Lakebase is disabled, not naturally suspended at scale zero")
         if state != "IDLE":
-            raise TargetNotArmedError(f"Lakebase endpoint is {state or 'UNKNOWN'}, not IDLE")
+            raise TargetNotArmedError(
+                f"Lakebase endpoint is {state or 'UNKNOWN'}, not IDLE",
+                observed_state=state or None,
+            )
 
         # `update_time` is the endpoint resource's last-updated timestamp. The
         # provider does not document it as a state-transition timestamp, and an

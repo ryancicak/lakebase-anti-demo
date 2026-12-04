@@ -1344,6 +1344,13 @@ class CooldownWatch:
     # counted for this watch alone. The public snapshot carries only their count and
     # wall-clock upper bound; a raw monotonic value must never cross the API boundary.
     idle_observations: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Whether Lakebase has answered this watch with a definite state other than IDLE, and
+    # whether this watch has logged holding a cut-off cooldown on IDLE (see
+    # `RunManager._apply_cooldown_observation`). Like the count, they live in this process
+    # alone: a restart loses them with the record, and the cooldown lease then holds the
+    # ring until its TTL runs out.
+    lakebase_wake_seen: bool = False
+    cutoff_hold_logged: bool = False
 
 
 @dataclass
@@ -1671,6 +1678,19 @@ class RunManager:
             0.001,
             float(os.environ.get("ANTI_DEMO_LAKEBASE_IDLE_DWELL_SECONDS", "0.001")),
         )
+        # How long Lakebase must read IDLE without a break to count as at rest after a
+        # towel cut off its lane's connection, when no wake has shown. A slow start has
+        # shown on the control plane 12 to 28 s after the connect that asked for it, and a
+        # wake then keeps the endpoint ACTIVE for at least 60 s, so an unbroken minute of
+        # IDLE reads would have read it. See `_apply_cooldown_observation`.
+        self._lakebase_cutoff_settle = max(
+            0.001,
+            float(os.environ.get("ANTI_DEMO_LAKEBASE_CUTOFF_SETTLE_SECONDS", "60")),
+        )
+        # The clock Round 1's cooldown times Lakebase's IDLE reads with: the process
+        # monotonic clock, kept apart from `_clock_ns`, the measurement clock bouts are
+        # timed with, so a test can move one without freezing the other.
+        self._cooldown_clock_ns: Callable[[], int] = time.monotonic_ns
         self._lease_heartbeat = float(os.environ.get("ANTI_DEMO_LEASE_HEARTBEAT_SECONDS", "15"))
         self._active_lease_ttl = max(
             self._lease_heartbeat * 3,
@@ -14859,6 +14879,11 @@ class RunManager:
                 record.snapshot.competitor.id,
             )
             assign("checked_at", completed_at)
+            cutoff = bool(
+                target_id == "lakebase"
+                and cooldown.mode == ResetMode.RETURN_TO_IDLE
+                and self._towel_cut_off_lakebase(record)
+            )
             if isinstance(check, dict):
                 observed_state = str(check.get("state") or "").upper() or None
                 assign("observed_state", observed_state)
@@ -14912,7 +14937,7 @@ class RunManager:
                         check.get("provider_updated_at")
                     )
                     assign("provider_updated_at", provider_updated_at)
-                    now_ns = time.monotonic_ns()
+                    now_ns = self._cooldown_clock_ns()
                     previous = watch.idle_observations.get(target_id)
                     if previous is None:
                         observation_count, first_observed_ns = 1, now_ns
@@ -14935,9 +14960,32 @@ class RunManager:
                         and now_ns > first_observed_ns
                         and dwell_seconds >= self._lakebase_idle_dwell
                     )
-                    if activity_reconciled and (
-                        provider_corrobates_post_close or dwell_confirmed
-                    ):
+                    # A towel that cut off Lakebase's connection after the bell leaves a
+                    # connect that may already have asked Lakebase to wake, and a slow
+                    # start (12 to 28 s measured, under a second normally) shows on the
+                    # control plane only seconds later. A release run reopened the round
+                    # on two IDLE reads inside that gap, and the next bout timed 12.6 s,
+                    # where a wake takes about a second. So until a wake has shown, IDLE
+                    # proves rest only after it has held without a break for the settle
+                    # time; `update_time` proves nothing alone, as it can move for reasons
+                    # that are not a suspend. Once a wake has shown, the ordinary rule
+                    # judges the IDLE reads after it.
+                    cutoff_hold = bool(
+                        cutoff and activity_reconciled and not watch.lakebase_wake_seen
+                    )
+                    ordinary_confirmed = bool(
+                        activity_reconciled
+                        and not cutoff_hold
+                        and (provider_corrobates_post_close or dwell_confirmed)
+                    )
+                    cutoff_settled = bool(
+                        cutoff
+                        and activity_reconciled
+                        and observation_count >= 2
+                        and dwell_seconds >= self._lakebase_cutoff_settle
+                    )
+                    settle = f"{self._lakebase_cutoff_settle:g} s"
+                    if ordinary_confirmed or cutoff_settled:
                         # This is an observed-by upper bound. Even when the
                         # provider resource was updated after the connection
                         # closed, its `update_time` remains advisory metadata,
@@ -14951,7 +14999,9 @@ class RunManager:
                                 (completed_at - lane.started_at).total_seconds() * 1000,
                             ),
                         )
-                        if preverify_towel:
+                        if not ordinary_confirmed:
+                            basis = "cutoff_towel_settled_idle"
+                        elif preverify_towel:
                             basis = (
                                 "preverify_towel_provider_idle"
                                 if provider_corrobates_post_close
@@ -14970,7 +15020,12 @@ class RunManager:
                                 else "observed_idle_dwell"
                             )
                         assign("confirmation_basis", basis)
-                        if preverify_towel:
+                        if not ordinary_confirmed:
+                            status = (
+                                f"IDLE confirmed: it held for {settle} without a break "
+                                "after the towel cut off the connection"
+                            )
+                        elif preverify_towel:
                             status = (
                                 "IDLE confirmed after a pre-verify towel; no verified "
                                 "lane activity exists to reconcile"
@@ -14997,7 +15052,29 @@ class RunManager:
                         assign("confirmed_at", None)
                         assign("elapsed_ms", None)
                         assign("confirmation_basis", None)
-                        if not activity_proved:
+                        if cutoff_hold:
+                            # No countdown: the status changes when the evidence does,
+                            # never on a poll.
+                            status = (
+                                "IDLE observed, but the towel cut off a connection that may "
+                                "have started a wake; waiting until that wake has shown and "
+                                f"passed, or the endpoint has read IDLE for {settle} without "
+                                "a break"
+                            )
+                            if not watch.cutoff_hold_logged:
+                                watch.cutoff_hold_logged = True
+                                # `update_time` as the control plane gave it, logged to
+                                # learn from and never read to decide.
+                                logger.warning(
+                                    "round1_cutoff_idle_held session=%s settle_seconds=%g "
+                                    "update_time=%r: Lakebase read IDLE after the towel cut "
+                                    "off its connection; the round stays closed until a wake "
+                                    "shows and passes or IDLE holds for the settle time",
+                                    record.snapshot.id,
+                                    self._lakebase_cutoff_settle,
+                                    check.get("provider_updated_at"),
+                                )
+                        elif not activity_proved:
                             status = (
                                 "IDLE observed, but no verified lane transaction and "
                                 "final connection close prove post-bout activity"
@@ -15043,6 +15120,10 @@ class RunManager:
                 assign("activity", activity)
                 assign("status", status)
             elif isinstance(check, TargetNotArmedError):
+                if target_id == "lakebase" and check.observed_state is not None:
+                    # A definite state other than IDLE: any wake a cut-off connect asked
+                    # for has shown, so the ordinary rule judges the IDLE reads after it.
+                    watch.lakebase_wake_seen = True
                 watch.idle_observations.pop(target_id, None)
                 assign("observation_count", 0)
                 assign("confirmation_basis", None)
@@ -15057,6 +15138,12 @@ class RunManager:
                     assign("elapsed_ms", None)
                 assign("status", status)
             else:
+                if cutoff:
+                    # A wake keeps the endpoint ACTIVE for at least 60 s, so the only
+                    # place an unseen one can hide is a gap between reads, and a failed
+                    # read is a gap: the settle time counts from the next IDLE read.
+                    watch.idle_observations.pop(target_id, None)
+                    assign("observation_count", 0)
                 status = "Control-plane check delayed; retrying"
                 activity = LaneActivity(phase="watching", wire_call=wire_call)
                 assign("activity", activity)
@@ -15064,6 +15151,31 @@ class RunManager:
             if changed:
                 record.snapshot.updated_at = completed_at
             return changed, cooldown.model_copy(deep=True)
+
+    @staticmethod
+    def _towel_cut_off_lakebase(record: SessionRecord) -> bool:
+        """Whether a towel cut off Lakebase's connection after the bell: a cut-off cooldown.
+
+        That is a toweled bout whose runner had sent its lanes to connect, with no proof
+        that Lakebase's connection opened and closed. The bell here is
+        `run_started_monotonic_ns`. `_run` sets it under `record.lock`, only while the
+        committed run is still live, just before it sends the lanes to connect, and the
+        towel takes the same lock to set TOWELLED, so it is set exactly when a connect may
+        have reached Lakebase. The durable bell is no such mark: every Round 1 towel has
+        one, a towel that beat the runner to its start included, and that towel sent
+        nothing.
+        """
+
+        lakebase = record.snapshot.lanes["lakebase"]
+        return bool(
+            record.snapshot.state == SessionState.TOWELLED
+            and record.snapshot.towel is not None
+            and record.run_started_monotonic_ns is not None
+            and not (
+                lakebase.state == LaneState.VERIFIED
+                and lakebase.connection_closed_at is not None
+            )
+        )
 
     @staticmethod
     def _cooldown_timestamp(raw: object) -> datetime | None:

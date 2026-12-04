@@ -8366,3 +8366,58 @@ describe('a Round 1 reset the server gave up on', () => {
     )
   })
 })
+
+describe('a Round 1 return to idle after a towel cut off the connection', () => {
+  afterEach(cleanup)
+
+  it('names the evidence that confirmed Lakebase idle, beside the server’s own words', () => {
+    // A towel that cut off Lakebase's connection after the bell: IDLE proves rest only
+    // once it has held without a break for the settle time, and the server says so.
+    const startedAt = '2026-08-17T00:00:00Z'
+    const status = 'IDLE confirmed: it held for 60 s without a break after the towel cut off the connection'
+    const towelled: DemoSession = {
+      ...session('towelled'),
+      cooldown: {
+        mode: 'return_to_idle',
+        state: 'ready',
+        started_at: startedAt,
+        failure: null,
+        lanes: {
+          lakebase: {
+            id: 'lakebase', name: 'Lakebase', state: 'confirmed_zero',
+            started_at: startedAt, confirmed_at: '2026-08-17T00:01:02Z', elapsed_ms: 62_000,
+            status, observed_state: 'IDLE', observation_count: 13,
+            confirmation_basis: 'cutoff_towel_settled_idle', checked_at: '2026-08-17T00:01:02Z',
+          },
+          competitor: {
+            id: 'competitor', name: 'Aurora Serverless v2', state: 'confirmed_zero',
+            started_at: startedAt, confirmed_at: '2026-08-17T00:06:00Z', elapsed_ms: 360_000,
+            status: 'Control plane confirmed zero', confirmation_basis: 'provider_transition',
+            checked_at: '2026-08-17T00:06:10Z',
+          },
+        },
+      },
+    }
+    render(
+      <BetweenRounds
+        session={towelled}
+        competitor="Aurora Serverless v2"
+        onRingAgain={() => {}}
+        onRetryCleanup={() => {}}
+        onNextRound={() => {}}
+        onScorecard={() => {}}
+        commentaryOpen
+        onToggleCommentary={() => {}}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /more details/i }))
+    const details = screen.getByRole('dialog', { name: /how the clocks stop/i })
+    expect(details).toHaveTextContent(`Now · ${status}`)
+    expect(details).toHaveTextContent(
+      'Evidence class · observed upper bound; IDLE held without a break after a towel cut off the connection',
+    )
+    // An unmapped basis read "not recorded", which a recorded one is not.
+    expect(details).not.toHaveTextContent(/not recorded/i)
+  })
+})
