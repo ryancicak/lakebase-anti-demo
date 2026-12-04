@@ -707,6 +707,13 @@ button:focus-visible, select:focus-visible, summary:focus-visible {
 }
 .towel-call { display: flex; align-items: center; justify-content: center; gap: 1.2em; margin-top: 1em; }
 .towel-call p { margin: 0; color: #b7c2e7; font-family: ui-monospace, monospace; font-size: clamp(7px, .62vw, 12px); font-weight: 900; }
+/* An armed or running footer has no fair-start strip, so whichever of these
+   leads it has nothing above to keep a margin from; that margin would only push
+   the footer's content off center. A finished footer leads with its verdict, and
+   Round 5's arena footer, which leads with the commentator, already zeroes it. */
+.proof-footer > .towel-call:first-child,
+.proof-footer > .towel-progress:first-child,
+.proof-footer > .ringside-commentator:first-child { margin-top: 0; }
 .proof-towel { color: #081a10; border-color: var(--yellow); background: var(--yellow); }
 .proof-towel:disabled { cursor: wait; opacity: .72; }
 /* `.cleanup-abandoned` shares every rule rather than copying them. A towel and

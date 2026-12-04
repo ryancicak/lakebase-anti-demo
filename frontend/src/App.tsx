@@ -7244,7 +7244,7 @@ function scoreText(value: string): string {
   return Number.isFinite(numeric) ? numeric.toFixed(2) : value
 }
 
-function Proof({
+export function Proof({
   session,
   roundNumber,
   task,
@@ -7390,9 +7390,8 @@ function Proof({
           </div>
         ) : capabilityGap ? (
           <CapabilityNote {...capabilityCopy} />
-        ) : (
-          <div className="fairness"><span aria-hidden="true">◆</span>{fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id)}<span aria-hidden="true">◆</span></div>
-        )}
+        ) : null /* Armed or running: no fair-start strip. It crowded the
+            commentator, and the finished screen still states it under the verdict. */}
         {!uiReview && complete && capabilityGap && <CapabilityNote compact {...capabilityCopy} />}
         {/* A towel posts the terminal result immediately while auxiliary
             receipt actions remain cleanup-gated. The strip therefore keeps its

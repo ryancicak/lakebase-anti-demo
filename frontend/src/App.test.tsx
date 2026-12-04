@@ -5538,7 +5538,8 @@ describe('backstage setup', () => {
     // Before the bell the verifier is still opening its connections, and nothing is timed.
     expect(lakebaseLane).toHaveTextContent('0.00s')
     expect(awsLane).toHaveTextContent("Opening the verifier's connection before the bell")
-    expect(screen.getByText(/Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read/)).toBeInTheDocument()
+    // No fair-start strip while the bout runs; the finished screen states it under the verdict.
+    expect(screen.queryByText(/Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read/)).not.toBeInTheDocument()
 
     const source = FakeEventSource.instances.at(-1)!
     source.emit({
@@ -5869,7 +5870,8 @@ describe('backstage setup', () => {
     // Only AWS cold starts: Lakebase's feed is built in and always on.
     expect(lakebaseLane).not.toHaveTextContent(/cold start/i)
     expect(awsLane).toHaveTextContent("Reading the source's baseline before the bell")
-    expect(screen.getByText(/Lakebase: built-in change feed · AWS: DMS \+ Glue \(cold start\) · One checkout on both sources · Each clock stops at its own first exact Delta read/)).toBeInTheDocument()
+    // No fair-start strip while the bout runs; the finished screen states it under the verdict.
+    expect(screen.queryByText(/Lakebase: built-in change feed · AWS: DMS \+ Glue \(cold start\) · One checkout on both sources · Each clock stops at its own first exact Delta read/)).not.toBeInTheDocument()
 
     const source = FakeEventSource.instances.at(-1)!
     source.emit({
