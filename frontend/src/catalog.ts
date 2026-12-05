@@ -148,7 +148,7 @@ const connectionSpikeRound: RoundDefinition = {
   ],
   comparison_kind: 'measured',
   non_claims: [
-    'Lakebase dispatches its first retained pooled client immediately at the bell. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.',
+    'Lakebase dispatches its first retained pooled client at the bell. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock, because its compute suspends a minute after its last query. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.',
     'The selected AWS path performs 3 journaled timed mutations: CreateDBProxy first, exact target-group configuration, and exact target registration. Least-privilege Proxy network fixtures stand warm but the Proxy does not.',
     'The IAM service role, runner permission, and dedicated proxy credential secret or secrets are sealed install-time prerequisites outside the setup clock. RDS Proxy is the AWS managed pooling option selected for this reference path, not a universal Aurora or RDS requirement. Direct connections, an existing RDS Proxy, PgBouncer, and application pooling were not compared.',
     `Each independent lane opens exactly 10,000 authenticated retained clients, holds them for 30 seconds, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 sampled queries must succeed with no sample retries. 9,999 fails. Each lane owns a distinct physical c7i.2xlarge runner.`,

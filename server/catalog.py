@@ -335,9 +335,12 @@ ROUNDS = [
         comparison_kind=ComparisonKind.MEASURED,
         non_claims=[
             (
-                "Lakebase dispatches its first retained pooled client immediately at the "
-                "bell. Native login, ordinary roles, capacity, credentials, and endpoint "
-                "bindings are prepared automatically backstage."
+                "Lakebase dispatches its first retained pooled client at the bell. If the bell "
+                "comes 30 seconds or more after the fight card was prepared, its runner first has "
+                "Lakebase answer one query on a direct connection, on Lakebase's clock, because "
+                "its compute suspends a minute after its last query. Native login, ordinary "
+                "roles, capacity, credentials, and endpoint bindings are prepared automatically "
+                "backstage."
             ),
             (
                 "The selected AWS path performs 3 journaled timed mutations: CreateDBProxy "
@@ -519,9 +522,12 @@ AZURE_ROUNDS = [
         },
         non_claims=[
             (
-                "Lakebase dispatches its first retained pooled client immediately at the "
-                "bell. Native login, ordinary roles, capacity, credentials, and endpoint "
-                "bindings are prepared automatically backstage."
+                "Lakebase dispatches its first retained pooled client at the bell. If the bell "
+                "comes 30 seconds or more after the fight card was prepared, its runner first has "
+                "Lakebase answer one query on a direct connection, on Lakebase's clock, because "
+                "its compute suspends a minute after its last query. Native login, ordinary "
+                "roles, capacity, credentials, and endpoint bindings are prepared automatically "
+                "backstage."
             ),
             (
                 "The Azure path performs 2 timed server-parameter changes: PgBouncer on, then "

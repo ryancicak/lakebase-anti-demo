@@ -7925,7 +7925,10 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           ? 'Lakebase scheduled its retained first client at the bell. Azure switched on its built-in PgBouncer first and dispatched only once port 6432 committed a transaction.'
           : v4 ? 'Lakebase scheduled its retained first client at the bell. AWS called CreateDBProxy first and dispatched only after its exact control-plane gate.' : 'Lakebase validated its included pool. The selected AWS reference path needed nine journaled resource mutations, then drained and rebound its setup target before fan-in.',
         lakebase: v4 ? [
-          { label: 'run_lane_v3', code: 'Client 1 → pooled transaction → retain → fan in clients 2–10,000' },
+          // Google's runner switches the wait off: its App holds the endpoint awake from the arm.
+          alloydbFive
+            ? { label: 'run_lane_v3', code: 'Client 1 → pooled transaction → retain → fan in clients 2–10,000' }
+            : { label: 'run_lane_v3', code: 'Client 1 → pooled transaction → retain → fan in clients 2–10,000', note: 'Rung 30 s or more after the fight card was prepared, the runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock: its compute suspends a minute after its last query.' },
         ] : [
           { label: 'validating_host', code: 'Check the built-in Lakebase pooled endpoint' },
           { label: 'verifying_transaction', code: 'Fresh pooled connection → full application transaction' },

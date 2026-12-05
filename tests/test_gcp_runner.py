@@ -29,6 +29,7 @@ import errno
 import hashlib
 import inspect
 import json
+import math
 import os
 import random
 import re
@@ -878,6 +879,67 @@ def test_the_entry_point_takes_in_the_codes_before_the_harness_runs(tmp_path: Pa
         "added": ["connect_timeout", "postgres_error_xx000"], "same_module": True,
         "journaled": True, "timed_out": ["FANIN_LOGIN_TIMED_OUT:lakebase:7:connect_retry"],
         "recorded": [{"ordinal": 7, "stage": "connect_retry", "code": "connect_timeout"}]}
+
+
+def test_the_lakebase_wake_is_switched_off_once_and_nothing_else_moves(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The App holds Round 5's Lakebase endpoint awake from the arm, so the harness's wait for it
+    # at the bell could only add a direct login to Lakebase's clock.
+    import connection_spike_runner as harness
+
+    monkeypatch.setattr(harness, "LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS",
+                        harness.LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS)
+    lakebase = {"targets": [{"lane_id": "lakebase"}]}
+    assert harness._lane_database_to_wake(lakebase, 150.0) == lakebase["targets"][0]
+    others = (harness.LANE_DATABASE_WAKE_TIMEOUT_SECONDS, harness.LANE_DATABASE_WAKE_QUERY_SECONDS,
+              harness.LANE_DATABASE_WAKE_TIMEOUT_CODE, harness.LANE_DATABASE_WAKE_FAILED_CODE,
+              harness._wake_lane_database, harness._lane_database_to_wake)
+    for _ in range(2):
+        gcp_runner.switch_off_the_lakebase_wake(harness)
+        assert harness.LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS == math.inf
+        # Read on every call, so no dwell an armed card allows (180 s) names the lane.
+        for dwell in (30.0, 150.0, 180.0):
+            assert harness._lane_database_to_wake(lakebase, dwell) is None
+    assert (harness.LANE_DATABASE_WAKE_TIMEOUT_SECONDS, harness.LANE_DATABASE_WAKE_QUERY_SECONDS,
+            harness.LANE_DATABASE_WAKE_TIMEOUT_CODE, harness.LANE_DATABASE_WAKE_FAILED_CODE,
+            harness._wake_lane_database, harness._lane_database_to_wake) == others
+
+
+def test_the_entry_point_switches_the_lakebase_wake_off_in_the_resident_agent(
+        tmp_path: Path) -> None:
+    # The resident agent releases its lane's workers itself, so it is the process that reads the
+    # step's threshold, each time a lane is released (`_lane_database_to_wake`). In a fresh
+    # interpreter started as the unit starts the agent, main() has moved it in the very module the
+    # agent runs before the harness's own main() runs.
+    script = textwrap.dedent(f"""
+        import json, sys
+        sys.path.insert(0, {str(RUNNER)!r})
+        import connection_spike_runner, gcp_runner
+
+        def the_harness():
+            lakebase = {{"targets": [{{"lane_id": "lakebase"}}]}}
+            print(json.dumps({{
+                "agent": sys.argv[1:3],
+                "threshold": repr(connection_spike_runner.LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS),
+                "woken": connection_spike_runner._lane_database_to_wake(lakebase, 150.0),
+            }}))
+            return 0
+
+        connection_spike_runner.main = the_harness
+        gcp_runner.raise_open_files = lambda limit=0: limit
+        gcp_runner.attest = lambda lane_id: None
+        sys.argv = ["gcp_runner.py", "--resident-agent", "lakebase", "0",
+                    "pubsub://example-project/lad-test-r5-runner-1-pull", "control"]
+        raise SystemExit(gcp_runner.main())
+    """)
+    environment = {**os.environ, gcp_runner.PROJECT_ENVIRONMENT: PROJECT,
+                   gcp_runner.POOLED_PORT_ENVIRONMENT: "6432"}
+    environment.pop(gcp_runner.REQUIRE_TLS_HOSTS_ENVIRONMENT, None)
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                            timeout=120, cwd=tmp_path, env=environment)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "agent": ["--resident-agent", "lakebase"], "threshold": "inf", "woken": None}
 
 
 def test_a_spawned_fan_in_worker_takes_in_the_codes_too(tmp_path: Path) -> None:
@@ -1945,14 +2007,23 @@ def test_the_gcp_files_are_outside_the_digest_aws_seals() -> None:
     assert gcp_runner.gcp_runner_sha256() == gcp_runner.gcp_runner_sha256(RUNNER)
 
 
-#: The harness's own files as main has them (b81b18a, the commit after v1.3.1 that lets Round 5
-#: wait up to 25 minutes for a slow Proxy hostname), by their SHA-256. AWS seals these,
-#: and the Google edition changes them by not one byte: its shims change the harness in their own
-#: process (Ryan, 2026-10-20: "leave AWS untouched"). When AWS changes its harness on main, this is
-#: where the Google shims are read against it again, and these move with it.
+#: The harness's own files, by their SHA-256. AWS seals these, and the Google edition changes them
+#: by not one byte: its shims change the harness in their own process (Ryan, 2026-10-20: "leave AWS
+#: untouched"). When AWS changes its harness, this is where the Google shims are read against it
+#: again, and these move with it.
+#:
+#: Four are main's (b81b18a, the commit after v1.3.1 that lets Round 5 wait up to 25 minutes for a
+#: slow Proxy hostname). `connection_spike_runner.py` moved for every edition after the bout of
+#: 2026-12-04 rung 150 s after its arm: a Lakebase lane released 30 s or more after its workers
+#: reported ready first makes sure Lakebase answers one query on a new observer connection, after
+#: T0 and before its clients go (`_wake_lane_database`). Read against these shims then: none wraps
+#: or replaces the parent's release or that step, its connection is the observer's own, which
+#: `require_tls_for` leaves at verify-full for Lakebase's host, and the retried login codes are
+#: untouched. Here a shim of this edition's own switches the step off
+#: (`switch_off_the_lakebase_wake`), because the App holds the endpoint awake from the arm.
 SEALED_HARNESS_SHA256 = {
     "connection_spike_runner.py":
-        "616d33d90c9113bc3583fee50c337336b286813206e1e44e2a3af99051552dc2",
+        "93c1934739eecb018fb6d3bc1e7ba7b512c80b76abb5210fb09aa7183a1a960c",
     "round5_fanin.py":
         "357c4993012d442c22e47071c309229904480eab9f231fbda4ea7c2bb4d6606c",
     "external_io.py":

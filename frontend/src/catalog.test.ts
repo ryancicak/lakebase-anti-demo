@@ -147,6 +147,8 @@ describe('deterministic fight-card recommendation', () => {
       'Included Lakebase pooled endpoint versus 3 timed Proxy mutations on the selected AWS managed pooling path',
     )
     expect(round.non_claims).toEqual(expect.arrayContaining([
+      // A bell 30 s or more after the arm first has Lakebase answer one query, on its own clock.
+      expect.stringMatching(/^Lakebase dispatches its first retained pooled client at the bell\. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock, because its compute suspends a minute after its last query\./),
       expect.stringMatching(/RDS Proxy is the AWS managed pooling option selected.*not a universal Aurora or RDS requirement.*direct connections.*PgBouncer.*application pooling were not compared/i),
       expect.stringMatching(/each independent lane opens exactly 10,000 authenticated retained clients.*holds them for 30 seconds.*9,999 fails/i),
       expect.stringMatching(/PgBouncer product limit is up to 10,000 client connections.*holds exactly that many per lane/i),
@@ -172,7 +174,7 @@ const SERVER_ROUND_FIVE: Record<'azure' | 'gcp', RoundFiveWords> = {
       performance: 'One server bell to observed exact 10,000 held client connections per lane; runner-local ramp time and peak backend sessions are supporting evidence',
     },
     non_claims: [
-      'Lakebase dispatches its first retained pooled client immediately at the bell. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.',
+      "Lakebase dispatches its first retained pooled client at the bell. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase's clock, because its compute suspends a minute after its last query. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.",
       'The Azure path performs 2 timed server-parameter changes: PgBouncer on, then its client limit raised to 10,100, which Azure accepts only once PgBouncer is on. The server stands warm, and its PgBouncer is proved off before the bell.',
       "Azure's built-in PgBouncer runs only on General Purpose and Memory Optimized servers, so Azure's lane runs on a D2ds_v5 with twice Lakebase's memory. Direct connections, a self-managed PgBouncer, and application pooling were not compared.",
       'This is one live proof session, not a benchmark.',

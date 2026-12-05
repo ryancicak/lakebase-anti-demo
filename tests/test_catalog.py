@@ -130,7 +130,13 @@ def test_round_five_catalog_supports_both_configured_rds_proxy_matchups() -> Non
     held = next(item for item in ready.metric_specs if item.id == "held_clients_at_gate")
     assert held.role.value == "guardrail"
     assert held.direction.value == "exact"
-    assert "first retained pooled client immediately at the bell" in ready.non_claims[0]
+    assert "first retained pooled client at the bell." in ready.non_claims[0]
+    # A bell 30 s or more after the arm first has Lakebase answer one query, on its own clock
+    # (runner/connection_spike_runner.py, LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS).
+    assert (
+        "If the bell comes 30 seconds or more after the fight card was prepared, its runner "
+        "first has Lakebase answer one query on a direct connection, on Lakebase's clock"
+    ) in ready.non_claims[0]
     assert "prepared automatically backstage" in ready.non_claims[0]
     assert "3 journaled timed mutations" in ready.non_claims[1]
     assert "CreateDBProxy first" in ready.non_claims[1]
@@ -190,6 +196,29 @@ def test_round_five_catalog_supports_both_configured_rds_proxy_matchups() -> Non
     assert f"up to {MAX_RETRIES} retried logins" in presenter.stop_condition
     assert "64 sampled queries must succeed with no sample retries" in presenter.stop_condition
     assert "with no retries" not in presenter.stop_condition
+
+
+def test_round_five_says_where_lakebase_answers_a_query_before_its_first_client() -> None:
+    """AWS's and Azure's runners have a Lakebase lane rung 30 s or more after its arm first make
+    sure Lakebase answers, on its own clock (runner/connection_spike_runner.py). Google's runner
+    switches that wait off (runner/gcp_runner.py), because its App holds the endpoint awake from
+    the arm, so its card still says the first client goes at once."""
+
+    late_bell = (
+        "Lakebase dispatches its first retained pooled client at the bell. If the bell comes 30 "
+        "seconds or more after the fight card was prepared, its runner first has Lakebase answer "
+        "one query on a direct connection, on Lakebase's clock, because its compute suspends a "
+        "minute after its last query. Native login"
+    )
+    for cloud in ("aws", "azure"):
+        claim = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud=cloud).non_claims[0]
+        assert claim.startswith(late_bell), cloud
+    google = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud="gcp").non_claims[0]
+    assert google == (
+        "Lakebase dispatches its first retained pooled client immediately at the bell. Native "
+        "login, ordinary roles, capacity, credentials, and endpoint bindings are prepared "
+        "automatically backstage."
+    )
 
 
 def test_redo_presentation_policy_is_locked_by_round() -> None:

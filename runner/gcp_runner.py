@@ -81,7 +81,10 @@ What this process wraps, the harness's files staying as sealed:
   (`journal_internal_error_logins`);
 - and a login that times out, still unfinished at the harness's 20 s, retried the same way on a new
   connection (`retry_timed_out_logins`), and each such login journaled
-  (`journal_timed_out_logins`).
+  (`journal_timed_out_logins`);
+- Google's alone as well, the harness's wait for Lakebase to answer before a lane released long
+  after its arm lets its clients go switched off, because here the App holds the endpoint awake from
+  the arm (`switch_off_the_lakebase_wake`).
 
 **The watcher** (``--watch``, Phase 0 FINDINGS 17): the App has no SSM or Run Command on Google, so
 each VM runs a resident watcher that reads a request from instance metadata (``anti-demo-request``,
@@ -101,6 +104,7 @@ import contextlib
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import resource
@@ -887,6 +891,34 @@ def journal_timed_out_logins(fanin: Any, *,
     lane.record_connection_diagnostic = record_journaled
 
 
+# --- The harness's wait for Lakebase at the bell, switched off (Google's alone) ------------------
+
+
+def switch_off_the_lakebase_wake(harness: Any) -> None:
+    """Switch off the harness's wait for Lakebase at the bell: here the App holds it awake.
+
+    The harness makes a Lakebase lane released 30 s or more after its workers reported ready first
+    have Lakebase answer one query on a new observer connection, after T0 and so on the lane's clock
+    (`_wake_lane_database`, `LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS`). A Lakebase compute suspends
+    60 s after its last query and the lane's last one was at the arm: on 2026-12-04 an AWS bout rung
+    150 s after its arm sent its first wave of logins to a compute that took longer than their 20 s
+    to start. On Google Cloud that compute is not asleep at the bell. The arm wakes the endpoint and
+    the App holds it awake, a ``SELECT 1`` on its direct host every 15 s, until the bout's cleanup
+    lets it go or 30 minutes pass, well past an armed card's 180 s
+    (`server/gcp_round5_pool.LakebaseWake`). Here the wait could only add a direct login to
+    Lakebase's clock, which times only connections through the pooled host and the pool
+    (docs/GCP.md).
+
+    So this process's harness takes the step's threshold to infinity, and `_lane_database_to_wake`,
+    which reads it from the harness's module each time a lane is released, never names a lane. That
+    happens in this process: the resident agent releases its workers itself. The harness's files
+    stay as sealed, the wait's other limits and its codes are untouched, and AWS's and Azure's
+    runners never load this file. Applied twice, it changes nothing.
+    """
+
+    harness.LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS = math.inf
+
+
 def pooled_port() -> int | None:
     value = os.environ.get(POOLED_PORT_ENVIRONMENT, "")
     return int(value) if value.isdigit() and 1 <= int(value) <= 65535 else None
@@ -1298,6 +1330,7 @@ def main() -> int:
     time_the_control_plane(connection_spike_runner)
     retry_control_plane_connects(connection_spike_runner)
     keep_control_plane_connections(connection_spike_runner)
+    switch_off_the_lakebase_wake(connection_spike_runner)
     import round5_fanin
 
     require_tls_for(connection_spike_runner, round5_fanin, require_tls_hosts())

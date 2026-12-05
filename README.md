@@ -270,8 +270,10 @@ test holds them equal — and is tagged `v<version>` once it has passed
 ## Upgrading an existing installation
 
 Pull the new release into the checkout the installation was made from. Coming
-from v1.2.2, v1.2.1 or v1.2.0, refresh the Round 5 runner with `./antidemo
-runner refresh`, then run the usual `./bootstrap.sh --deploy-only`:
+from v1.3.1 or v1.3.0, refresh the Round 5 runner with `./antidemo runner
+refresh`, then run the usual `./bootstrap.sh --deploy-only`:
+[Upgrading from v1.3.1](docs/DEPLOY.md#upgrading-from-v131). Coming from v1.2.2,
+v1.2.1 or v1.2.0, the steps are the same:
 [Upgrading from v1.2.2](docs/DEPLOY.md#upgrading-from-v122). From v1.2.1 or
 v1.2.0, also run the one-time billing grant What It Cost needs
 ([Upgrading from v1.2.1](docs/DEPLOY.md#upgrading-from-v121)). Coming from v1.1.1,
@@ -281,8 +283,9 @@ exported as that section shows, which creates and grants the coordination table
 v1.2.0 added, followed by the usual `./bootstrap.sh --deploy-only`. Do not
 upgrade with `./bootstrap.sh --apply --reset-ready`: on a ready installation it
 resets both database lanes. An Azure installation upgrades with
-`./bootstrap.sh --apply --deploy-app --yes`, which resumes the ready installation
-and deploys only the App. A Google Cloud installation upgrades with the same
+`./bootstrap.sh --apply --deploy-app --yes`, which resumes the ready installation,
+reinstalls Round 5's runners only if their files changed, as they have for
+v1.4.0, and deploys the App. A Google Cloud installation upgrades with the same
 command: it resumes the ready installation, applies `infra/gcp` again only if
 its files changed, reinstalls Round 5's runners only if their files changed, and
 deploys the App.

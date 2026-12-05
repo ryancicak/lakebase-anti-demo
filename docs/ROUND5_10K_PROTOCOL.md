@@ -119,7 +119,28 @@ Lakebase runner. Its first retained client:
 3. remains client 1 of the 10,000-client set.
 
 Clients 2–10,000 then fan in immediately. There is no post-bell host discovery, STS call, capacity
-preflight, or standalone verification transaction.
+preflight, or standalone verification transaction of the pooled path. The one query before client
+1 is the wake below, and only a lane released late makes it.
+
+A Lakebase compute suspends 60 seconds after its last query (the installer's
+`LAKEBASE_SUSPEND_SECONDS`), and the runner's last query before the bell is its observers'
+preflight, made when the arm stages it. So a runner released 30 seconds or more after its workers
+reported ready (`LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS`) first makes sure Lakebase answers: it
+opens one new connection on the observer's direct path (the observer role on the direct host, with
+the observer's own login and its retries), runs `SELECT current_user`, closes the connection, and
+only then releases its four workers together. The wait is after `T0`, so it is on Lakebase's clock,
+inside bell to 10,000 and the runner's ramp time; the step does nothing before the bell and keeps
+nothing awake while the round is armed. It lasts at most 120 seconds from the release
+(`OBSERVER_READY_TIMEOUT_SECONDS`, the patience the observers get at the arm). A query that fails as
+the server going away, or does not answer within 20 seconds, is asked again on a new connection.
+At the limit the lane fails as `lakebase_database_wake_timeout`, an error that is not the server
+going away fails it as `lakebase_database_wake_failed`, and a towel ends the wait at once; in all
+three no client is opened. A runner released sooner is released as it always was: its compute
+cannot have suspended. The competitor lane has no such step, because it is released only after its
+pooled path has verified end to end on its own clock. Each wait leaves one
+`FANIN_DATABASE_WAKE_TRACE_JSON` line in the runner's log: the dwell, the wait, the logins and the
+outcome. The AWS and Azure editions take this step; on Google Cloud the App holds the endpoint
+awake from the arm, so that edition's runner switches it off ([GCP.md](GCP.md)).
 
 ## AWS lane
 

@@ -251,9 +251,12 @@ take no labels, and removal finds them by name.
   endpoint could suspend mid-ramp and cut every pooled client the lane held. So the arm wakes it,
   untimed, and keeps one connection open to its direct host, with a `SELECT 1` every 15 seconds,
   until the bout's cleanup lets it go or 30 minutes pass. The lanes' clocks time only connections
-  through the pooled host and the pool. The installer also fixes the endpoint at 2 CU, its minimum
-  equal to its maximum, rather than letting it scale up from 0.5 CU, so its compute does not resize
-  under the ramp. It still scales to zero when idle.
+  through the pooled host and the pool. The runner's wait for Lakebase to answer before a lane rung
+  30 seconds or more after its arm lets its clients go, which AWS and Azure have
+  ([ROUND5_10K_PROTOCOL.md](ROUND5_10K_PROTOCOL.md#lakebase-lane)), is switched off here because of
+  this hold. The installer also fixes the endpoint at 2 CU, its minimum equal to its maximum, rather
+  than letting it scale up from 0.5 CU, so its compute does not resize under the ramp. It still
+  scales to zero when idle.
 - **Round 5: a login answered with an internal error is tried again.** In the edition's first
   sixteen full Round 5 bouts, Lakebase's pooled endpoint twice answered one login with an internal
   error (SQLSTATE `XX000`), once while the endpoint was scaling up and once with it already fixed
