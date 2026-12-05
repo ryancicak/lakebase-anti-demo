@@ -23,6 +23,10 @@ from typing import Any
 #: The Postgres state in which Managed Sync is applying commits continuously (the same name on
 #: both APIs).
 CONTINUOUS_UPDATE_STATE = "SYNCED_TABLE_ONLINE_CONTINUOUS_UPDATE"
+#: The two failed states (the same names on both APIs), in which the legacy API reports the sync
+#: position as ``failed_status``. They are `model_score_live.SYNCED_TABLE_FAILED_STATES`, spelled
+#: out here because that module imports this one; tests/test_gcp_synced_table.py holds them equal.
+FAILED_STATES = frozenset({"SYNCED_TABLE_OFFLINE_FAILED", "SYNCED_TABLE_ONLINE_PIPELINE_FAILED"})
 #: The spec fields a GCP workspace's GET returns flattened into ``status`` instead of a ``spec``.
 FLATTENED_SPEC_FIELDS = (
     "source_table_full_name", "primary_key_columns", "scheduling_policy", "postgres_database",
@@ -46,14 +50,17 @@ def legacy_status(status: Mapping[str, Any]) -> dict[str, Any]:
     last_sync.delta_table_sync_info          last_sync.delta_table_sync_info
       .delta_commit_version                    .delta_commit_version
       .delta_commit_time                       .delta_commit_timestamp
-    last_processed_commit_version            continuous_update_status.last_processed_commit_version
+    last_processed_commit_version            <position>.last_processed_commit_version
       (else last_sync.delta_table_sync_info.delta_commit_version, the last commit applied)
-    last_sync_time (else the sync end/start) continuous_update_status.timestamp
+    last_sync_time (else the sync end/start) <position>.timestamp
     ongoing_sync_progress                    continuous_update_status.initial_pipeline_sync_progress
     provisioning_phase + ongoing_sync_progress  provisioning_status.initial_pipeline_sync_progress
 
-    ``continuous_update_status`` exists once a commit version has been processed or the state is
-    the continuous update; the legacy API reported it in the same situations.
+    In the two failed states (``FAILED_STATES``) ``<position>`` is ``failed_status``, each of its
+    two fields present only when the payload carries it, and there is no
+    ``continuous_update_status``: that is how the legacy API reports a failed table. In every other
+    state ``<position>`` is ``continuous_update_status``, which exists once a commit version has
+    been processed or the state is the continuous update.
     """
 
     legacy: dict[str, Any] = {}
@@ -82,17 +89,30 @@ def legacy_status(status: Mapping[str, Any]) -> dict[str, Any]:
         # commit the sync applied is last_sync.delta_table_sync_info.delta_commit_version, which
         # is what the legacy field meant, and what the installer's position check reads beside it.
         processed = _mapping(last_sync.get("delta_table_sync_info")).get("delta_commit_version")
+    timestamp = (
+        status.get("last_sync_time")
+        or last_sync.get("sync_end_time")
+        or last_sync.get("sync_start_time")
+    )
     state = str(status.get("detailed_state") or "")
     progress = _mapping(status.get("ongoing_sync_progress"))
-    if processed is not None or state == CONTINUOUS_UPDATE_STATE:
+    if state in FAILED_STATES:
+        # Measured 2026-12-04 on both editions, the pipeline stopped (IDLE, newest update
+        # CANCELED) and the table SYNCED_TABLE_ONLINE_PIPELINE_FAILED: the legacy API (AWS) gave the
+        # position as failed_status and no continuous_update_status; the Postgres API (GCP) carried
+        # neither block, only last_sync. A continuous block here made a stopped table read as one
+        # still reporting a continuous update, so a stop could never be proven deliberate on GCP.
+        failed: dict[str, Any] = {}
+        if processed is not None:
+            failed["last_processed_commit_version"] = processed
+        if timestamp is not None:
+            failed["timestamp"] = timestamp
+        if failed:
+            legacy["failed_status"] = failed
+    elif processed is not None or state == CONTINUOUS_UPDATE_STATE:
         continuous: dict[str, Any] = {}
         if processed is not None:
             continuous["last_processed_commit_version"] = processed
-        timestamp = (
-            status.get("last_sync_time")
-            or last_sync.get("sync_end_time")
-            or last_sync.get("sync_start_time")
-        )
         if timestamp is not None:
             continuous["timestamp"] = timestamp
         if progress:
@@ -151,4 +171,4 @@ def legacy_view(
     return view
 
 
-__all__ = ["CONTINUOUS_UPDATE_STATE", "legacy_status", "legacy_view"]
+__all__ = ["CONTINUOUS_UPDATE_STATE", "FAILED_STATES", "legacy_status", "legacy_view"]

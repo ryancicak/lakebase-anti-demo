@@ -13,8 +13,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from databricks.sdk.service.postgres import SyncedTableState
 
-from server import lifecycle, model_score_live
+from server import gcp_synced_table, lifecycle, model_score_live
 from server.gcp_synced_table import legacy_status, legacy_view
 
 CATALOG = "anti_demo_gcp_20260101_0000_0000"
@@ -152,7 +153,7 @@ def test_the_shared_validator_accepts_the_view_and_still_refuses_a_wrong_pipelin
         parked, names(), project_uid=PROJECT_UID, branch_uid=BRANCH_UID, pipeline_id=PIPELINE)
 
 
-def live_gcp_payload() -> dict[str, Any]:
+def live_gcp_payload(*, pipeline_id: str = PIPELINE) -> dict[str, Any]:
     """The GET as a GCP workspace answered it on 2026-11-10 (run 3 of the first install): no
     ``spec`` at all, its fields flattened into ``status``, no ``last_processed_commit_version``
     and no ``last_sync_time``; identifiers replaced."""
@@ -172,9 +173,9 @@ def live_gcp_payload() -> dict[str, Any]:
             },
             "message": "Synced table creation succeeded using Delta Live Tables: "
                        "https://0000000000000000.0.gcp.databricks.com#joblist/pipelines/"
-                       f"{PIPELINE}/updates/00000000-0000-0000-0000-0000000000dd.",
+                       f"{pipeline_id}/updates/00000000-0000-0000-0000-0000000000dd.",
             "ongoing_sync_progress": {"latest_version_currently_processing": 1},
-            "pipeline_id": PIPELINE,
+            "pipeline_id": pipeline_id,
             "postgres_database": lifecycle.ROUND4_DATABASE,
             "primary_key_columns": ["entity_id"],
             "project": PROJECT,
@@ -204,6 +205,159 @@ def test_the_live_gcp_shape_without_a_spec_passes_the_shared_validator() -> None
     lifecycle._validate_round4_database_synced_table(
         view, names(), project_uid=PROJECT_UID, branch_uid=BRANCH_UID, pipeline_id=PIPELINE,
         require_sync_position=True)
+
+
+#: The two failed states, in which the legacy API reports a position as ``failed_status``.
+FAILED_TABLE_STATES = ("SYNCED_TABLE_ONLINE_PIPELINE_FAILED", "SYNCED_TABLE_OFFLINE_FAILED")
+#: Every other state the Postgres API reports (``SyncedTableState`` in databricks-sdk 0.128).
+OTHER_TABLE_STATES = (
+    "SYNCED_TABLE_OFFLINE",
+    "SYNCED_TABLE_ONLINE",
+    "SYNCED_TABLE_ONLINE_CONTINUOUS_UPDATE",
+    "SYNCED_TABLE_ONLINE_NO_PENDING_UPDATE",
+    "SYNCED_TABLE_ONLINE_TRIGGERED_UPDATE",
+    "SYNCED_TABLE_ONLINE_UPDATING_PIPELINE_RESOURCES",
+    "SYNCED_TABLE_PROVISIONING",
+    "SYNCED_TABLE_PROVISIONING_INITIAL_SNAPSHOT",
+    "SYNCED_TABLE_PROVISIONING_PIPELINE_RESOURCES",
+)
+STOPPED_SYNC_END = "2026-01-01T00:09:59.5Z"
+#: ``last_sync`` of the stopped payload below, as the legacy view spells it.
+STOPPED_LEGACY_LAST_SYNC = {
+    "sync_start_timestamp": "2026-01-01T00:09:57.25Z",
+    "sync_end_timestamp": STOPPED_SYNC_END,
+    "delta_table_sync_info": {"delta_commit_version": 12,
+                              "delta_commit_timestamp": "2026-01-01T00:09:58.125Z"},
+}
+
+
+def stopped_postgres_payload(*, state: str = "SYNCED_TABLE_ONLINE_PIPELINE_FAILED",
+                             pipeline_id: str = PIPELINE) -> dict[str, Any]:
+    """The GET of a stopped table (pipeline IDLE, newest update CANCELED), with the keys a GCP
+    workspace returned on 2026-12-04: no ``spec``, and no ``last_processed_commit_version``,
+    ``last_sync_time``, ``ongoing_sync_progress`` or ``provisioning_phase`` in ``status``. Every
+    value and identifier is invented."""
+
+    return {
+        "name": f"synced_tables/{SYNCED_TABLE_ID}",
+        "synced_table_id": SYNCED_TABLE_ID,
+        "uid": "00000000-0000-0000-0000-0000000000cc",
+        "status": {
+            "branch": BRANCH,
+            "detailed_state": state,
+            "last_sync": {
+                "delta_table_sync_info": {"delta_commit_time": "2026-01-01T00:09:58.125Z",
+                                          "delta_commit_version": 12},
+                "sync_end_time": STOPPED_SYNC_END,
+                "sync_start_time": "2026-01-01T00:09:57.25Z",
+            },
+            "message": "Synced table is online, however latest pipeline update failed. Check "
+                       "failure in: https://0000000000000000.0.gcp.databricks.com#joblist/"
+                       f"pipelines/{pipeline_id}",
+            "pipeline_id": pipeline_id,
+            "postgres_database": lifecycle.ROUND4_DATABASE,
+            "primary_key_columns": ["entity_id"],
+            "project": PROJECT,
+            "scheduling_policy": "CONTINUOUS",
+            "source_table_full_name": SOURCE_TABLE,
+            "unity_catalog_provisioning_state": "ACTIVE",
+        },
+    }
+
+
+@pytest.mark.parametrize("state", FAILED_TABLE_STATES)
+def test_a_failed_table_reports_its_position_as_failed_status_as_the_legacy_api_does(
+    state: str,
+) -> None:
+    # The legacy API's answer for a stopped table (an AWS installation, 2026-12-04) had exactly
+    # these keys, a failed_status of these two, and no continuous_update_status at all. A
+    # continuous block here is what made every stopped GCP pipeline unprovable as a stop.
+    payload = stopped_postgres_payload(state=state)
+    status = legacy_status(payload["status"])
+    assert set(status) == {"detailed_state", "failed_status", "last_sync", "message",
+                           "pipeline_id"}
+    # The last commit the sync applied, and when that sync ended: where the continuous position
+    # is read from too.
+    assert status["failed_status"] == {"last_processed_commit_version": 12,
+                                       "timestamp": STOPPED_SYNC_END}
+    assert status["last_sync"] == STOPPED_LEGACY_LAST_SYNC
+    assert (status["detailed_state"], status["pipeline_id"], status["message"]) == (
+        state, PIPELINE, payload["status"]["message"])
+    # Every reader gets the same status through the whole view.
+    view = legacy_view(payload, names(), project_uid=PROJECT_UID, branch_uid=BRANCH_UID)
+    assert view["data_synchronization_status"] == status
+
+
+def test_a_failed_tables_position_comes_from_where_the_continuous_one_does() -> None:
+    # A payload naming the processed version and the last sync time is read from those first,
+    # as continuous_update_status is; the legacy failed_status carries no sync progress.
+    status = legacy_status(postgres_payload(state="SYNCED_TABLE_ONLINE_PIPELINE_FAILED")["status"])
+    assert status["failed_status"] == {"last_processed_commit_version": "7",
+                                       "timestamp": "2026-01-01T00:05:00Z"}
+    assert "continuous_update_status" not in status
+    # Nothing is invented: a failed table with no sync behind it has no position to report.
+    never_synced = stopped_postgres_payload(state="SYNCED_TABLE_OFFLINE_FAILED")
+    never_synced["status"].pop("last_sync")
+    assert set(legacy_status(never_synced["status"])) == {"detailed_state", "message",
+                                                          "pipeline_id"}
+
+
+def test_a_continuous_update_is_reported_exactly_as_before() -> None:
+    live = legacy_status(live_gcp_payload()["status"])
+    assert live["continuous_update_status"] == {
+        "last_processed_commit_version": 1,
+        "timestamp": "2026-01-01T00:04:59.765803Z",
+        "initial_pipeline_sync_progress": {"latest_version_currently_processing": 1},
+    }
+    sdk_shaped = legacy_status(postgres_payload()["status"])
+    assert sdk_shaped["continuous_update_status"] == {
+        "last_processed_commit_version": "7",
+        "timestamp": "2026-01-01T00:05:00Z",
+        "initial_pipeline_sync_progress": {"sync_progress_completion": 1.0,
+                                           "synced_row_count": "3", "total_row_count": "3"},
+    }
+    assert "failed_status" not in live and "failed_status" not in sdk_shaped
+
+
+@pytest.mark.parametrize("state", OTHER_TABLE_STATES)
+def test_every_other_state_translates_exactly_as_it_did(state: str) -> None:
+    # These translations have passed full release cycles on GCP, so each is pinned whole: outside
+    # the two failed states a processed commit still yields continuous_update_status.
+    stopped = stopped_postgres_payload(state=state)
+    assert legacy_status(stopped["status"]) == {
+        "detailed_state": state,
+        "pipeline_id": PIPELINE,
+        "message": stopped["status"]["message"],
+        "last_sync": STOPPED_LEGACY_LAST_SYNC,
+        "continuous_update_status": {"last_processed_commit_version": 12,
+                                     "timestamp": STOPPED_SYNC_END},
+    }
+    assert legacy_status(postgres_payload(state=state)["status"]) == {
+        "detailed_state": state,
+        "pipeline_id": PIPELINE,
+        "message": "The synced table is online.",
+        "last_sync": {
+            "sync_start_timestamp": "2026-01-01T00:04:50Z",
+            "sync_end_timestamp": "2026-01-01T00:04:59Z",
+            "delta_table_sync_info": {"delta_commit_version": "7",
+                                      "delta_commit_timestamp": "2026-01-01T00:04:58Z"},
+        },
+        "continuous_update_status": {
+            "last_processed_commit_version": "7",
+            "timestamp": "2026-01-01T00:05:00Z",
+            "initial_pipeline_sync_progress": {"sync_progress_completion": 1.0,
+                                               "synced_row_count": "3", "total_row_count": "3"},
+        },
+    }
+
+
+def test_the_failed_states_are_the_shared_codes_and_every_other_state_is_pinned() -> None:
+    # Held in the translation rather than imported from model_score_live, which imports it.
+    assert gcp_synced_table.FAILED_STATES == model_score_live.SYNCED_TABLE_FAILED_STATES
+    assert gcp_synced_table.FAILED_STATES == frozenset(FAILED_TABLE_STATES)
+    # The two lists name every state the Postgres API reports, so none goes unpinned.
+    assert {state.value for state in SyncedTableState} == {*FAILED_TABLE_STATES,
+                                                           *OTHER_TABLE_STATES}
 
 
 def _manifest(cloud: str) -> Any:
@@ -345,3 +499,22 @@ def test_the_arm_time_pipeline_signals_read_postgres_on_gcp_and_database_elsewhe
     assert aws.synced_table_state == "SYNCED_TABLE_ONLINE" and aws.continuous_reported is False
     assert calls[1] == ("example-profile", "get",
                         f"/api/2.0/database/synced_tables/{SYNCED_TABLE_ID}")
+
+
+def test_the_shared_validators_meet_a_stopped_gcp_table_as_they_meet_the_legacy_one() -> None:
+    view = legacy_view(stopped_postgres_payload(), names(), project_uid=PROJECT_UID,
+                       branch_uid=BRANCH_UID)
+    # The installer's check of a parked pipeline asks for no position, and passes.
+    lifecycle._validate_round4_database_synced_table(
+        view, names(), project_uid=PROJECT_UID, branch_uid=BRANCH_UID, pipeline_id=PIPELINE)
+    # Where a position is required, a failed table has no continuous one, as on AWS.
+    with pytest.raises(RuntimeError, match="no exact synchronization position"):
+        lifecycle._validate_round4_database_synced_table(
+            view, names(), project_uid=PROJECT_UID, branch_uid=BRANCH_UID, pipeline_id=PIPELINE,
+            require_sync_position=True)
+    # The App's inspection refuses it, which is why an arm starts the pipeline before inspecting.
+    adapter = model_score_live.LiveModelScoreAdapter(
+        _gcp_live_config(), workspace_client=object(), statement_runner=object())
+    with pytest.raises(model_score_live.ModelScoreLiveConfigurationError,
+                       match="continuous update status is missing"):
+        adapter._validate_database_synced_table(view)
