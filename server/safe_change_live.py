@@ -483,6 +483,20 @@ class PsycopgSafeChangeConnection(SafeChangeSqlConnection):
     async def close(self) -> None:
         await self._connection.close()
 
+    @property
+    def closed(self) -> bool:
+        """psycopg's word for a connection that is closed, by `close` or under it.
+        `safe_change.connection_cut` reads it when an error names no SQLSTATE."""
+
+        return getattr(self._connection, "closed", False) is True
+
+    @property
+    def broken(self) -> bool:
+        """psycopg's word for a connection closed under it, by the server or the network, and
+        not by `close`."""
+
+        return getattr(self._connection, "broken", False) is True
+
 
 PsycopgConnector = Callable[..., Awaitable[Any]]
 Sleeper = Callable[[float], Awaitable[None]]
