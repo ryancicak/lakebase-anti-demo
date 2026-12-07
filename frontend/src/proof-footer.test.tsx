@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { Proof, RoundFiveProof } from './App'
@@ -20,9 +20,11 @@ afterEach(cleanup)
 /**
  * The proof footer under the ring. While a bout was armed or running it used to
  * open with a fair-start strip ("◆ SAME SOURCE · SAME SCHEMA CHANGE · ... ◆")
- * above the towel and the commentator. It came off for crowding the commentator,
- * in every round and every edition, so the contract is stated once: under the
- * verdict when the bout is finished.
+ * above the towel and the commentator, and a finished bout printed the same
+ * contract again under its verdict. Both came off, in every round and every
+ * edition: the bout screen states no fair-start contract in any state. Instant
+ * Replay's Fair start row and the receipt still state it. Round 5's arena keeps
+ * its own line under a verified verdict, which says what Round 5 scores.
  */
 const aurora = FALLBACK_CATALOG.competitors.find((competitor) => competitor.id === 'aurora_serverless_v2')!
 const azure: CompetitorDefinition = {
@@ -142,10 +144,21 @@ describe('the proof footer while a bout is armed or running', () => {
 })
 
 describe('the finished proof footer', () => {
-  it.each(MATCHUPS)('still states the fair-start contract under the verdict in $roundId against $name', ({ roundId, competitor }) => {
+  it.each(MATCHUPS)('prints no fair-start contract under the verdict in $roundId against $name', ({ roundId, competitor }) => {
     const footer = renderProof(proofSession(roundId, competitor, 'verified'))
-    expect(footer.querySelector('.final-fairness')?.textContent).toBe(fairStartCopy(roundId, competitor))
     expect(footer.querySelector('.remembered')).not.toBeNull()
+    expect(footer.querySelector('.final-fairness')).toBeNull()
+    expect(footer.querySelector('.fairness')).toBeNull()
+    expect(footer.textContent).not.toContain(fairStartCopy(roundId, competitor))
+    expect(footer.textContent).not.toContain('◆')
+  })
+
+  it.each([aurora, azure, alloydb])('leaves the contract to Instant Replay, whose Fair start row states it, against $short_name', (competitor) => {
+    const footer = renderProof(proofSession('make_schema_change_safely', competitor, 'verified'))
+    expect(footer.textContent).not.toContain(fairStartCopy('make_schema_change_safely', competitor))
+    fireEvent.click(footer.querySelector<HTMLButtonElement>('.proof-replay')!)
+    const fairStart = [...document.querySelectorAll('.replay-facts dt')].find((term) => term.textContent === 'Fair start')
+    expect(fairStart?.nextElementSibling?.textContent).toBe(fairStartCopy('make_schema_change_safely', competitor))
   })
 })
 

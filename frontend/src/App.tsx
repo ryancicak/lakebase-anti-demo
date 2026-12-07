@@ -7423,8 +7423,10 @@ export function Proof({
           </div>
         ) : capabilityGap ? (
           <CapabilityNote {...capabilityCopy} />
-        ) : null /* Armed or running: no fair-start strip. It crowded the
-            commentator, and the finished screen still states it under the verdict. */}
+        ) : null /* No fair-start contract on this screen, armed, running or
+            finished: as a strip it crowded the commentator, and under the verdict it
+            was the same row again. Instant Replay's Fair start row and the receipt
+            state it. */}
         {!uiReview && complete && capabilityGap && <CapabilityNote compact {...capabilityCopy} />}
         {/* A towel posts the terminal result immediately while auxiliary
             receipt actions remain cleanup-gated. The strip therefore keeps its
@@ -7436,7 +7438,6 @@ export function Proof({
             onExplain={cleanupAllowsActions ? undefined : () => setShowRingsideTake(true)}
           />
         )}
-        {!uiReview && complete && session.remembered_result && !capabilityGap && <p className="final-fairness">{fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id)}</p>}
         <TowelControl
           session={session}
           uiReview={uiReview}

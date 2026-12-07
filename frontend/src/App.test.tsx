@@ -4704,7 +4704,8 @@ describe('backstage setup', () => {
     await waitFor(() => expect(audioMocks.stopOriginalRoundTheme).toHaveBeenCalledTimes(1))
     const starredRedo = screen.getByRole('button', { name: /re-do round/i })
     expect(starredRedo).toHaveTextContent('★ SHOW · RE-DO ROUND')
-    expect(screen.getByText(/same db region · same data · same client · same transaction · same verification/i)).toBeInTheDocument()
+    // The finished screen prints no fair-start contract under its verdict.
+    expect(screen.queryByText(/same db region · same data · same client · same transaction · same verification/i)).not.toBeInTheDocument()
     // The strip is a roster, not a briefing: header, portraits, name and role.
     // The sentences it used to print are asserted below, on the overlay that
     // still carries them.
@@ -5538,7 +5539,7 @@ describe('backstage setup', () => {
     // Before the bell the verifier is still opening its connections, and nothing is timed.
     expect(lakebaseLane).toHaveTextContent('0.00s')
     expect(awsLane).toHaveTextContent("Opening the verifier's connection before the bell")
-    // No fair-start strip while the bout runs; the finished screen states it under the verdict.
+    // No fair-start strip while the bout runs, and none under the verdict once it finishes.
     expect(screen.queryByText(/Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read/)).not.toBeInTheDocument()
 
     const source = FakeEventSource.instances.at(-1)!
@@ -5571,6 +5572,7 @@ describe('backstage setup', () => {
     expect(document.querySelector('.remembered')).toHaveTextContent(
       'LAKEBASE WINS · MARGIN 46.3s',
     )
+    expect(screen.queryByText(/Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read/)).not.toBeInTheDocument()
     // No re-do: a second change could not start both integrations cold.
     expect(screen.queryByRole('button', { name: /re-do|change score/i })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /explain to the room/i })).toBeInTheDocument()
@@ -5870,7 +5872,7 @@ describe('backstage setup', () => {
     // Only AWS cold starts: Lakebase's feed is built in and always on.
     expect(lakebaseLane).not.toHaveTextContent(/cold start/i)
     expect(awsLane).toHaveTextContent("Reading the source's baseline before the bell")
-    // No fair-start strip while the bout runs; the finished screen states it under the verdict.
+    // No fair-start strip while the bout runs, and none under the verdict once it finishes.
     expect(screen.queryByText(/Lakebase: built-in change feed · AWS: DMS \+ Glue \(cold start\) · One checkout on both sources · Each clock stops at its own first exact Delta read/)).not.toBeInTheDocument()
 
     const source = FakeEventSource.instances.at(-1)!
@@ -5906,6 +5908,7 @@ describe('backstage setup', () => {
     await waitFor(() => expect(screen.getByLabelText('Aurora Serverless v2 result')).toHaveTextContent('74.10s'))
     expect(screen.getByLabelText('Lakebase result')).toHaveTextContent('11.52s')
     expect(document.querySelector('.remembered')).toHaveTextContent('LAKEBASE WINS · MARGIN 62.6s')
+    expect(screen.queryByText(/Lakebase: built-in change feed · AWS: DMS \+ Glue \(cold start\) · One checkout on both sources · Each clock stops at its own first exact Delta read/)).not.toBeInTheDocument()
     // No re-do: the bout's AWS pipeline is running afterward, so it could not start cold.
     expect(screen.queryByRole('button', { name: /re-do/i })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /explain to the room/i })).toBeInTheDocument()
@@ -7991,9 +7994,12 @@ describe('backstage setup', () => {
 
     const source = FakeEventSource.instances.at(-1)!
     source.emit({ sequence: 9, event: 'run_finished', occurred_at: startedAt, payload: { state: 'verified', session: verified } })
-    expect(await screen.findByText(/same exact row · one deletion barrier · eligibility \+ recovery \+ verified read timed/i)).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /instant replay/i }))
+    const replay = await screen.findByRole('button', { name: /instant replay/i })
+    // The finished screen prints no fair-start contract; Instant Replay's Fair start row does.
+    expect(screen.queryByText(/same exact row · one deletion barrier · eligibility \+ recovery \+ verified read timed/i)).not.toBeInTheDocument()
+    await user.click(replay)
     expect(await screen.findByText(/bell released one deletion barrier/i)).toBeInTheDocument()
+    expect(screen.getByText(/same exact row · one deletion barrier · eligibility \+ recovery \+ verified read timed/i)).toBeInTheDocument()
     expect(screen.getByText(/timer includes exact deletion, recovery eligibility, restore readiness, tls, and verified reads/i)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /back to the ring/i }))
     expect(screen.queryByRole('button', { name: /re-do round/i })).not.toBeInTheDocument()
