@@ -53,6 +53,57 @@ class UnsafeCleanupError(SafeChangeError):
     """Cleanup was refused because ownership or identity did not match."""
 
 
+#: Provider states in which a copy's description is still changing under it. A copy
+#: being created, deleted or modified can describe itself without the member, flag or
+#: field that proves it is this installation's: on 2026-12-08 an App restarted mid-bout
+#: met Round 2's Aurora clone deleting, its writer created and deleted by the process
+#: before it, and the proof failed. Compared upper-case, per part of an "A/B" state.
+#: RDS and Aurora say CREATING, DELETING and MODIFYING. Lakebase has its own words: a
+#: branch reads INIT, IMPORTING, RESETTING or DELETED on its way in or out, and an
+#: endpoint reads INIT while it starts (the SDK's BranchStatusState and
+#: EndpointStatusState). ARCHIVED, DEGRADED and IDLE are settled.
+TRANSITIONAL_ARTIFACT_STATES = frozenset(
+    {"CREATING", "DELETING", "MODIFYING", "INIT", "IMPORTING", "RESETTING", "DELETED"}
+)
+
+
+class ArtifactInTransitionError(UnsafeCleanupError):
+    """Cleanup was refused because ownership could not be proven while the provider
+    reported the copy mid-transition.
+
+    Still a refusal: nothing is deleted without proof. But not a final one: once the
+    transition ends, the copy either proves it is this installation's or is gone. So
+    the readiness gate waits and asks again instead of stopping for good.
+    """
+
+    #: Read by ``server/coordination.py``'s classifier, which is duck-typed so that it
+    #: knows nothing about the round engines.
+    retry_can_clear = True
+
+    def __init__(self, message: str, *, state: str) -> None:
+        self.state = state
+        # Only the readiness gate asks again on its own; a towel's card and a refused
+        # Prepare show this too, so it says what is true for every reader.
+        super().__init__(f"{message} (the copy reads {state}: it is still changing)")
+
+
+def artifact_in_transition(state: str | None) -> bool:
+    """Whether a provider state (``"A"`` or ``"A/B"``) names a copy mid-transition."""
+
+    return any(
+        part.strip().upper() in TRANSITIONAL_ARTIFACT_STATES
+        for part in str(state or "").split("/")
+    )
+
+
+def ownership_refusal(message: str, state: str | None) -> UnsafeCleanupError:
+    """The refusal for an ownership proof that failed, final unless the copy is mid-transition."""
+
+    if artifact_in_transition(state):
+        return ArtifactInTransitionError(message, state=str(state))
+    return UnsafeCleanupError(message)
+
+
 class SafeChangeResetError(SafeChangeError):
     """One or more deterministic Round 2 artifacts could not be reset.
 
@@ -1522,8 +1573,9 @@ class SafeChangeEngine:
             )
             failures.extend(name for name, found, expected in identity if found != expected)
         if failures:
-            raise UnsafeCleanupError(
-                f"Artifact ownership mismatch for {plan.artifact_id}: {', '.join(failures)}"
+            raise ownership_refusal(
+                f"Artifact ownership mismatch for {plan.artifact_id}: {', '.join(failures)}",
+                artifact.state,
             )
 
     async def _emit(

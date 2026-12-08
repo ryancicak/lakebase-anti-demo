@@ -20,8 +20,8 @@ from .safe_change import (
     ArtifactInspection,
     SafeChangePlan,
     SafeChangeProvider,
-    UnsafeCleanupError,
     deterministic_artifact_id,
+    ownership_refusal,
 )
 from .safe_change_live import (
     _ABSENT_CLUSTER_CODES,
@@ -211,7 +211,7 @@ class LakebaseRecoveryAdapter(_RecoveryAdapterBase):
             or artifact.metadata.get("ownership_marker_valid") is not True
             or artifact.metadata.get("recovery_contract") != _CONTRACT_VALUE
         ):
-            raise UnsafeCleanupError("Lakebase recovery branch ownership mismatch")
+            raise ownership_refusal("Lakebase recovery branch ownership mismatch", artifact.state)
 
     async def wait_recovery_point(
         self,
@@ -600,7 +600,7 @@ class AuroraRecoveryAdapter(_AwsRecoveryAdapter):
             or artifact.metadata.get("topology_valid") is not True
             or artifact.metadata.get("recovery_contract") != _CONTRACT_VALUE
         ):
-            raise UnsafeCleanupError("Aurora recovery cluster ownership mismatch")
+            raise ownership_refusal("Aurora recovery cluster ownership mismatch", artifact.state)
 
     async def create_recovery(
         self,
@@ -1000,7 +1000,7 @@ class RdsRecoveryAdapter(_AwsRecoveryAdapter):
             or artifact.metadata.get("topology_valid") is not True
             or artifact.metadata.get("recovery_contract") != _CONTRACT_VALUE
         ):
-            raise UnsafeCleanupError("RDS recovery restore ownership mismatch")
+            raise ownership_refusal("RDS recovery restore ownership mismatch", artifact.state)
 
     async def create_recovery(
         self,

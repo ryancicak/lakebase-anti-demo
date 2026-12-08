@@ -47,8 +47,8 @@ from .safe_change import (
     SafeChangePlan,
     SafeChangeProvider,
     SafeChangeSqlConnection,
-    UnsafeCleanupError,
     deterministic_artifact_id,
+    ownership_refusal,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -1192,7 +1192,10 @@ class LakebaseSafeChangeAdapter(SafeChangeAdapter):
             or artifact.metadata.get("source_branch") != self._source_branch
             or artifact.metadata.get("ownership_endpoint") != expected_endpoint
         ):
-            raise UnsafeCleanupError(f"Lakebase artifact ownership mismatch for {plan.artifact_id}")
+            raise ownership_refusal(
+                f"Lakebase artifact ownership mismatch for {plan.artifact_id}",
+                artifact.state,
+            )
 
     async def delete_isolated(
         self,
@@ -1948,8 +1951,9 @@ class _AwsSafeChangeAdapter:
             or artifact.aws_region != plan.scope.aws_region
             or artifact.metadata.get("children_owned") is not True
         ):
-            raise UnsafeCleanupError(
-                f"{self.name} artifact ownership mismatch for {plan.artifact_id}"
+            raise ownership_refusal(
+                f"{self.name} artifact ownership mismatch for {plan.artifact_id}",
+                artifact.state,
             )
 
 

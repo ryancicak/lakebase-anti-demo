@@ -423,6 +423,13 @@ _TRANSIENT_DATABRICKS_ERRORS: tuple[type[BaseException], ...] = (
 
 
 def _link_is_transient(link: BaseException) -> bool:
+    # A refusal that says a retry can clear it: a Round 2 or Round 3 ownership proof
+    # that failed while the provider reported the copy mid-transition
+    # (`safe_change.ArtifactInTransitionError`). Nothing was deleted; once the
+    # transition ends the copy proves its ownership or is gone. Duck-typed, like
+    # `_cause_chain`, so this module keeps knowing nothing about the round engines.
+    if getattr(link, "retry_can_clear", False) is True:
+        return True
     if isinstance(link, DatabricksError):
         return isinstance(link, _TRANSIENT_DATABRICKS_ERRORS)
     return isinstance(link, _TRANSIENT_COORDINATION_ERRORS)
