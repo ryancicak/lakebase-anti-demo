@@ -16,9 +16,13 @@ measured (2026-11-09, FINDINGS 16, 19, 21, 23, 24):
   the App's identity; neither waits on the clock for the other.
 * **Parking is "cancel the batch, pause the stream, see both end."** A restarted process asks
   Google what it would have remembered: the stream's state, and the batches by their labels.
-* **The stream's TLS to AlloyDB verifies the instance's own certificate,** the self-signed
-  ``CN=unused`` one port 5432 presents, fetched at install and handed to the connection profile as
-  its server-verification CA (FINDINGS 16); the installer's `server_certificate` does that read.
+* **The stream's TLS to AlloyDB verifies the instance against one CA, chosen at install**
+  (`server_verification_ca`) and handed to the connection profile as its server-verification CA
+  (FINDINGS 16). Port 5432 has presented two things: the self-signed ``CN=unused`` placeholder,
+  which is its own CA, and, first seen on instances created on 2026-12-09, a leaf and the
+  intermediate that issued it. Datastream's verification failed with the leaf, the intermediate
+  or both as its CA, and passed with the cluster's root (``CN=root.alloydb``), which the port does
+  not send and AlloyDB's v1beta API offers (`GcpClient.cluster_root_certificates`).
 
 Synchronous helpers, like the Google client; the lane calls them through ``asyncio.to_thread``.
 """
@@ -70,14 +74,21 @@ class DatastreamLaneError(RuntimeError):
 # --- The instance's certificate -----------------------------------------------------------------
 
 
+def _request_tls(plain: socket.socket, host: str, port: int) -> None:
+    """PostgreSQL's SSLRequest on a new connection; a port that does not answer ``S`` raises."""
+
+    plain.sendall(struct.pack("!II", 8, 80877103))  # SSLRequest
+    if plain.recv(1) != b"S":
+        raise DatastreamLaneError(f"{host}:{port} did not offer TLS to a PostgreSQL client")
+
+
 def _tls_handshake(host: str, port: int, timeout: float) -> bytes:
-    """The DER certificate AlloyDB's direct port presents: PostgreSQL's SSLRequest, then a TLS
-    handshake that verifies nothing (nothing can, FINDINGS 13)."""
+    """The DER certificate AlloyDB's direct port presents, the leaf alone: PostgreSQL's
+    SSLRequest, then a TLS handshake that verifies nothing (no root verified the ``CN=unused``
+    placeholder, FINDINGS 13), so it reads whatever the port presents."""
 
     with socket.create_connection((host, port), timeout=timeout) as plain:
-        plain.sendall(struct.pack("!II", 8, 80877103))  # SSLRequest
-        if plain.recv(1) != b"S":
-            raise DatastreamLaneError(f"{host}:{port} did not offer TLS to a PostgreSQL client")
+        _request_tls(plain, host, port)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
@@ -92,9 +103,58 @@ def server_certificate(
     host: str, port: int = 5432, *, timeout: float = 10.0,
     handshake: Callable[[str, int, float], bytes] = _tls_handshake,
 ) -> str:
-    """The instance's server certificate as PEM: the only CA that verifies its direct port."""
+    """The certificate the instance's direct port presents, as PEM: the leaf alone."""
 
     return ssl.DER_cert_to_PEM_cert(handshake(host, port, timeout))
+
+
+def certificate_verifies(host: str, port: int, ca_pem: str, *, timeout: float = 10.0) -> bool:
+    """Whether the port's TLS verifies with `ca_pem` as its only CA, as Datastream's server
+    verification checks it: the chain the port presents must end at a self-signed certificate in
+    `ca_pem`. No partial chain is allowed (Python 3.13's ``ssl.create_default_context`` allows
+    one), so a leaf or an intermediate never verifies as its own CA, and that is what tells the
+    ``CN=unused`` placeholder from a chain. No host name is checked: the profile names none."""
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_verify_locations(cadata=ca_pem)
+    with socket.create_connection((host, port), timeout=timeout) as plain:
+        _request_tls(plain, host, port)
+        try:
+            with context.wrap_socket(plain, server_hostname=host):
+                return True
+        except ssl.SSLCertVerificationError:
+            return False
+
+
+def server_verification_ca(
+    host: str, port: int, *, roots: Callable[[], Iterable[str]],
+    presented: Callable[[str, int], str] = server_certificate,
+    verifies: Callable[[str, int, str], bool] = certificate_verifies,
+) -> tuple[str, str]:
+    """The CA the source profile hands Datastream for the instance's port, and a few words for the
+    installer's log saying which it is.
+
+    The certificate the port presents is the CA when it verifies as its own, as the self-signed
+    ``CN=unused`` placeholder does, and `roots` is never called. A port that presents a leaf and
+    the intermediate that issued it (first seen 2026-12-09) verifies with neither, so the CA is
+    the first of `roots` that verifies the port: the cluster's root, which the port does not send.
+    """
+
+    leaf = presented(host, port)
+    if verifies(host, port, leaf):
+        return leaf, "the certificate its port presents"
+    offered = False
+    for candidate in roots():
+        offered = True
+        if verifies(host, port, candidate):
+            return candidate, "its cluster's root CA"
+    reason = ("the root CA AlloyDB offers for its cluster does not verify the port either"
+              if offered else "AlloyDB offered no root CA for its cluster")
+    raise DatastreamLaneError("the instance's port presents a certificate that does not verify "
+                              f"itself, and {reason}, so Datastream's server verification has "
+                              "no CA to use")
 
 
 # --- Bodies -------------------------------------------------------------------------------------
@@ -105,8 +165,8 @@ def source_profile_body(
     ca_certificate: str, labels: Mapping[str, str],
 ) -> dict[str, Any]:
     """An AlloyDB (PostgreSQL) connection profile over the instance's public address, with
-    server-only verification against the certificate the port presents (the REST field, which
-    gcloud does not offer: FINDINGS 16)."""
+    server-only verification against `ca_certificate`, the CA `server_verification_ca` chose (the
+    REST field, which gcloud does not offer: FINDINGS 16)."""
 
     if "BEGIN CERTIFICATE" not in ca_certificate:
         raise DatastreamLaneError("the source profile needs the instance's PEM certificate")
@@ -468,10 +528,12 @@ __all__ = [
     "DatastreamLaneError",
     "Round6DatastreamLane",
     "StreamControl",
+    "certificate_verifies",
     "destination_profile_body",
     "gs_split",
     "new_objects",
     "server_certificate",
+    "server_verification_ca",
     "set_stream_state",
     "source_profile_body",
     "stream_body",

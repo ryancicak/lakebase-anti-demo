@@ -111,9 +111,19 @@ def test_rounds_four_five_and_six_describe_googles_movers() -> None:
     # Four times, not Azure's twice: Lakebase at 2 CU has about 4 GB (the capacity lane's figure).
     assert any("16 GiB, four times Lakebase's memory" in claim for claim in five.non_claims)
     assert any("run from the lane's runner" in claim for claim in five.non_claims)
-    # Decision 3, disclosed on the card: AlloyDB's direct TLS encrypts without authenticating.
-    [tls] = [claim for claim in five.non_claims
-             if "encrypts without authenticating the server" in claim]
+    # Decision 3, disclosed on the card: the AlloyDB lane's TLS encrypts and verifies no
+    # certificate. The card gives the reason as what was true when the round was built, because
+    # it stopped being true of new instances: on 2026-12-09 their direct port began presenting a
+    # certificate that chains to the cluster's root CA, which this edition does not verify yet.
+    # The direct port alone: what the managed pool's port presents was not read (it is on only
+    # during a bout, on the private address), so the card claims nothing about it.
+    [tls] = [claim for claim in five.non_claims if "verify no certificate" in claim]
+    assert tls.startswith(
+        "The AlloyDB lane's clients require TLS and verify no certificate: this round was built "
+        "when AlloyDB's ports presented a certificate no root verified, and it does not yet "
+        "verify the one a new instance's direct port presents. ")
+    assert not any("presents a certificate no root verifies" in claim
+                   for claim in five.non_claims)
     # And the password crosses inside that channel: AlloyDB's managed pool asks each client for it
     # in cleartext inside TLS, and the lane's clients and its gate answer (FINDINGS 63).
     assert tls.endswith(
@@ -137,7 +147,7 @@ def test_round_five_says_once_why_its_lakebase_endpoint_is_fixed_at_2_cu() -> No
         "when idle."]
     # Beside the managed pool's and TLS's disclosures, before the bout's own rules.
     [tls] = [index for index, claim in enumerate(five.non_claims)
-             if "encrypts without authenticating the server" in claim]
+             if "verify no certificate" in claim]
     assert five.non_claims[tls + 1] == fixed[0]
     assert five.non_claims[tls + 2].startswith("Each independent lane opens exactly 10,000")
     others = [*ROUNDS, *AZURE_ROUNDS,

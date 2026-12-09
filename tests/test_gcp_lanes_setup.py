@@ -15,12 +15,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from test_gcp_api import client, ok, operation
+from test_gcp_api import client, error, ok, operation
 from test_gcp_manifest import cluster, datastream_lane, spark_lane
 from test_gcp_manifest import manifest as gcp_section_values
 from test_manifest_v9 import gcp_manifest
 
 from server import gcp_lanes_setup, lifecycle
+from server.gcp_api import Response
 from server.gcp_inventory import (
     InventoryScope,
     NamedResource,
@@ -38,6 +39,7 @@ from server.gcp_lanes_setup import (
     ensure_datastream_agent_roles,
     ensure_object,
     ensure_round4_lane,
+    ensure_round6_lane,
     ensure_stream,
     fetch_jdbc_jar,
     history_table_full_name,
@@ -98,6 +100,7 @@ class FakeApi:
         self.profiles: set[str] = set()
         self.streams: dict[str, str] = {}
         self.policy: dict[str, Any] = {"etag": "e1", "bindings": []}
+        self.roots: list[str] = []
 
     def fetch_datastream_static_ips(self, region: str) -> list[str]:
         return ["203.0.113.1", "203.0.113.2"]
@@ -121,6 +124,10 @@ class FakeApi:
         self.calls.append(("set_policy", policy))
         self.policy = {**policy, "etag": "e2"}
         return self.policy
+
+    def cluster_root_certificates(self, region: str, cluster: str, instance: str) -> list[str]:
+        self.calls.append(("roots", (region, cluster, instance)))
+        return list(self.roots)
 
     def connection_profile_path(self, region: str, profile: str) -> str:
         return f"projects/{PROJECT}/locations/{region}/connectionProfiles/{profile}"
@@ -485,6 +492,180 @@ def test_seeding_the_lane_clusters_makes_the_database_and_applies_the_schema(mon
     assert hosts == {"203.0.113.24", "203.0.113.26"}  # r4 and r6 alone
     assert any("CREATE DATABASE" in statement for _, statement in seen)
     assert sorted(applied) == ["203.0.113.24", "203.0.113.26"]
+
+
+# --- Round 6's source profile: the CA it verifies the instance with -----------------------------
+
+PRESENTED_PEM = "-----BEGIN CERTIFICATE-----\nbGVhZg==\n-----END CERTIFICATE-----\n"
+ROOT_PEM = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
+
+
+def round6_lane(monkeypatch: pytest.MonkeyPatch, api: FakeApi,
+                **seams: Any) -> tuple[GcpDatastreamLaneSeal, list[str]]:
+    """`ensure_round6_lane` from its SQL to its seal against the fakes: r6's statements, the
+    warehouse and the proof batch are stood in for, and nothing leaves the process. Returns the
+    seal and the installer's lines."""
+
+    class Cursor:
+        async def __aenter__(self) -> Cursor:
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+        async def execute(self, statement: Any, parameters: Any = None) -> None:
+            return None
+
+        async def fetchone(self) -> None:
+            return None  # no role, publication or slot yet: each is made
+
+    class Connection(Cursor):
+        def cursor(self) -> Cursor:
+            return Cursor()
+
+    async def connect(material: Any, *, autocommit: bool = False) -> Connection:
+        return Connection()
+
+    def warehouse(profile: str, warehouse_id: str, statement: str, **_: Any) -> dict[str, Any]:
+        # Every statement answers one row: the count of the baseline order in the history.
+        return {"manifest": {"schema": {"columns": [{"name": "n"}]}},
+                "result": {"data_array": [["1"]]}}
+
+    monkeypatch.setattr(lifecycle, "_connect", connect)
+    monkeypatch.setattr(lifecycle, "_sql_statement", warehouse)
+    monkeypatch.setattr(gcp_lanes_setup, "prove_batch", lambda *a, **k: None)
+    lines: list[str] = []
+    seal = ensure_round6_lane(api, _lakebase_rounds(full_manifest()),  # type: ignore[arg-type]
+                              outputs(), warehouse_id="w", password="Admin-Pw1",
+                              echo=lines.append, **seams)
+    return seal, lines
+
+
+def created_profiles(api: FakeApi) -> dict[str, Any]:
+    return dict(call[1] for call in api.calls if call[0] == "create_profile")
+
+
+def test_round_sixs_source_profile_verifies_a_chain_with_the_clusters_root(monkeypatch) -> None:
+    # 2026-12-09: the port presented a leaf that does not verify as its own CA, and Datastream
+    # refused it as one; the cluster's root, which AlloyDB's v1beta API offers, verifies it.
+    api = FakeApi()
+    api.roots = [ROOT_PEM]
+    tried: list[tuple[str, int, str]] = []
+
+    def verifies(host: str, port: int, ca: str) -> bool:
+        tried.append((host, port, ca))
+        return ca == ROOT_PEM
+
+    seal, lines = round6_lane(monkeypatch, api, certificate=lambda host, port: PRESENTED_PEM,
+                              verifies=verifies)
+    source = created_profiles(api)["r6-src-source"]["postgresqlProfile"]
+    assert source["sslConfig"] == {"serverVerification": {"caCertificate": ROOT_PEM}}
+    assert [call[1] for call in api.calls if call[0] == "roots"] == [
+        (REGION, "r6-src", "r6-src-primary")]
+    assert tried == [("203.0.113.26", 5432, PRESENTED_PEM), ("203.0.113.26", 5432, ROOT_PEM)]
+    read = lines.index("READ  the r6 instance's certificate from 203.0.113.26:5432")
+    assert lines[read:read + 3] == [
+        "READ  the r6 instance's certificate from 203.0.113.26:5432",
+        "OK    Datastream's CA for the r6 instance: its cluster's root CA",
+        "CREATE Datastream connection profile r6-src-source"]
+    assert seal.source_profile == "r6-src-source" and seal.stream == "r6-src-stream"
+
+
+def test_round_sixs_source_profile_keeps_a_certificate_that_verifies_itself(monkeypatch) -> None:
+    # The CN=unused placeholder, as every earlier install handed it to Datastream.
+    api = FakeApi()
+    api.roots = [ROOT_PEM]
+    _, lines = round6_lane(monkeypatch, api, certificate=lambda host, port: PRESENTED_PEM,
+                           verifies=lambda host, port, ca: ca == PRESENTED_PEM)
+    source = created_profiles(api)["r6-src-source"]["postgresqlProfile"]
+    assert source["sslConfig"] == {"serverVerification": {"caCertificate": PRESENTED_PEM}}
+    assert not [call for call in api.calls if call[0] == "roots"]  # AlloyDB was asked nothing
+    assert "OK    Datastream's CA for the r6 instance: the certificate its port presents" in lines
+
+
+def test_a_run_that_finds_round_sixs_source_profile_reads_no_certificate_and_no_root(
+    monkeypatch,
+) -> None:
+    # The profile holds the CA it was made with, so a resumed run reads neither again, and
+    # nothing about the CA can stop it.
+    api = FakeApi()
+    api.profiles.add("r6-src-source")
+    api.roots = [ROOT_PEM]
+    _, lines = round6_lane(monkeypatch, api,
+                           certificate=lambda host, port: pytest.fail("a certificate was read"),
+                           verifies=lambda host, port, ca: pytest.fail("a CA was tried"))
+    assert not [call for call in api.calls if call[0] == "roots"]
+    assert list(created_profiles(api)) == ["r6-src-bucket"]  # the destination's alone
+    assert not [line for line in lines if "certificate" in line or " CA " in line]
+
+
+#: The error a Datastream create ended in on 2026-12-09, all that its ``error`` said.
+UNKNOWN_ERROR = {"code": 2, "message": "Unknown Error.", "details": [{"reason": "UNKNOWN"}]}
+
+
+def failed_operation(name: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    extra = {} if metadata is None else {"metadata": metadata}
+    return operation(name, done=True, error=UNKNOWN_ERROR, **extra)
+
+
+def test_a_profile_datastream_could_not_validate_names_its_failed_validations() -> None:
+    # 2026-12-09: the installer stopped on "Unknown Error."; the operation's metadata said that
+    # Datastream could not verify the r6 instance's certificate.
+    failed = failed_operation("create-src", {"validationResult": {"validations": [
+        {"code": "VALIDATE_CONNECTIVITY", "state": "FAILED",
+         "message": [{"code": "POSTGRES_SSL_SERVER_VERIFICATION_FAILED", "level": "ERROR"}]},
+        {"code": "A_PASSED_VALIDATION", "state": "PASSED", "message": []},
+        {"code": "A_FAILED_VALIDATION", "state": "FAILED"}]}})
+    api, transport, _ = client([
+        ("GET", "/connectionProfiles/r6-src-source", Response(404, None, {})),
+        ("POST", "/connectionProfiles?connectionProfileId=r6-src-source",
+         ok(operation("create-src"))),
+        ("GET", "/operations/create-src", ok(failed)),
+        ("GET", "/operations/create-src", ok(failed)),
+    ])
+    with pytest.raises(GcpLaneSetupError) as raised:
+        ensure_connection_profile(api, REGION, "r6-src-source", {"displayName": "x"},
+                                  echo=lambda _l: None)
+    assert str(raised.value) == (
+        f"connection profile r6-src-source did not finish: Failed: {UNKNOWN_ERROR}; failed "
+        "validations: VALIDATE_CONNECTIVITY (POSTGRES_SSL_SERVER_VERIFICATION_FAILED), "
+        "A_FAILED_VALIDATION")
+    assert not transport.script  # the operation was read once more, by its name
+    # However many fail, the error carries a bounded account of them after its own words.
+    many = failed_operation("create-many", {"validationResult": {"validations": [
+        {"code": f"VALIDATION_{index}", "state": "FAILED", "message": [{"code": "X" * 40}]}
+        for index in range(50)]}})
+    api, _, _ = client([("GET", "/operations/create-many", ok(many))] * 2)
+    with pytest.raises(GcpLaneSetupError) as bounded:
+        gcp_lanes_setup._wait(api, gcp_lanes_setup.DATASTREAM, operation("create-many"),
+                              "stream r6-src-stream")
+    own = f"stream r6-src-stream did not finish: Failed: {UNKNOWN_ERROR}"
+    assert str(bounded.value).startswith(f"{own}; failed validations: VALIDATION_0 (XXXX")
+    assert len(str(bounded.value)) - len(own) == gcp_lanes_setup._VALIDATIONS_TEXT_LIMIT
+
+
+def test_a_failed_operation_keeps_its_own_error_when_a_second_read_adds_nothing() -> None:
+    # The second read is best effort: one that fails, or names no failed validation, leaves the
+    # error the installer prints as it was.
+    failed = failed_operation("create-stream")
+    passed = failed_operation("create-stream", {"validationResult": {"validations": [
+        {"code": "VALIDATE_CONNECTIVITY", "state": "PASSED"}]}})
+    garbled = failed_operation("create-stream", {"validationResult": {"validations": "garbled"}})
+    for second in ([ok(failed)], [ok(passed)], [ok(garbled)], [ok("not json")],
+                   [error(403, "PERMISSION_DENIED", "denied")],
+                   [OSError("connection reset")] * 5):
+        api, transport, _ = client([
+            ("GET", "/streams/r6-src-stream", Response(404, None, {})),
+            ("POST", "/streams?streamId=r6-src-stream", ok(operation("create-stream"))),
+            ("GET", "/operations/create-stream", ok(failed)),
+            *[("GET", "/operations/create-stream", answer) for answer in second],
+        ])
+        with pytest.raises(GcpLaneSetupError) as raised:
+            ensure_stream(api, REGION, "r6-src-stream", {"displayName": "s"},
+                          echo=lambda _l: None)
+        assert str(raised.value) == (
+            f"stream r6-src-stream did not finish: Failed: {UNKNOWN_ERROR}")
+        assert not transport.script
 
 
 # --- The inventory and the uninstall know the lanes -----------------------------------------------

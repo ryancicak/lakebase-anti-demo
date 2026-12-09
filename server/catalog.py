@@ -718,11 +718,12 @@ GCP_ROUNDS = [
                 "pooling were not compared."
             ),
             (
-                "AlloyDB's direct TLS encrypts without authenticating the server: its port "
-                "presents a certificate no root verifies, so the AlloyDB lane's clients require "
-                "TLS and verify no certificate. Lakebase's lane verifies its endpoint's "
-                "certificate against the public roots. AlloyDB's managed pool asks each client "
-                "for its password inside that TLS channel, and the AlloyDB lane's clients send it."
+                "The AlloyDB lane's clients require TLS and verify no certificate: this round "
+                "was built when AlloyDB's ports presented a certificate no root verified, and "
+                "it does not yet verify the one a new instance's direct port presents. "
+                "Lakebase's lane verifies its endpoint's certificate against the public roots. "
+                "AlloyDB's managed pool asks each client for its password inside that TLS "
+                "channel, and the AlloyDB lane's clients send it."
             ),
             (
                 f"Lakebase's endpoint for this round is fixed at {GCP_ROUND5_LAKEBASE_MIN_CU:g} CU "

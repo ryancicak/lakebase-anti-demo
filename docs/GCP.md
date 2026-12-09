@@ -207,9 +207,11 @@ take no labels, and removal finds them by name.
 - **Round 1 is one corner.** AlloyDB has no automatic scale-to-zero and no wake on connect: an
   instance stopped by its activation policy comes back only on an operator's command. The round
   checks AlloyDB's lane before the bell, times Lakebase alone, and makes no compute comparison.
-- **TLS to AlloyDB is `sslmode=require`.** AlloyDB's direct and pooled ports present a placeholder
-  certificate (`CN=unused`) that no root and no host name can verify, and Google documents
-  `sslmode=require` as the only mode for a direct connection. So every direct connection to
+- **TLS to AlloyDB is `sslmode=require`.** This edition was built when AlloyDB's direct and pooled
+  ports presented a placeholder certificate (`CN=unused`) that no root and no host name could
+  verify, and Google documented `sslmode=require` as the only mode for a direct connection. Since
+  2026-12-09 a new instance's direct port presents a certificate that chains to its cluster's
+  root CA, and this edition does not verify it yet. So every direct connection to
   AlloyDB encrypts without authenticating the server: the installer's, the App's, the Round 4
   batch's, and the competitor lane's Round 5 gate and clients. Round 5's card says so. The App's
   connections accept only SCRAM authentication, so its password never crosses in a form an
@@ -218,7 +220,8 @@ take no labels, and removal finds them by name.
   keeps `verify-full` against the public roots. AlloyDB's managed pool asks each client for its
   password inside that channel, and the competitor lane's gate and clients send it; the Lakebase
   lane's clients stay on `verify-full`. Datastream is the exception: its connection profile
-  verifies the instance's own certificate, read off its port at install.
+  verifies the instance's certificate, against the placeholder itself where the port still
+  presents that, and against the cluster's root CA otherwise; the installer picks at install.
 - **Rounds 2 and 3: two operations, both on the clock.** AlloyDB restores a cluster to a new
   cluster, and a cluster serves nothing until it has a primary instance, so the lane creates one,
   2 vCPU / 16 GiB basic like its source. AlloyDB publishes no latest restorable time, so the restore

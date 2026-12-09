@@ -43,6 +43,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 ALLOYDB = "https://alloydb.googleapis.com/v1"
+#: AlloyDB's beta API, read for one thing the v1 API does not return: a cluster's root CA, in the
+#: cluster's ``certificateAuthorityInfo`` and its instances' ``connectionInfo`` (2026-12-09).
+ALLOYDB_V1BETA = "https://alloydb.googleapis.com/v1beta"
 COMPUTE = "https://compute.googleapis.com/compute/v1"
 SECRET_MANAGER = "https://secretmanager.googleapis.com/v1"
 PUBSUB = "https://pubsub.googleapis.com/v1"
@@ -532,6 +535,39 @@ class GcpClient:
     def get_instance(self, region: str, cluster: str, instance: str) -> dict[str, Any] | None:
         return self._read(f"{ALLOYDB}/{self.instance_path(region, cluster, instance)}",
                           f"instance {instance}")
+
+    def cluster_root_certificates(
+        self, region: str, cluster: str, instance: str
+    ) -> Iterator[str]:
+        """The root CA certificates AlloyDB offers for a cluster's instance, as PEM, in the order
+        to try them: the cluster's ``certificateAuthorityInfo.rootCaCert``, then the instance's
+        ``connectionInfo.pemCertificateChain`` as one bundle. Only the v1beta API returns either.
+
+        Each is read only when it is asked for: a caller the cluster's root satisfies never makes
+        the second read, so nothing about that read can stop it. Anything absent, empty or without
+        a certificate is skipped, and so is a duplicate (the chain held the cluster's root alone
+        on 2026-12-09); a read that answers 404 adds nothing.
+        """
+
+        def pem(text: Any) -> str | None:
+            if not isinstance(text, str) or "BEGIN CERTIFICATE" not in text:
+                return None
+            return text.strip() + "\n"
+
+        found = self._read(f"{ALLOYDB_V1BETA}/{self.cluster_path(region, cluster)}",
+                           f"cluster {cluster}") or {}
+        authority = found.get("certificateAuthorityInfo")
+        root = pem(authority.get("rootCaCert") if isinstance(authority, dict) else None)
+        if root is not None:
+            yield root
+        info = self._read(f"{ALLOYDB_V1BETA}/{self.instance_path(region, cluster, instance)}"
+                          "/connectionInfo", f"instance {instance}'s connection info") or {}
+        chain = info.get("pemCertificateChain")
+        held = [item.strip() for item in chain if isinstance(item, str)
+                and "BEGIN CERTIFICATE" in item] if isinstance(chain, list) else []
+        bundle = pem("\n".join(held))
+        if bundle is not None and bundle != root:
+            yield bundle
 
     def list_clusters(self, region: str) -> list[dict[str, Any]]:
         return self._list(f"{ALLOYDB}/{self.location_path(region)}/clusters", "clusters",

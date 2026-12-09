@@ -489,6 +489,82 @@ def test_a_delete_of_a_cluster_already_gone_is_done() -> None:
     assert api.delete_cluster(REGION, "other")["name"].endswith("op-d")
 
 
+def pem(body: str) -> str:
+    """A PEM-shaped placeholder: the client checks the shape, never the bytes."""
+
+    return f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"
+
+
+def root_certificates(cluster: Response, info: Response) -> list[str]:
+    """`cluster_root_certificates` for r6's cluster, the cluster read answering `cluster` and the
+    instance's connection info `info`."""
+
+    api, _, _ = client([("GET", "/clusters/r6-src", cluster), ("GET", "/connectionInfo", info)])
+    return list(api.cluster_root_certificates(REGION, "r6-src", "r6-src-primary"))
+
+
+def test_a_clusters_root_ca_is_read_from_alloydbs_v1beta_api_and_offered_once() -> None:
+    # The v1 API returns neither field (2026-12-09). That day the instance's chain held the
+    # cluster's root alone, so the two reads offer one CA, however each one ends its lines.
+    root = pem("cm9vdA==")
+    api, transport, _ = client([
+        ("GET", "/clusters/r6-src", ok({"certificateAuthorityInfo": {"rootCaCert": root}})),
+        ("GET", "/connectionInfo", ok({"pemCertificateChain": [root.strip()]})),
+    ])
+    assert list(api.cluster_root_certificates(REGION, "r6-src", "r6-src-primary")) == [root]
+    cluster = (f"https://alloydb.googleapis.com/v1beta/projects/{PROJECT}/locations/{REGION}"
+               "/clusters/r6-src")
+    assert [(method, url) for method, url, _ in transport.calls] == [
+        ("GET", cluster), ("GET", f"{cluster}/instances/r6-src-primary/connectionInfo")]
+
+
+def test_the_instances_chain_is_read_only_when_the_clusters_root_did_not_do() -> None:
+    # A caller the cluster's root satisfies takes it and stops, so the second read is never made
+    # and a refusal of it cannot stop an install that already has its CA. One that asks on gets
+    # that read's own answer.
+    root = pem("cm9vdA==")
+    api, transport, _ = client([
+        ("GET", "/clusters/r6-src", ok({"certificateAuthorityInfo": {"rootCaCert": root}})),
+        ("GET", "/connectionInfo", error(403, "PERMISSION_DENIED", "denied")),
+    ])
+    offered = api.cluster_root_certificates(REGION, "r6-src", "r6-src-primary")
+    assert next(offered) == root
+    assert len(transport.calls) == 1
+    with pytest.raises(GcpError, match="r6-src-primary's connection info could not be read"):
+        next(offered)
+    assert len(transport.calls) == 2
+
+
+def test_each_root_ca_alloydb_offers_is_kept_in_order_and_nothing_else_is() -> None:
+    root, intermediate = pem("cm9vdA=="), pem("aW50ZXJtZWRpYXRl")
+    with_root = ok({"certificateAuthorityInfo": {"rootCaCert": root}})
+    chain = ok({"pemCertificateChain": [intermediate, "not a certificate", root]})
+    bundle = f"{intermediate}{root}"
+    missing = Response(404, None, {})
+    # The cluster's root first, then the instance's chain as one bundle of its certificates.
+    assert root_certificates(with_root, chain) == [root, bundle]
+    assert root_certificates(with_root, ok({"name": "info"})) == [root]
+    assert root_certificates(ok({"name": "r6-src"}), chain) == [bundle]
+    assert root_certificates(missing, chain) == [bundle]
+    assert root_certificates(with_root, missing) == [root]
+    # Absent, empty or not a certificate: nothing to try.
+    assert root_certificates(missing, missing) == []
+    assert root_certificates(ok({"certificateAuthorityInfo": {"rootCaCert": ""}}),
+                             ok({"pemCertificateChain": []})) == []
+    assert root_certificates(ok({"certificateAuthorityInfo": "root"}),
+                             ok({"pemCertificateChain": ["not a certificate", 7]})) == []
+
+
+def test_a_refused_read_of_a_clusters_root_ca_is_a_gcp_error() -> None:
+    with pytest.raises(GcpError, match="cluster r6-src could not be read: PERMISSION") as cut:
+        root_certificates(error(403, "PERMISSION_DENIED", "denied"),
+                          ok({"pemCertificateChain": [pem("cm9vdA==")]}))
+    assert (cut.value.status, cut.value.code) == (403, "PERMISSION_DENIED")
+    with pytest.raises(GcpError, match="r6-src-primary's connection info could not be read"):
+        root_certificates(ok({"certificateAuthorityInfo": {"rootCaCert": pem("cm9vdA==")}}),
+                          error(403, "PERMISSION_DENIED", "denied"))
+
+
 def test_every_page_of_the_regions_backups_is_read() -> None:
     # A backup outlives its cluster, so the uninstall reads AlloyDB's own list after the destroy.
     base = f"{ALLOYDB}/projects/{PROJECT}/locations/{REGION}/backups"

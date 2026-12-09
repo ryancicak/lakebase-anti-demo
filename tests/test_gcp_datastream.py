@@ -4,14 +4,24 @@ stream's bodies, states and files over a scripted Google API.
 Datastream, Dataproc, the r6 cluster and the Delta history are faked. A bout resumes the paused
 stream and submits one merge batch, which lands the order committed after the bell in the history
 after a cold start (resume 66 s, first file 20 s, batch 130 s in Phase 0; milliseconds here).
-Identifiers are placeholders.
+The CA the source profile verifies the instance with is chosen against a local stand-in for its
+port on 127.0.0.1, serving certificates each test makes for itself. Identifiers are placeholders.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ipaddress
+import socket
+import ssl
+import struct
+import threading
 import time
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,10 +32,12 @@ from server.gcp_datastream import (
     DatastreamLaneError,
     Round6DatastreamLane,
     StreamControl,
+    certificate_verifies,
     destination_profile_body,
     gs_split,
     new_objects,
     server_certificate,
+    server_verification_ca,
     set_stream_state,
     source_profile_body,
     stream_body,
@@ -58,6 +70,226 @@ def test_the_instances_certificate_is_read_as_pem_from_its_direct_port() -> None
 
     pem = server_certificate("203.0.113.26", 5432, handshake=handshake)
     assert pem.startswith(PEM_MARK) and seen == [("203.0.113.26", 5432)]
+
+
+# --- The CA Datastream verifies the instance with -------------------------------------------------
+
+PRESENTED = f"{PEM_MARK}\nbGVhZg==\n-----END CERTIFICATE-----\n"
+ROOT = f"{PEM_MARK}\ncm9vdA==\n-----END CERTIFICATE-----\n"
+OTHER_ROOT = f"{PEM_MARK}\nb3RoZXI=\n-----END CERTIFICATE-----\n"
+
+
+def test_a_certificate_that_verifies_itself_is_the_ca_and_alloydb_is_asked_for_nothing() -> None:
+    # The CN=unused placeholder is its own CA, and is handed to Datastream as before.
+    tried: list[tuple[str, int, str]] = []
+
+    def verifies(host: str, port: int, ca: str) -> bool:
+        tried.append((host, port, ca))
+        return ca == PRESENTED
+
+    assert server_verification_ca(
+        "203.0.113.26", 5432, presented=lambda host, port: PRESENTED, verifies=verifies,
+        roots=lambda: pytest.fail("AlloyDB was asked for a root CA")) == (
+        PRESENTED, "the certificate its port presents")
+    assert tried == [("203.0.113.26", 5432, PRESENTED)]
+
+
+def test_a_chain_is_verified_with_the_first_root_alloydb_offers_that_verifies_it() -> None:
+    # 2026-12-09: the port's leaf is not its own CA, so the cluster's root is tried, in order.
+    tried: list[str] = []
+
+    def verifies(host: str, port: int, ca: str) -> bool:
+        tried.append(ca)
+        return ROOT in ca
+
+    def choose(offers: list[str]) -> tuple[str, str]:
+        return server_verification_ca("203.0.113.26", 5432, presented=lambda host, port: PRESENTED,
+                                      verifies=verifies, roots=lambda: offers)
+
+    assert choose([ROOT, f"{ROOT}{OTHER_ROOT}"]) == (ROOT, "its cluster's root CA")
+    assert tried == [PRESENTED, ROOT]  # the first that verifies; the bundle after it is not tried
+    tried.clear()
+    assert choose([OTHER_ROOT, ROOT]) == (ROOT, "its cluster's root CA")
+    assert tried == [PRESENTED, OTHER_ROOT, ROOT]
+
+
+def test_a_chain_no_offered_root_verifies_leaves_datastream_no_ca_and_says_why() -> None:
+    def choose(offers: list[str]) -> tuple[str, str]:
+        return server_verification_ca("203.0.113.26", 5432, presented=lambda host, port: PRESENTED,
+                                      verifies=lambda host, port, ca: False, roots=lambda: offers)
+
+    with pytest.raises(DatastreamLaneError, match="AlloyDB offered no root CA for its cluster") as (
+            nothing):
+        choose([])
+    with pytest.raises(DatastreamLaneError, match="the root CA AlloyDB offers for its cluster does "
+                                                  "not verify the port either") as refused:
+        choose([ROOT])
+    for raised in (nothing, refused):
+        message = str(raised.value)
+        assert "does not verify itself" in message and "no CA to use" in message
+        assert "203.0.113" not in message and "5432" not in message  # no address in the error
+    assert str(nothing.value) != str(refused.value)
+
+
+#: PostgreSQL's SSLRequest, which a client sends before it asks the port for TLS.
+SSL_REQUEST = struct.pack("!II", 8, 80877103)
+
+
+def der(pem: str) -> bytes:
+    return ssl.PEM_cert_to_DER_cert(pem)
+
+
+def cluster_pki(tmp_path: Path) -> SimpleNamespace:
+    """A cluster's certificates as port 5432 presented them on 2026-12-09, made for one test and
+    kept in memory and `tmp_path` alone: the cluster's root, an intermediate (a CA, path length 0)
+    and a leaf for 127.0.0.1, served with the intermediate; another cluster's root of the same
+    name; and a self-signed placeholder like ``CN=unused``. Each is PEM; ``chain`` and ``alone``
+    are the (certificates, key) files the two kinds of port serve."""
+
+    pytest.importorskip("cryptography")
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    begins = datetime.now(UTC) - timedelta(hours=1)
+
+    def issue(name: str, key: Any, *, signer: tuple[Any, Any] | None = None, ca: bool,
+              path_length: int | None = None, names: tuple[Any, ...] = ()) -> Any:
+        """`name`'s certificate for `key`, signed by `signer` (a certificate and its key), or
+        self-signed."""
+
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        issuer, signing_key = (signer[0].subject, signer[1]) if signer else (subject, key)
+        builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
+                   .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(begins).not_valid_after(begins + timedelta(days=1))
+                   .add_extension(x509.BasicConstraints(ca=ca, path_length=path_length),
+                                  critical=True))
+        if names:
+            builder = builder.add_extension(x509.SubjectAlternativeName(list(names)),
+                                            critical=False)
+        return builder.sign(signing_key, hashes.SHA256())
+
+    def text(certificate: Any) -> str:
+        return certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+    def served(name: str, certificates: list[Any], key: Any) -> tuple[Path, Path]:
+        chain, private = tmp_path / f"{name}.pem", tmp_path / f"{name}.key"
+        chain.write_text("".join(text(item) for item in certificates), encoding="ascii")
+        private.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                              serialization.PrivateFormat.PKCS8,
+                                              serialization.NoEncryption()))
+        return chain, private
+
+    root_key, middle_key, leaf_key, other_key, alone_key = (
+        ec.generate_private_key(ec.SECP256R1()) for _ in range(5))
+    root = issue("root.alloydb", root_key, ca=True)
+    intermediate = issue("server.alloydb", middle_key, signer=(root, root_key), ca=True,
+                         path_length=0)
+    leaf = issue("instance.server.alloydb", leaf_key, signer=(intermediate, middle_key), ca=False,
+                 names=(x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                        x509.DNSName("localhost")))
+    other_root = issue("root.alloydb", other_key, ca=True)
+    placeholder = issue("unused", alone_key, ca=False, names=(x509.DNSName("localhost"),))
+    return SimpleNamespace(
+        root=text(root), intermediate=text(intermediate), leaf=text(leaf),
+        other_root=text(other_root), placeholder=text(placeholder),
+        chain=served("chain", [leaf, intermediate], leaf_key),
+        alone=served("placeholder", [placeholder], alone_key))
+
+
+@contextlib.contextmanager
+def postgres_port(served: tuple[Path, Path] | None, *,
+                  answer: bytes = b"S") -> Iterator[tuple[int, list[bytes]]]:
+    """A stand-in for AlloyDB's direct port on 127.0.0.1, for one client after another until the
+    block ends: it reads each client's first 8 bytes, answers `answer`, and after ``S`` serves TLS
+    with `served` (certificates and key). Yields the port and the 8 bytes each client sent."""
+
+    context = None
+    if served is not None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*served)
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(0.1)
+    requests: list[bytes] = []
+    done = threading.Event()
+
+    def serve() -> None:
+        while not done.is_set():
+            try:
+                accepted, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with accepted:
+                try:
+                    accepted.settimeout(5.0)
+                    request = b""
+                    while len(request) < 8 and (more := accepted.recv(8 - len(request))):
+                        request += more
+                    requests.append(request)
+                    accepted.sendall(answer)
+                    if context is not None and answer == b"S":
+                        with context.wrap_socket(accepted, server_side=True):
+                            pass
+                except OSError:
+                    pass  # a client that refused the certificate, or hung up
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()[1], requests
+    finally:
+        done.set()
+        thread.join(timeout=5.0)
+        listener.close()
+
+
+def test_a_ca_verifies_a_chain_only_as_the_root_the_port_does_not_send(tmp_path: Path) -> None:
+    # 2026-12-09: Datastream refused the leaf, the intermediate and the pair as the CA and took
+    # the cluster's root, in either order beside the intermediate. A handshake that allows no
+    # partial chain answers the same, on every Python CI runs.
+    pki = cluster_pki(tmp_path)
+    with postgres_port(pki.chain) as (port, requests):
+        def verifies(ca: str) -> bool:
+            return certificate_verifies("127.0.0.1", port, ca)
+
+        assert verifies(pki.leaf) is False
+        assert verifies(pki.intermediate) is False
+        assert verifies(pki.leaf + pki.intermediate) is False
+        assert verifies(pki.root) is True
+        assert verifies(pki.root + pki.intermediate) is True
+        assert verifies(pki.intermediate + pki.root) is True
+        assert verifies(pki.other_root) is False  # another cluster's root, of the same name
+        # The installer's own reads end to end: the port's leaf, then the root that verifies it.
+        presented = server_certificate("127.0.0.1", port)
+        chosen = server_verification_ca("127.0.0.1", port,
+                                        roots=lambda: [pki.other_root, pki.root])
+    assert der(presented) == der(pki.leaf)
+    assert chosen == (pki.root, "its cluster's root CA")
+    assert requests and set(requests) == {SSL_REQUEST}
+
+
+def test_a_self_signed_placeholder_verifies_as_its_own_ca_and_with_no_other(tmp_path: Path) -> None:
+    pki = cluster_pki(tmp_path)
+    with postgres_port(pki.alone) as (port, _):
+        assert certificate_verifies("127.0.0.1", port, pki.placeholder) is True
+        assert certificate_verifies("127.0.0.1", port, pki.root) is False
+        chosen, which = server_verification_ca(
+            "127.0.0.1", port, roots=lambda: pytest.fail("AlloyDB was asked for a root CA"))
+    assert der(chosen) == der(pki.placeholder) and which == "the certificate its port presents"
+
+
+def test_a_port_that_offers_no_tls_is_an_error_not_a_failed_verification(tmp_path: Path) -> None:
+    pki = cluster_pki(tmp_path)
+    with postgres_port(None, answer=b"N") as (port, requests):
+        with pytest.raises(DatastreamLaneError, match="did not offer TLS"):
+            certificate_verifies("127.0.0.1", port, pki.root)
+        with pytest.raises(DatastreamLaneError, match="did not offer TLS"):
+            server_certificate("127.0.0.1", port)
+    assert requests == [SSL_REQUEST, SSL_REQUEST]
 
 
 def test_the_profiles_and_the_stream_take_the_shapes_phase_zero_proved() -> None:

@@ -20,7 +20,9 @@ order Phase 0 (2026-11-09) learned it (GCP design 6.4, 6.6 and 8.3 step 7):
   waited for, the merge batch turns the files into the Delta history, Unity Catalog registers the
   history as an external table **after** that first write (an empty `LOCATION` makes a table with
   no columns, FINDINGS 22), and the stream is paused. The connection profile verifies the
-  instance's own certificate (FINDINGS 16), fetched here from port 5432.
+  instance against the certificate port 5432 presents where that is self-signed (FINDINGS 16),
+  and against the cluster's root CA where the port presents a chain (2026-12-09), chosen here
+  only when the profile is created.
 * **Each lane runs once, cold, before it is sealed,** and the seal names only what that run used.
   A lane whose run didn't land is left unsealed, and its round races Lakebase alone, saying so.
 * **Idempotent and resumable:** every step asks before it creates (a profile, a stream, a role, a
@@ -53,9 +55,11 @@ from .gcp_datastream import (
     STREAM_PAUSED,
     STREAM_RUNNING,
     DatastreamLaneError,
+    certificate_verifies,
     destination_profile_body,
     gs_split,
     server_certificate,
+    server_verification_ca,
     set_stream_state,
     source_profile_body,
     stream_body,
@@ -135,6 +139,8 @@ DATASTREAM_AGENT_ROLES: tuple[str, ...] = (
 PROOF_BOUND_SECONDS = 1800.0
 PROOF_POLL_SECONDS = 10.0
 OPERATION_BOUND_SECONDS = 900.0
+#: How much of a failed operation's validations its error carries (`_failed_validations`).
+_VALIDATIONS_TEXT_LIMIT = 400
 _PASSWORD_CLASSES = (string.ascii_uppercase, string.ascii_lowercase, string.digits, "-_.")
 
 
@@ -486,22 +492,53 @@ def ensure_datastream_agent_roles(
     return agent
 
 
+def _failed_validations(api: GcpClient, service: str, operation: Mapping[str, Any]) -> str:
+    """The validations an operation that did not succeed names as FAILED, with their message
+    codes, from one more read of it by its name; empty when it names none or cannot be read.
+
+    Datastream's error for a source profile it could not verify said only "Unknown Error." on
+    2026-12-09; the operation's ``metadata.validationResult`` said why."""
+
+    try:
+        polled = api.request("GET", f"{service}/{operation.get('name')}")
+        body = polled.body if polled.status == 200 and isinstance(polled.body, dict) else {}
+        result = (body.get("metadata") or {}).get("validationResult") or {}
+        failed: list[str] = []
+        for validation in result.get("validations") or []:
+            if validation.get("state") != "FAILED":
+                continue
+            codes = [str(message["code"]) for message in validation.get("message") or []
+                     if message.get("code")]
+            name = str(validation.get("code") or "UNKNOWN")
+            failed.append(f"{name} ({', '.join(codes)})" if codes else name)
+    except Exception:  # noqa: BLE001 - best effort: the operation's own error stands without it
+        return ""
+    if not failed:
+        return ""
+    return f"; failed validations: {', '.join(failed)}"[:_VALIDATIONS_TEXT_LIMIT]
+
+
 def _wait(api: GcpClient, service: str, operation: Mapping[str, Any], what: str) -> Any:
     state, detail = api.wait_operation(service, operation, bound_seconds=OPERATION_BOUND_SECONDS)
     if state != "Succeeded":
-        raise GcpLaneSetupError(f"{what} did not finish: {state}: {detail}")
+        failed = _failed_validations(api, service, operation)
+        raise GcpLaneSetupError(f"{what} did not finish: {state}: {detail}{failed}")
     return detail
 
 
 def ensure_connection_profile(
-    api: GcpClient, region: str, profile: str, body: Mapping[str, Any], *,
+    api: GcpClient, region: str, profile: str,
+    body: Mapping[str, Any] | Callable[[], Mapping[str, Any]], *,
     echo: Callable[[str], None],
 ) -> str:
-    """The profile's resource name, created (and validated by Datastream) unless it exists."""
+    """The profile's resource name, created (and validated by Datastream) unless it exists. A
+    `body` that is a function is called only to create the profile, so a run that finds the
+    source profile reads no certificate and asks AlloyDB for no root CA."""
 
     if api.get_connection_profile(region, profile) is None:
+        built = body() if callable(body) else body
         echo(f"CREATE Datastream connection profile {profile}")
-        _wait(api, DATASTREAM, api.create_connection_profile(region, profile, body),
+        _wait(api, DATASTREAM, api.create_connection_profile(region, profile, built),
               f"connection profile {profile}")
     return f"{api.connection_profile_path(region, profile)}"
 
@@ -526,6 +563,7 @@ def ensure_round6_lane(
     api: GcpClient, manifest: DemoManifest, outputs: Mapping[str, Any], *,
     warehouse_id: str, password: str, echo: Callable[[str], None],
     certificate: Callable[[str, int], str] = server_certificate,
+    verifies: Callable[[str, int, str], bool] = certificate_verifies,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> GcpDatastreamLaneSeal:
     """Round 6's AlloyDB lane, proven by one start, one file and one merge that land the baseline
@@ -599,12 +637,23 @@ def ensure_round6_lane(
     destination_profile = f"{cluster.cluster}-bucket"
     stream = f"{cluster.cluster}-stream"
     root_path = f"/{str(prefixes['datastream']).strip('/')}"
-    echo(f"READ  the r6 instance's certificate from {cluster.public_ip}:{cluster.port}")
-    pem = certificate(cluster.public_ip, cluster.port)
-    source_name = ensure_connection_profile(api, gcp.region, source_profile, source_profile_body(
-        display_name=f"Lakebase Anti-Demo {manifest.run_id} r6 AlloyDB", host=cluster.public_ip,
-        port=cluster.port, username=ROUND6_REPLICATION_ROLE, password=replication_password,
-        database=database, ca_certificate=pem, labels=labels), echo=echo)
+    host = cluster.public_ip
+
+    def source_body() -> dict[str, Any]:
+        # The CA is chosen only to create the profile: a run that finds it reads nothing new.
+        echo(f"READ  the r6 instance's certificate from {host}:{cluster.port}")
+        pem, which = server_verification_ca(
+            host, cluster.port, presented=certificate, verifies=verifies,
+            roots=lambda: api.cluster_root_certificates(gcp.region, cluster.cluster,
+                                                        cluster.instance))
+        echo(f"OK    Datastream's CA for the r6 instance: {which}")
+        return source_profile_body(
+            display_name=f"Lakebase Anti-Demo {manifest.run_id} r6 AlloyDB", host=host,
+            port=cluster.port, username=ROUND6_REPLICATION_ROLE, password=replication_password,
+            database=database, ca_certificate=pem, labels=labels)
+
+    source_name = ensure_connection_profile(api, gcp.region, source_profile, source_body,
+                                            echo=echo)
     # Datastream's agent exists once the API has been used; the first profile does that.
     ensure_datastream_agent_roles(api, gcp.bucket, echo=echo)
     destination_name = ensure_connection_profile(api, gcp.region, destination_profile,
