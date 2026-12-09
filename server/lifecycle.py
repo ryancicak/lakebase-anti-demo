@@ -8000,6 +8000,24 @@ _ROUND4_PARK_MIN_HEALTHY_SECONDS = 90.0
 _ROUND4_POST_PARK_SETTLE_SECONDS = 120.0
 #: How many times setup starts again and re-parks a pipeline whose park left the table offline.
 _ROUND4_PARK_REPAIRS = 1
+#: At setup's closing check, how long the parked synced table must read clear of
+#: SYNCED_TABLE_OFFLINE_FAILED, unbroken, before the checks run again.
+#:
+#: One clear read was not enough. On 2026-12-08 a fresh install's closing check read the parked
+#: table as OFFLINE_FAILED about 45 minutes after its park; the wait's first read was clear, and
+#: the next pass read OFFLINE_FAILED again, so the install stopped. Three minutes later, and at
+#: every read since, both views read SYNCED_TABLE_ONLINE_PIPELINE_FAILED, the shape every settled
+#: park leaves, with no update or error in the pipeline's log after the park. On 2026-12-03 the
+#: service had said it for under five minutes too.
+_ROUND4_CLOSING_STEADY_SECONDS = 120.0
+#: How long setup's closing check gives the table to read clear for that long.
+_ROUND4_CLOSING_CLEAR_SECONDS = 600.0
+#: The longest gap between two reads that still counts as watching the table. A read that
+#: stalls, or is asked again after a dropped connection, saw nothing in between, so after a gap
+#: longer than this the unbroken count starts again.
+_ROUND4_STEADY_READ_GAP_SECONDS = 30.0
+#: How many more closing passes setup runs while their only failure is that read.
+_ROUND4_CLOSING_LOOKS = 2
 #: The newest-update states in which the pipeline is still bringing the synced table online.
 _ROUND4_UNSETTLED_UPDATE_STATES = frozenset(
     {
@@ -8052,15 +8070,39 @@ def _round4_synced_table_reads_offline_failed(
     }
 
 
-def _round4_offline_failed_clears(manifest: DemoManifest, names: dict[str, str]) -> bool:
-    """Whether the synced table leaves SYNCED_TABLE_OFFLINE_FAILED within the post-park bound."""
+def _round4_offline_failed_clears(
+    manifest: DemoManifest,
+    names: dict[str, str],
+    *,
+    steady_seconds: float = 0.0,
+    bound_seconds: float = _ROUND4_POST_PARK_SETTLE_SECONDS,
+) -> bool:
+    """Whether the synced table leaves SYNCED_TABLE_OFFLINE_FAILED within ``bound_seconds``.
 
-    deadline = time.monotonic() + _ROUND4_POST_PARK_SETTLE_SECONDS
-    while _round4_synced_table_reads_offline_failed(manifest, names):
-        if time.monotonic() >= deadline:
+    With ``steady_seconds`` it must also stay clear of it that long, unbroken: a read of
+    OFFLINE_FAILED starts the count again, and so does a read more than
+    `_ROUND4_STEADY_READ_GAP_SECONDS` after the one before it, because nothing watched the table
+    in between. Without, the first clear read is enough.
+    """
+
+    deadline = time.monotonic() + bound_seconds
+    clear_since: float | None = None
+    last_read: float | None = None
+    while True:
+        now = time.monotonic()
+        offline = _round4_synced_table_reads_offline_failed(manifest, names)
+        unwatched = last_read is not None and now - last_read > _ROUND4_STEADY_READ_GAP_SECONDS
+        last_read = now
+        if offline:
+            clear_since = None
+        else:
+            if clear_since is None or unwatched:
+                clear_since = now
+            if now - clear_since >= steady_seconds:
+                return True
+        if now >= deadline:
             return False
         time.sleep(3)
-    return True
 
 
 def _round4_pipeline_parked(manifest: DemoManifest, pipeline_id: str) -> bool:
@@ -8130,6 +8172,8 @@ def _park_round4_pipeline(
     *,
     settle_names: dict[str, str] | None = None,
     repairs_left: int = _ROUND4_PARK_REPAIRS,
+    steady_seconds: float = 0.0,
+    clear_bound_seconds: float = _ROUND4_POST_PARK_SETTLE_SECONDS,
 ) -> None:
     """Stop Round 4's pipeline and wait until it is parked. A parked one costs one read.
 
@@ -8147,6 +8191,10 @@ def _park_round4_pipeline(
     left within `_ROUND4_POST_PARK_SETTLE_SECONDS`, setup starts the pipeline again, lets it
     settle and parks it once more, at most `_ROUND4_PARK_REPAIRS` times. A table still offline
     after that is left as it is, for the closing check to refuse as before.
+
+    Setup's closing check asks for more (``steady_seconds`` and ``clear_bound_seconds``, the
+    same on the re-park): the table must stay clear of the state that long, unbroken, because
+    there the service has said it, taken it back and said it again within minutes.
     """
 
     from .model_score_live import pipeline_signals_are_healthy
@@ -8201,15 +8249,27 @@ def _park_round4_pipeline(
             )
         time.sleep(3)
 
-    if settle_names is None or _round4_offline_failed_clears(manifest, settle_names):
+    if settle_names is None or _round4_offline_failed_clears(
+        manifest,
+        settle_names,
+        steady_seconds=steady_seconds,
+        bound_seconds=clear_bound_seconds,
+    ):
         return
     if repairs_left <= 0:
-        print(
-            "WAIT  Round 4's synced table still reads SYNCED_TABLE_OFFLINE_FAILED "
-            f"{_ROUND4_POST_PARK_SETTLE_SECONDS:.0f}s after its park; leaving it to the "
-            "closing check",
-            flush=True,
-        )
+        if steady_seconds > 0:
+            print(
+                "WAIT  Round 4's synced table did not read clear of SYNCED_TABLE_OFFLINE_FAILED "
+                f"for {steady_seconds:.0f}s unbroken within {clear_bound_seconds:.0f}s of its "
+                "park; leaving it to the closing check",
+                flush=True,
+            )
+        else:
+            print(
+                "WAIT  Round 4's synced table still reads SYNCED_TABLE_OFFLINE_FAILED "
+                f"{clear_bound_seconds:.0f}s after its park; leaving it to the closing check",
+                flush=True,
+            )
         return
     print(
         "REPAIR Round 4's synced table read SYNCED_TABLE_OFFLINE_FAILED after its park; "
@@ -8228,7 +8288,12 @@ def _park_round4_pipeline(
         _park_round4_pipeline(manifest, pipeline_id)
         return
     _park_round4_pipeline(
-        manifest, pipeline_id, settle_names=settle_names, repairs_left=repairs_left - 1
+        manifest,
+        pipeline_id,
+        settle_names=settle_names,
+        repairs_left=repairs_left - 1,
+        steady_seconds=steady_seconds,
+        clear_bound_seconds=clear_bound_seconds,
     )
 
 
@@ -14721,8 +14786,10 @@ def _setup_once(
     manifest = _prepare_and_reseal_round6_aws(manifest, timeout=timeout_seconds)
     _keep_lease_current(manifest)
     failures, reasons = _setup_closing_checks(timeout_seconds)
-    if (
+    looks_left = _ROUND4_CLOSING_LOOKS
+    while (
         failures
+        and looks_left > 0
         and manifest.round4 is not None
         and all(
             name == "round4_managed_sync" and "SYNCED_TABLE_OFFLINE_FAILED" in detail
@@ -14735,14 +14802,20 @@ def _setup_once(
         # 43 minutes after its park. Minutes later both views read it online again and the same
         # check passed, with no update or error in the pipeline's log between. So a closing check
         # that fails on that alone gives the table what its park gets (`_park_round4_pipeline`:
-        # the post-park wait, and only then one start, settle and re-park) and checks once more,
-        # but only behind a pipeline that reads parked, because setup must never settle and park
-        # a pipeline something else may be using. Any other failure, and anything the second
-        # pass fails, stops setup as before.
+        # a wait for the state to clear, and only then one start, settle and re-park) and checks
+        # again, but only behind a pipeline that reads parked, because setup must never settle
+        # and park a pipeline something else may be using. On 2026-12-08 the wait's first read
+        # was clear and the next pass read OFFLINE_FAILED again, so here the table must read
+        # clear for `_ROUND4_CLOSING_STEADY_SECONDS` unbroken, and a pass that fails on that
+        # alone again gets another look, `_ROUND4_CLOSING_LOOKS` in all. Any other failure, and
+        # anything the last pass fails, stops setup as before.
+        looks_left -= 1
         print(
             "WAIT  Round 4's synced table read SYNCED_TABLE_OFFLINE_FAILED at the closing "
-            "check, with its pipeline parked; giving it the post-park wait "
-            f"(up to {_ROUND4_POST_PARK_SETTLE_SECONDS:.0f}s), then checking once more",
+            "check, with its pipeline parked; waiting until it reads clear of that for "
+            f"{_ROUND4_CLOSING_STEADY_SECONDS:.0f}s unbroken (up to "
+            f"{_ROUND4_CLOSING_CLEAR_SECONDS:.0f}s, and failing that one start, settle and "
+            "re-park), then checking once more",
             flush=True,
         )
         _park_round4_pipeline(
@@ -14750,6 +14823,8 @@ def _setup_once(
             manifest.round4.pipeline_id,
             settle_names=_round4_names(manifest),
             repairs_left=_ROUND4_PARK_REPAIRS,
+            steady_seconds=_ROUND4_CLOSING_STEADY_SECONDS,
+            clear_bound_seconds=_ROUND4_CLOSING_CLEAR_SECONDS,
         )
         failures, reasons = _setup_closing_checks(timeout_seconds)
     if failures:

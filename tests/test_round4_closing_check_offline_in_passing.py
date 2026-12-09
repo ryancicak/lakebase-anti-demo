@@ -10,7 +10,13 @@ pipeline's log.
 So a closing check that fails on that alone, behind a pipeline that reads parked, gives the table
 what its park gets (`lifecycle._park_round4_pipeline`) and checks once more. A pipeline that is
 running, or that cannot be read, is never settled and parked by it: setup stops at once, as on
-any other failure, and as on anything the second pass fails.
+any other failure, and as on anything the last pass fails.
+
+2026-12-08, a fresh AWS install, the same way about 45 minutes after the park, except that the
+wait's first read was clear and the next pass read OFFLINE_FAILED again: the service said it,
+took it back and said it again. So the wait asks for the table to read clear for
+`_ROUND4_CLOSING_STEADY_SECONDS` unbroken, and a pass that fails on that alone again gets another
+look, `_ROUND4_CLOSING_LOOKS` in all.
 """
 
 from __future__ import annotations
@@ -35,6 +41,8 @@ ORPHAN = Check("resource_reconciliation", False, "1 orphan(s), 0 missing")
 RESUMING = Check("aurora_scale_zero", False, "Aurora is still resuming")
 ADVISORY = Check("operator_ingress", False, "this host's address moved", advisory=True)
 WAIT = "WAIT  Round 4's synced table read SYNCED_TABLE_OFFLINE_FAILED at the closing check"
+#: The real park and wait, kept before any test replaces them.
+REAL_PARK = lifecycle._park_round4_pipeline
 
 
 class Doctor:
@@ -59,10 +67,10 @@ class Installation:
     """A ready installation whose `antidemo setup` re-run reaches the closing checks with nothing
     else to do, driven as `test_setup_says_why_its_closing_checks_failed` drives it, with
     `_park_round4_pipeline` recorded rather than run, and its pipeline read as `parked` (an
-    exception is a read that fails)."""
+    exception is a read that fails; a list is one answer per read, in order)."""
 
     def __init__(self, monkeypatch, tmp_path, *passes: dict[str, list[Check]],
-                 parked: bool | Exception = True) -> None:
+                 parked: bool | Exception | list[bool] = True) -> None:
         manifest = make_manifest(status="ready")
         attach_round4(manifest)
         manifest.round5 = ready_round5_stub()
@@ -71,7 +79,7 @@ class Installation:
         self.manifest = manifest
         self.parked = parked
         self.journal: list[str] = []
-        self.parks: list[tuple[str, dict[str, str], int]] = []
+        self.parks: list[tuple[str, dict[str, str], int, float, float]] = []
         owned_manifest = tmp_path / "manifest.json"
         owned_manifest.touch()
         monkeypatch.setattr(lifecycle, "manifest_path", lambda: owned_manifest)
@@ -91,13 +99,16 @@ class Installation:
         self.journal.append("parked?")
         if isinstance(self.parked, Exception):
             raise self.parked
+        if isinstance(self.parked, list):
+            return self.parked.pop(0)
         return self.parked
 
     def park(self, candidate, pipeline_id: str, *, settle_names: dict[str, str],
-             repairs_left: int) -> None:
+             repairs_left: int, steady_seconds: float, clear_bound_seconds: float) -> None:
         assert candidate is self.manifest
         self.journal.append("park")
-        self.parks.append((pipeline_id, settle_names, repairs_left))
+        self.parks.append(
+            (pipeline_id, settle_names, repairs_left, steady_seconds, clear_bound_seconds))
 
     def setup(self):
         return lifecycle.setup(
@@ -107,10 +118,29 @@ class Installation:
 
 #: One pass, and no read of the pipeline: what every other failure, and a clean pass, cost.
 ONE_PASS = ["doctor:aurora", "doctor:rds"]
-TWO_PASSES = ["doctor:aurora", "doctor:rds", "parked?", "park", "doctor:aurora", "doctor:rds"]
+LOOK = ["parked?", "park", "doctor:aurora", "doctor:rds"]
+TWO_PASSES = [*ONE_PASS, *LOOK]
+THREE_PASSES = [*TWO_PASSES, *LOOK]
 
 
-def test_one_offline_read_gets_the_post_park_wait_and_a_second_pass(
+def look(install: Installation) -> tuple[str, dict[str, str], int, float, float]:
+    """The park one closing look asks for: the closing check's steady wait, and one repair."""
+    return (install.manifest.round4.pipeline_id,
+            lifecycle._round4_names(install.manifest),
+            lifecycle._ROUND4_PARK_REPAIRS,
+            lifecycle._ROUND4_CLOSING_STEADY_SECONDS,
+            lifecycle._ROUND4_CLOSING_CLEAR_SECONDS)
+
+
+def test_the_closing_check_asks_for_two_looks_of_a_steady_two_minutes() -> None:
+    # What the looks below are worth: two of them, each a wait for two minutes of clear reads
+    # unbroken, within ten, longer than the bare post-park wait's first clear read.
+    assert lifecycle._ROUND4_CLOSING_LOOKS == 2
+    assert lifecycle._ROUND4_CLOSING_STEADY_SECONDS == 120.0
+    assert lifecycle._ROUND4_CLOSING_CLEAR_SECONDS == 600.0
+
+
+def test_one_offline_read_gets_the_steady_wait_and_a_second_pass(
     monkeypatch, tmp_path, capsys,
 ) -> None:
     install = Installation(monkeypatch, tmp_path, {"rds": [OFFLINE]}, {})
@@ -118,15 +148,27 @@ def test_one_offline_read_gets_the_post_park_wait_and_a_second_pass(
     assert install.setup() is install.manifest
 
     assert install.journal == TWO_PASSES
-    assert install.parks == [(install.manifest.round4.pipeline_id,
-                              lifecycle._round4_names(install.manifest),
-                              lifecycle._ROUND4_PARK_REPAIRS)]
+    assert install.parks == [look(install)]
     assert capsys.readouterr().out.count(WAIT) == 1
 
 
-def test_a_second_pass_that_fails_again_is_final(monkeypatch, tmp_path, capsys) -> None:
-    # Even on OFFLINE_FAILED alone again: there is no third pass, and the error is the second's.
+def test_a_second_pass_that_fails_on_that_alone_again_gets_another_look(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    # 2026-12-08's shape: the service took the state back and said it again in the next pass.
     install = Installation(monkeypatch, tmp_path, {"rds": [OFFLINE]},
+                           {"aurora": [DATABASE_OFFLINE], "rds": [DATABASE_OFFLINE]}, {})
+
+    assert install.setup() is install.manifest
+
+    assert install.journal == THREE_PASSES
+    assert install.parks == [look(install), look(install)]
+    assert capsys.readouterr().out.count(WAIT) == 2
+
+
+def test_the_last_look_is_final(monkeypatch, tmp_path, capsys) -> None:
+    # Even on OFFLINE_FAILED alone again: there is no fourth pass, and the error is the third's.
+    install = Installation(monkeypatch, tmp_path, {"rds": [OFFLINE]}, {"rds": [OFFLINE]},
                            {"aurora": [DATABASE_OFFLINE], "rds": [DATABASE_OFFLINE]})
 
     with pytest.raises(RuntimeError) as failure:
@@ -135,7 +177,52 @@ def test_a_second_pass_that_fails_again_is_final(monkeypatch, tmp_path, capsys) 
     assert str(failure.value) == (
         "Setup checks failed: aurora:round4_managed_sync, rds:round4_managed_sync\n"
         f"  round4_managed_sync: {DATABASE_OFFLINE.detail}")
+    assert install.journal == THREE_PASSES and len(install.parks) == 2
+    assert capsys.readouterr().out.count(WAIT) == 2
+
+
+@pytest.mark.parametrize(
+    ("second", "message"),
+    [
+        pytest.param(
+            {"rds": [CONTRACT]},
+            "Setup checks failed: rds:round4_managed_sync\n"
+            f"  round4_managed_sync: {CONTRACT.detail}",
+            id="round4-for-another-reason"),
+        pytest.param(
+            {"aurora": [RESUMING], "rds": [OFFLINE]},
+            "Setup checks failed: aurora:aurora_scale_zero, rds:round4_managed_sync\n"
+            f"  aurora_scale_zero: {RESUMING.detail}\n  round4_managed_sync: {OFFLINE.detail}",
+            id="offline-beside-another-check"),
+    ],
+)
+def test_a_second_pass_that_fails_on_anything_else_is_final(
+    monkeypatch, tmp_path, capsys, second: dict[str, list[Check]], message: str,
+) -> None:
+    install = Installation(monkeypatch, tmp_path, {"rds": [OFFLINE]}, second)
+
+    with pytest.raises(RuntimeError) as failure:
+        install.setup()
+
+    assert str(failure.value) == message
     assert install.journal == TWO_PASSES and len(install.parks) == 1
+    assert capsys.readouterr().out.count(WAIT) == 1
+
+
+def test_a_second_look_behind_a_pipeline_no_longer_read_as_parked_is_not_taken(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    # Each look reads the pipeline again first: setup never settles and parks one something
+    # else may have started since.
+    install = Installation(monkeypatch, tmp_path, {"rds": [OFFLINE]}, {"rds": [OFFLINE]},
+                           parked=[True, False])
+
+    with pytest.raises(RuntimeError) as failure:
+        install.setup()
+
+    assert str(failure.value) == (
+        f"Setup checks failed: rds:round4_managed_sync\n  round4_managed_sync: {OFFLINE.detail}")
+    assert install.journal == [*TWO_PASSES, "parked?"] and len(install.parks) == 1
     assert capsys.readouterr().out.count(WAIT) == 1
 
 
@@ -227,3 +314,68 @@ def test_advisory_checks_are_still_skipped(monkeypatch, tmp_path, capsys) -> Non
     assert beside.setup() is beside.manifest
     assert beside.journal == TWO_PASSES and len(beside.parks) == 1
     assert capsys.readouterr().out.count(WAIT) == 1
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_a_table_the_service_says_is_offline_again_is_waited_out_until_it_stays_clear(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    """2026-12-08 as it happened, through the real park and wait, on a fake clock.
+
+    Each competitor's closing pass takes 50 s and reads the table as the service has it then.
+    The first pass's rds read lands in the service's first OFFLINE_FAILED. The wait starts 100 s
+    in, on a clear read; the service says it again from 140 s to 200 s. A wait that ends on its
+    first clear read sends the second pass's rds read, 150 s in, straight into that, and the
+    install stops. Two minutes of clear reads, unbroken, wait it out, and the second pass passes.
+    """
+
+    clock = Clock()
+    offline = [(50.0, 60.0), (140.0, 200.0)]
+
+    def reads_offline() -> bool:
+        return any(start <= clock.now < end for start, end in offline)
+
+    passes: list[float] = []
+
+    def doctor(competitor: str, *, timeout_seconds: float) -> list[Check]:
+        assert timeout_seconds == 321
+        if competitor == "aurora":
+            passes.append(clock.now)
+        checks = [OFFLINE] if reads_offline() else []
+        clock.now += 50.0
+        return [Check("owned_manifest", True, "run ad-test-001 (ready)"), *checks]
+
+    def refuse(*_arguments, **_keywords):
+        raise AssertionError("a parked table the service took back is never stopped or started")
+
+    install = Installation(monkeypatch, tmp_path)
+    pipeline_id = install.manifest.round4.pipeline_id
+
+    def parked_pipeline(_manifest, identifier: str) -> dict:
+        assert identifier == pipeline_id
+        return {"state": "IDLE", "latest_updates": [{"update_id": "u", "state": "CANCELED"}]}
+
+    monkeypatch.setattr(lifecycle, "doctor", doctor)
+    monkeypatch.setattr(lifecycle, "_park_round4_pipeline", REAL_PARK)
+    monkeypatch.setattr(lifecycle, "_round4_get_pipeline", parked_pipeline)
+    monkeypatch.setattr(lifecycle, "_round4_pipeline_verb", refuse)
+    monkeypatch.setattr(lifecycle, "_start_round4_pipeline", refuse)
+    monkeypatch.setattr(lifecycle, "_round4_synced_table_reads_offline_failed",
+                        lambda _manifest, _names: reads_offline())
+    monkeypatch.setattr(lifecycle.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(lifecycle.time, "sleep", clock.sleep)
+
+    assert install.setup() is install.manifest
+
+    # The wait began at 100 s; clear from 202 s (reads every 3 s); 120 s of that is 322 s.
+    assert passes == [0.0, 322.0]
+    out = capsys.readouterr().out
+    assert out.count(WAIT) == 1
+    assert "REPAIR" not in out and "leaving it to the closing check" not in out
