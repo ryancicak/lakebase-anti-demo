@@ -35,6 +35,7 @@ from .aws_auth import (
 )
 from .bout_limit import BOUT_TIME_LIMIT_SECONDS
 from .home_cloud import LAKEBASE_HOST_PATTERN
+from .lakebase_connect import connect_through_wake
 from .manifest import DemoManifest, load_manifest
 from .models import CompetitorId
 from .safe_change import (
@@ -511,8 +512,10 @@ async def _fresh_tls_connection(
 ) -> PsycopgSafeChangeConnection:
     """One fresh TLS connection, or a refusal that names a SQLSTATE and no DSN.
 
-    Both adapters connect through here -- Lakebase with no retry wrapper of its
-    own -- so this is the one place that has to hold the line described on
+    Every adapter connects through here, each in its own retry -- the competitors'
+    `_connect_target` and its Azure and Google Cloud counterparts, and
+    `lakebase_connect.connect_through_wake` for Lakebase -- so this is the one
+    place that has to hold the line described on
     `DataPlaneConnectionRefusedError`. Callers that need to tell a transport
     fault from a credential fault read ``.sqlstate`` off the wrapper rather than
     re-inspecting a psycopg exception.
@@ -751,6 +754,9 @@ class LakebaseSafeChangeConfig:
 class LakebaseSafeChangeAdapter(SafeChangeAdapter):
     provider = SafeChangeProvider.LAKEBASE
     name = "Lakebase"
+    #: The round whose connects this adapter makes, as their WARNING names it. Round 3's
+    #: adapter is built the same way, and `recovery_live.LakebaseRecoveryAdapter` says so.
+    round_number = 2
 
     def __init__(
         self,
@@ -1143,16 +1149,30 @@ class LakebaseSafeChangeAdapter(SafeChangeAdapter):
                 f"Lakebase endpoint is in {actual_region}, expected {self.config.expected_region}"
             )
         credentials = await self._credentials(endpoint_name)
-        return await _fresh_tls_connection(
-            DatabaseTarget(
-                host=host,
-                port=5432,
-                database=self.config.database,
-                credentials=credentials,
+        target = DatabaseTarget(
+            host=host,
+            port=5432,
+            database=self.config.database,
+            credentials=credentials,
+        )
+        # Made again while the compute is still starting, as `_connect_target` makes the
+        # competitors' connects; the reads above are made once. Every connect made on a lane's
+        # clock is inside the lane's bound from the bell, which ends this wait as it ends any.
+        return await connect_through_wake(
+            lambda: _fresh_tls_connection(
+                target,
+                connector=self._connector,
+                connect_timeout_seconds=self.config.connect_timeout_seconds,
+                label=self.name,
             ),
-            connector=self._connector,
-            connect_timeout_seconds=self.config.connect_timeout_seconds,
-            label=self.name,
+            round_number=self.round_number,
+            clock=self._clock,
+            sleep=self._sleep,
+            refusals=(DataPlaneConnectionRefusedError,),
+            # What the competitors' connects raise at their bound.
+            unreachable=lambda: SafeChangeControlPlaneError(
+                f"{self.name} data-plane endpoint did not become reachable"
+            ),
         )
 
     async def connect_source(self, plan: SafeChangePlan) -> SafeChangeSqlConnection:

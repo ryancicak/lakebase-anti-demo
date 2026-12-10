@@ -104,6 +104,9 @@ class LakebaseRecoveryAdapter(_RecoveryAdapterBase):
 
     def __init__(self, adapter: LakebaseSafeChangeAdapter) -> None:
         self.adapter = adapter
+        # Every edition builds the adapter it wraps for Round 3 alone, so its connects are
+        # Round 3's (`lakebase_connect`'s WARNING names the round).
+        adapter.round_number = 3
         self.name = adapter.name
         self.source_id = adapter.source_id
         self._pending_mutations: set[asyncio.Task[Any]] = set()

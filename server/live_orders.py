@@ -16,6 +16,7 @@ import psycopg
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import DeadlineExceeded, InternalError, TemporarilyUnavailable
 
+from .lakebase_connect import connect_through_wake
 from .manifest import DemoManifest
 from .model_score_live import SqlParameter, WorkspaceStatementRunner
 
@@ -558,6 +559,7 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
         workspace: Any | None = None,
         connector: Callable[..., Awaitable[Any]] = psycopg.AsyncConnection.connect,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self._workspace = workspace or (
@@ -566,6 +568,8 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
         self._statements = WorkspaceStatementRunner(self._workspace, config.warehouse_id)
         self._connector = connector
         self._sleep = sleep
+        # Times how long a checkout connect waits for a compute that is still starting.
+        self._clock = clock
 
     async def inspect_feed(self) -> NativeCdfStatus:
         cdf_config, cdf_status = await asyncio.gather(
@@ -749,6 +753,12 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
         )
 
     async def _connect(self) -> Any:
+        """A new checkout connection, made again while the compute is still starting
+        (`server/lakebase_connect.py`); the endpoint, the credential and the principal are read
+        once. On the clock only three operations connect, each once: the bell's checkout commit,
+        and the guardrail's commit and read, which the race caps at
+        `round6_race.COMMIT_TIMEOUT_SECONDS`."""
+
         endpoint, credential, current_user = await asyncio.gather(
             asyncio.to_thread(self._workspace.postgres.get_endpoint, self.config.endpoint_name),
             asyncio.to_thread(
@@ -775,15 +785,20 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
         user = self.config.database_user or returned_user
         if not host or not token or not user:
             raise LiveOrdersVerificationError("Lakebase checkout connection is unavailable")
-        return await self._connector(
-            host=host,
-            port=5432,
-            dbname=self.config.postgres_database,
-            user=user,
-            password=token,
-            sslmode="require",
-            application_name="lakebase-anti-demo-round-6",
-            connect_timeout=30,
+        return await connect_through_wake(
+            lambda: self._connector(
+                host=host,
+                port=5432,
+                dbname=self.config.postgres_database,
+                user=user,
+                password=token,
+                sslmode="require",
+                application_name="lakebase-anti-demo-round-6",
+                connect_timeout=30,
+            ),
+            round_number=6,
+            clock=self._clock,
+            sleep=self._sleep,
         )
 
 

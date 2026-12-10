@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import pathlib
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -29,6 +31,8 @@ from server.manifest import (
 )
 from server.models import CompetitorId, RoundId
 from server.safe_change import (
+    SafeChangeEngine,
+    SafeChangeLaneState,
     SafeChangeOwnershipScope,
     SafeChangePlan,
     SafeChangeProvider,
@@ -1228,6 +1232,263 @@ async def test_a_refused_connection_keeps_sqlstate_off_the_audience_lane() -> No
     # And the chain stays walkable, so `operator_diagnosis` still reports the
     # psycopg type for a log line without quoting its words.
     assert "InvalidPassword" in operator_diagnosis(caught.value)
+
+
+# ---------------------------------------------------------------------------
+# Lakebase's connect, made again while the compute is still starting.
+#
+# 2026-12-09, the AWS release bar: a Round 3 arm was refused with "Lakebase data-plane
+# connection was refused". Rounds 2 and 3 gave Lakebase one connect, and it gave up while the
+# compute was still starting. `_connect_endpoint` now makes it again as `_connect_target` makes
+# the competitors' (`server/lakebase_connect.py`). Round 3's side is in
+# `tests/test_recovery_live.py`.
+# ---------------------------------------------------------------------------
+
+#: The source endpoint's host in `FakeDatabricksRunner`.
+LAKEBASE_SOURCE_HOST = "source.database.us-west-2.cloud.databricks.com"
+
+
+class WakeClock:
+    """The adapter's clock and sleep: time moves only when a pause or an attempt moves it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.pauses: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.now += seconds
+
+
+class StartingConnector(RecordingConnector):
+    """A connector whose first attempts fail with what `failures` build, in order, and whose
+    later ones succeed, or with `forever` keep failing with what it builds. Each attempt takes
+    `attempt_seconds` on `clock`, as an attempt that runs out its own connect timeout does."""
+
+    def __init__(
+        self,
+        clock: WakeClock,
+        *failures: Callable[[], BaseException],
+        forever: Callable[[], BaseException] | None = None,
+        attempt_seconds: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.clock = clock
+        self.failures = list(failures)
+        self.forever = forever
+        self.attempt_seconds = attempt_seconds
+
+    async def __call__(self, **arguments: Any) -> FakeRawConnection:
+        self.clock.now += self.attempt_seconds
+        failure = self.failures.pop(0) if self.failures else self.forever
+        if failure is None:
+            return await super().__call__(**arguments)
+        self.calls.append(arguments)
+        raise failure()
+
+
+def lakebase_on(
+    connector: RecordingConnector,
+    *,
+    clock: Callable[[], float],
+    sleep: Callable[[float], Any],
+) -> tuple[LakebaseSafeChangeAdapter, FakeDatabricksRunner]:
+    """A Lakebase adapter with no database user of its own, so it looks the user up too."""
+
+    runner = FakeDatabricksRunner()
+    adapter = LakebaseSafeChangeAdapter(
+        LakebaseSafeChangeConfig(
+            profile="fe-vm-test",
+            source_endpoint=LAKEBASE_SOURCE,
+            database="anti_demo",
+            user="",
+            expected_region=REGION,
+            poll_interval_seconds=0.01,
+        ),
+        runner=runner,
+        connector=connector,
+        sleep=sleep,
+        clock=clock,
+    )
+    return adapter, runner
+
+
+def waited_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """`server.lakebase_connect`'s WARNING lines."""
+
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "server.lakebase_connect" and record.levelno == logging.WARNING
+    ]
+
+
+async def connect_lakebase(adapter: LakebaseSafeChangeAdapter, path: str) -> Any:
+    """Round 2's source connect (the arm, the bell and the final check) or its new-branch one."""
+
+    lakebase_plan = plan(SafeChangeProvider.LAKEBASE, LAKEBASE_SOURCE)
+    if path == "source":
+        return await adapter.connect_source(lakebase_plan)
+    artifact = await adapter.create_isolated(lakebase_plan, quiet_report)
+    return await adapter.connect_isolated(lakebase_plan, artifact)
+
+
+@pytest.mark.parametrize("path", ["source", "isolated"])
+@pytest.mark.parametrize(
+    ("failure", "last"),
+    [
+        (lambda: psycopg.OperationalError("connection is bad"), "OperationalError"),
+        (lambda: psycopg.errors.ConnectionTimeout("timeout expired"), "ConnectionTimeout"),
+        (lambda: psycopg.errors.ConnectionFailure("server closed the connection"), "08006"),
+        (lambda: psycopg.errors.CannotConnectNow("the database system is starting up"), "57P03"),
+        (lambda: OSError("Network is unreachable"), "OSError"),
+    ],
+    ids=["no-sqlstate", "timeout", "08006", "57P03", "os-error"],
+)
+async def test_a_lakebase_connect_is_made_again_while_the_compute_is_starting(
+    caplog: pytest.LogCaptureFixture, path: str, failure, last: str
+) -> None:
+    caplog.set_level(logging.WARNING, logger="server.lakebase_connect")
+    first_try, first_runner = lakebase_on(RecordingConnector(), clock=WakeClock(), sleep=no_sleep)
+    await connect_lakebase(first_try, path)
+    clock = WakeClock()
+    connector = StartingConnector(clock, failure)
+    adapter, runner = lakebase_on(connector, clock=clock, sleep=clock.sleep)
+
+    connection = await connect_lakebase(adapter, path)
+
+    assert isinstance(connection, safe_change_live.PsycopgSafeChangeConnection)
+    assert len(connector.calls) == 2 and connector.calls[0] == connector.calls[1]
+    # Each attempt keeps its own connect timeout: Round 2's setting, Aurora's and RDS's too.
+    assert connector.calls[0]["connect_timeout"] == 30
+    assert clock.pauses == [0.5]
+    # The endpoint, the credential and the database user are looked up once, as they are for a
+    # connect that answers at once.
+    assert runner.commands == first_runner.commands
+    assert runner.commands.count(["POST", f"{LAKEBASE_API_ROOT}/credentials"]) == 1
+    assert runner.commands.count(["GET", CURRENT_USER_PATH]) == 1
+    assert waited_lines(caplog) == [
+        f"lakebase_connect_waited round=2 attempts=2 seconds=0.5 last={last} outcome=connected"
+    ]
+
+
+@pytest.mark.parametrize("sqlstate", ["28P01", "42501"])
+async def test_a_refused_lakebase_login_is_never_made_again(
+    caplog: pytest.LogCaptureFixture, sqlstate: str
+) -> None:
+    """A login refused with a SQLSTATE that is not about readiness: a credential, a permission."""
+
+    caplog.set_level(logging.WARNING, logger="server.lakebase_connect")
+    lakebase_plan = plan(SafeChangeProvider.LAKEBASE, LAKEBASE_SOURCE)
+
+    def refused() -> psycopg.OperationalError:
+        error = psycopg.OperationalError(
+            f'connection to server at "{LAKEBASE_SOURCE_HOST}" (203.0.113.24), port 5432 '
+            f'failed: FATAL:  refused for user "{OWNER}"'
+        )
+        error.sqlstate = sqlstate
+        return error
+
+    clock = WakeClock()
+    connector = StartingConnector(clock, forever=refused)
+    adapter, _ = lakebase_on(connector, clock=clock, sleep=clock.sleep)
+
+    with pytest.raises(safe_change_live.DataPlaneConnectionRefusedError) as raised:
+        await adapter.connect_source(lakebase_plan)
+
+    assert raised.value.sqlstate == sqlstate
+    assert str(raised.value) == "Lakebase data-plane connection was refused"
+    assert (len(connector.calls), clock.pauses, waited_lines(caplog)) == (1, [], [])
+
+    # Refused once the compute has started, the connect ends there too, and says so.
+    clock = WakeClock()
+    connector = StartingConnector(
+        clock, lambda: psycopg.errors.CannotConnectNow("starting up"), forever=refused
+    )
+    adapter, _ = lakebase_on(connector, clock=clock, sleep=clock.sleep)
+
+    with pytest.raises(safe_change_live.DataPlaneConnectionRefusedError) as raised:
+        await adapter.connect_source(lakebase_plan)
+
+    assert raised.value.sqlstate == sqlstate
+    assert (len(connector.calls), clock.pauses) == (2, [0.5])
+    assert waited_lines(caplog) == [
+        f"lakebase_connect_waited round=2 attempts=2 seconds=0.5 last={sqlstate} outcome=gave_up"
+    ]
+
+
+async def test_a_lakebase_connect_gives_up_where_the_competitors_do(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every attempt runs out its 30 s timeout. Past 120 s from the first, the connect raises
+    what `_connect_target` raises at its bound, chained from the last refusal."""
+
+    caplog.set_level(logging.WARNING, logger="server.lakebase_connect")
+    clock = WakeClock()
+    connector = StartingConnector(
+        clock,
+        forever=lambda: psycopg.errors.ConnectionTimeout("timeout expired"),
+        attempt_seconds=30.0,
+    )
+    adapter, _ = lakebase_on(connector, clock=clock, sleep=clock.sleep)
+
+    with pytest.raises(SafeChangeControlPlaneError) as raised:
+        await adapter.connect_source(plan(SafeChangeProvider.LAKEBASE, LAKEBASE_SOURCE))
+
+    assert type(raised.value) is SafeChangeControlPlaneError
+    assert str(raised.value) == "Lakebase data-plane endpoint did not become reachable"
+    refusal = raised.value.__cause__
+    assert isinstance(refusal, safe_change_live.DataPlaneConnectionRefusedError)
+    assert refusal.sqlstate is None
+    assert isinstance(refusal.__cause__, psycopg.errors.ConnectionTimeout)
+    assert "ConnectionTimeout" in operator_diagnosis(raised.value)
+    # Failed at 30, 60.5 and 91 s, inside the patience; the fourth, at 121.5 s, is past it.
+    assert len(connector.calls) == 4
+    assert {call["connect_timeout"] for call in connector.calls} == {30}
+    assert clock.pauses == [0.5] * 3
+    assert waited_lines(caplog) == [
+        "lakebase_connect_waited round=2 attempts=4 seconds=121.5 last=ConnectionTimeout "
+        "outcome=gave_up"
+    ]
+
+
+async def test_round2_lane_bound_ends_a_lakebase_connect_still_waiting() -> None:
+    """A connect made on the clock waits inside the lane's bound from the bell, so a compute
+    that never starts loses the lane there, as any stuck lane does, and not later.
+
+    The adapter's clock never moves, so only the bound can end this connect, and the pause is
+    the real sleep, which the bound's cancellation lands in.
+    """
+
+    connector = StartingConnector(
+        WakeClock(), forever=lambda: psycopg.OperationalError("connection is bad")
+    )
+    adapter, _ = lakebase_on(connector, clock=lambda: 0.0, sleep=asyncio.sleep)
+    engine = SafeChangeEngine(
+        scope=scope(), lakebase=adapter, competitors={}, run_timeout_seconds=0.2
+    )
+    bell = asyncio.Event()
+    bell.set()
+    started = time.monotonic()
+
+    result = await asyncio.wait_for(
+        engine._run_lane(
+            engine._plan("lakebase", adapter),
+            bell,
+            {"started_ns": time.monotonic_ns()},
+            "nonce",
+            None,
+        ),
+        timeout=10,
+    )
+
+    assert result.state == SafeChangeLaneState.FAILED
+    assert result.timed_out is True
+    assert connector.calls, "the new branch was never connected to"
+    assert time.monotonic() - started < 5
 
 
 def owned_manifest() -> DemoManifest:
