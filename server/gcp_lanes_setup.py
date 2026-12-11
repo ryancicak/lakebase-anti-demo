@@ -1,0 +1,838 @@
+"""The installer's Rounds 4 and 6 AlloyDB lanes: built once, proven once cold, then sealed.
+
+Kept apart from `server/gcp_lifecycle.py` because each lane is its own short story, told in the
+order Phase 0 (2026-11-09) learned it (GCP design 6.4, 6.6 and 8.3 step 7):
+
+* **Round 4** writes into the r4 cluster as the AWS lane's writer owns its ledger and view
+  (`round4_aws_lifecycle.ensure_writer_target`, unchanged), through a staging table the batch
+  fills before its guarded upsert. The batch reads Round 4's Delta source straight from the bucket,
+  the version the bell names, as the Data Factory flow did. The source is an external table the
+  open-source reader can read (`gcp_lifecycle.prepare_round4_source`); one that carries a feature
+  it can't is refused before any batch is submitted. Its job file and the PostgreSQL JDBC
+  driver live in the bucket, uploaded here. The batch logs in as the cluster's admin, whose
+  password its service account reads from Secret Manager (the account already holds
+  `secretAccessor` on that secret, `infra/gcp/iam.tf`); the admin is a member of the writer role,
+  so the ledger stays the writer's.
+* **Round 6** captures from the r6 cluster's `round6.live_orders`, the AWS lane's source exactly
+  (`round6_aws_lifecycle.source_statements`), through a publication and a `pgoutput` slot the
+  replication role owns (AlloyDB's `postgres` is not a superuser, FINDINGS 16). The stream is
+  created paused-to-be: it starts once here, backfills the baseline order, its first file is
+  waited for, the merge batch turns the files into the Delta history, Unity Catalog registers the
+  history as an external table **after** that first write (an empty `LOCATION` makes a table with
+  no columns, FINDINGS 22), and the stream is paused. The connection profile verifies the
+  instance against the certificate port 5432 presents where that is self-signed (FINDINGS 16),
+  and against the cluster's root CA where the port presents a chain (2026-12-09), chosen here
+  only when the profile is created.
+* **Each lane runs once, cold, before it is sealed,** and the seal names only what that run used.
+  A lane whose run didn't land is left unsealed, and its round races Lakebase alone, saying so.
+* **Idempotent and resumable:** every step asks before it creates (a profile, a stream, a role, a
+  publication, a slot, an object), so a run that stopped resumes at the step that stopped it. The
+  replication role's password is made once and kept in the generation, so a resumed run gives the
+  role the password the source profile it finds was made with.
+
+The coordinator (`gcp_lifecycle.GcpSetup._rounds`) calls `lanes_terraform_vars` before its second
+apply, so the r4 and r6 clusters exist and the r6 instance admits Datastream's addresses, and then
+`install_lanes` once Rounds 4 and 6's Lakebase halves are sealed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import secrets
+import string
+import time
+import urllib.request
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from psycopg import sql
+
+from . import lifecycle
+from .gcp_api import DATASTREAM, GcpClient
+from .gcp_datastream import (
+    STREAM_PAUSED,
+    STREAM_RUNNING,
+    DatastreamLaneError,
+    certificate_verifies,
+    destination_profile_body,
+    gs_split,
+    server_certificate,
+    server_verification_ca,
+    set_stream_state,
+    source_profile_body,
+    stream_body,
+    stream_state,
+    wait_for_new_object,
+)
+from .gcp_lifecycle import (
+    GcpSetupError,
+    _private,
+    alloydb_material,
+    gcp_client,
+    seal_clusters,
+    unreadable_features,
+)
+from .gcp_manifest import AlloyDbEnvironmentSeal, GcpDatastreamLaneSeal, GcpSparkLaneSeal
+from .gcp_spark import (
+    ROUND4_LEDGER_TABLE,
+    ROUND4_SCHEMA,
+    SparkBatchJob,
+    batch_body,
+    batch_id,
+    history_location,
+    password_secret_version,
+    round4_batch_arguments,
+    round6_merge_arguments,
+)
+from .gcp_spark_jobs import ROUND4_JOB, ROUND6_JOB
+from .manifest import DemoManifest, save_manifest
+from .models import RoundId
+from .round4_aws_lifecycle import ensure_writer_target
+from .round6_aws_lifecycle import (
+    BASELINE_ROW,
+    ROUND6_BASELINE_ORDER_ID,
+    history_table_statement,
+    source_statements,
+)
+
+#: The rounds whose AlloyDB clusters this phase adds, and every round that has one after it.
+LANE_ROUNDS: tuple[str, ...] = ("r4", "r6")
+#: Every round that gets an AlloyDB cluster once the lanes are built: r4 and r6 (this module's) and
+#: r5 (Round 5's, stood by the same second apply). Run 5 of the first install (2026-11-10) stopped
+#: on this list lacking r5 while the apply's outputs rightly carried it.
+ALL_CLUSTER_ROUNDS: tuple[str, ...] = ("r2", "r3", "r4", "r5", "r6")
+ROUND_IDS: Mapping[str, RoundId] = {"r4": RoundId.PUT_MODEL_SCORE_IN_APP,
+                                    "r6": RoundId.ANALYZE_LIVE_ORDERS}
+#: Round 6's source on r6 (the AWS names), its replication role, publication and slot, and the
+#: history table Unity Catalog reads beside Lakebase's.
+ROUND6_SCHEMA = "round6"
+ROUND6_TABLE = "live_orders"
+ROUND6_REPLICATION_ROLE = "round6_replication"
+ROUND6_PUBLICATION = "anti_demo_round6"
+ROUND6_SLOT = "anti_demo_round6"
+ROUND6_HISTORY_TABLE = "live_orders_alloydb_history"
+#: The replication role's password, kept in the generation beside the admin's: Datastream keeps
+#: the password a source profile was made with, and a run that finds the profile reuses it as it
+#: is (`ensure_connection_profile`), so every run gives the role this same one.
+ROUND6_REPLICATION_PASSWORD_FILE = "round6-replication-password"
+#: Where the stream writes: joined to the destination profile's root, the bucket's `datastream`
+#: prefix. The history lives where `gcp_spark.history_location` says, which the App recomputes.
+STREAM_PATH = "/round6"
+#: The PostgreSQL JDBC driver the Round 4 batch carries, by version; its bytes are verified against
+#: the checksum Maven Central publishes beside it and then sealed by digest.
+JDBC_JAR_VERSION = "42.7.4"
+JDBC_JAR_PATH = (f"org/postgresql/postgresql/{JDBC_JAR_VERSION}/"
+                 f"postgresql-{JDBC_JAR_VERSION}.jar")
+#: Maven Central and Google's mirror of it on Cloud Storage, tried in order. Run 6 of the first
+#: install (2026-11-10) found repo1.maven.org refused outright from the operator's laptop (an
+#: endpoint policy, 2 ms), while the mirror served the jar and its .sha1 (it publishes no .sha256).
+MAVEN_MIRRORS: tuple[str, ...] = (
+    "https://repo1.maven.org/maven2/",
+    "https://storage.googleapis.com/maven-central/maven2/",
+)
+JDBC_JAR_URL = MAVEN_MIRRORS[0] + JDBC_JAR_PATH
+#: Datastream's service agent, named for the project's number, and the bucket roles it needs to
+#: write files there (Google's documented set for a Cloud Storage destination).
+DATASTREAM_AGENT = "service-{number}@gcp-sa-datastream.iam.gserviceaccount.com"
+DATASTREAM_AGENT_ROLES: tuple[str, ...] = (
+    "roles/storage.objectViewer", "roles/storage.objectCreator", "roles/storage.legacyBucketReader",
+)
+#: A cold batch took 130 to 141 s in Phase 0; a proof run waits well past that before it calls
+#: the lane broken. The stream's first start took 138 s and its first file 24 s.
+PROOF_BOUND_SECONDS = 1800.0
+PROOF_POLL_SECONDS = 10.0
+OPERATION_BOUND_SECONDS = 900.0
+#: How much of a failed operation's validations its error carries (`_failed_validations`).
+_VALIDATIONS_TEXT_LIMIT = 400
+_PASSWORD_CLASSES = (string.ascii_uppercase, string.ascii_lowercase, string.digits, "-_.")
+
+
+class GcpLaneSetupError(RuntimeError):
+    """A lane couldn't be built or proven, for the reason named."""
+
+
+# --- What the coordinator needs before its apply ------------------------------------------------
+
+
+def lanes_terraform_vars(api: GcpClient, region: str) -> dict[str, Any]:
+    """The variables `infra/gcp` needs for this phase: the rounds that get a cluster (r4 and r6
+    join r2 and r3) and Datastream's regional addresses, which the r6 instance must authorize
+    (FINDINGS 16, 21). Merged into the generation's tfvars before the second apply."""
+
+    addresses = api.fetch_datastream_static_ips(region)
+    if not addresses:
+        raise GcpLaneSetupError(f"Datastream published no addresses for {region}")
+    return {"rounds": list(ALL_CLUSTER_ROUNDS),
+            "datastream_cidrs": [f"{address}/32" for address in addresses]}
+
+
+def _output(outputs: Mapping[str, Any], name: str) -> Any:
+    value = (outputs.get(name) or {}).get("value")
+    if value is None:
+        raise GcpSetupError(f"infra/gcp has no {name} output")
+    return value
+
+
+def _gcp(manifest: DemoManifest) -> Any:
+    if manifest.gcp is None:
+        raise GcpSetupError("this manifest is not a GCP installation's: it has no gcp section")
+    return manifest.gcp
+
+
+def reseal_clusters(manifest: DemoManifest, outputs: Mapping[str, Any]) -> DemoManifest:
+    """The r4 and r6 clusters from the second apply's outputs, sealed beside r2's and r3's, and
+    each round's environment seal carrying its AlloyDB lane (`RoundEnvironmentSeal.gcp`)."""
+
+    gcp = _gcp(manifest)
+    clusters = seal_clusters(outputs, rounds=ALL_CLUSTER_ROUNDS)
+    manifest.gcp = gcp.model_copy(update={"clusters": {**gcp.clusters, **clusters}})
+    if manifest.round_environments is not None:
+        for key in LANE_ROUNDS:
+            round_id = ROUND_IDS[key]
+            current = manifest.round_environments[round_id]
+            manifest.round_environments[round_id] = current.model_copy(
+                update={"gcp": clusters[key]})
+    DemoManifest.model_validate(manifest.model_dump())
+    return manifest
+
+
+def _lane_cluster(manifest: DemoManifest, key: str) -> AlloyDbEnvironmentSeal:
+    clusters = _gcp(manifest).clusters
+    if key not in clusters:
+        raise GcpLaneSetupError(f"the {key} cluster is not sealed: apply infra/gcp with rounds "
+                                f"{list(ALL_CLUSTER_ROUNDS)} first")
+    return clusters[key]
+
+
+# --- Passwords, digests and objects --------------------------------------------------------------
+
+
+def new_role_password() -> str:
+    """A role password `password.enforce_complexity=on` accepts (FINDINGS 16): upper, lower, a
+    digit and a symbol, 32 characters, nothing a shell or a JDBC property would quote."""
+
+    alphabet = "".join(_PASSWORD_CLASSES)
+    while True:
+        candidate = "".join(secrets.choice(alphabet) for _ in range(32))
+        if all(any(char in group for char in candidate) for group in _PASSWORD_CLASSES):
+            return candidate
+
+
+def kept_role_password(path: Path) -> str:
+    """A role password made once and kept at `path`, readable by this user alone, as the admin
+    password is (`gcp_lifecycle._private`); every later run reads the same one."""
+
+    if not path.exists():
+        _private(path, new_role_password())
+    return path.read_text(encoding="utf-8").strip()
+
+
+def sha256_of(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def fetch_jdbc_jar(
+    fetch: Callable[[str], bytes] | None = None, *, mirrors: tuple[str, ...] = MAVEN_MIRRORS,
+) -> tuple[bytes, str]:
+    """The pinned PostgreSQL JDBC driver from the first Maven mirror that answers, verified
+    against the checksum that mirror publishes beside it (``.sha256``, else ``.sha1``). Returns
+    (bytes, sha256). A mirror that refuses or cannot be reached is skipped; a mirror whose jar
+    fails its own checksum is a refusal, never skipped."""
+
+    read = fetch or _read_url
+    unreachable: list[str] = []
+    for mirror in mirrors:
+        url = mirror + JDBC_JAR_PATH
+        try:
+            jar = read(url)
+        except Exception as error:  # noqa: BLE001 - the next mirror may answer
+            unreachable.append(f"{url}: {error}")
+            continue
+        digest = sha256_of(jar)
+        try:
+            published = read(f"{url}.sha256").decode("ascii").split()[0].lower()
+            matches = published == digest
+        except Exception:  # noqa: BLE001 - Google's mirror publishes sha1 alone
+            published = read(f"{url}.sha1").decode("ascii").split()[0].lower()
+            matches = published == hashlib.sha1(jar).hexdigest()  # noqa: S324 - Maven's checksum
+        if not matches:
+            raise GcpLaneSetupError(f"the JDBC driver {JDBC_JAR_VERSION} from {mirror} did not "
+                                    "match the checksum it publishes for it")
+        return jar, digest
+    raise GcpLaneSetupError(
+        f"no Maven mirror served the JDBC driver {JDBC_JAR_VERSION}: " + "; ".join(unreachable)
+        + ". Check this machine's egress to repo1.maven.org or storage.googleapis.com.")
+
+
+def _read_url(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=120) as answer:  # noqa: S310 - a pinned https URL
+        return bytes(answer.read())
+
+
+def ensure_object(
+    api: GcpClient, bucket: str, name: str, data: bytes, *, content_type: str,
+    echo: Callable[[str], None],
+) -> str:
+    """The object with these bytes in the bucket, uploaded unless an object of that name and size
+    is already there. Returns its ``gs://`` URL."""
+
+    current = api.get_object(bucket, name)
+    if current is None or str(current.get("size")) != str(len(data)):
+        echo(f"UPLOAD gs://{bucket}/{name} ({len(data)} bytes)")
+        api.upload_object(bucket, name, data, content_type=content_type)
+    return f"gs://{bucket}/{name}"
+
+
+# --- SQL on the clusters -------------------------------------------------------------------------
+
+
+async def _admin(
+    manifest: DemoManifest, key: str, password: str,
+    statements: list[tuple[Any, tuple[Any, ...] | None]], *, database: str | None = None,
+) -> list[tuple[Any, ...]]:
+    """Run `statements` on one cluster as its admin, autocommitted; the last one's rows."""
+
+    material = alloydb_material(manifest, key, password,
+                                database=database or manifest.databricks.database)
+    connection = await lifecycle._connect(material, autocommit=True)
+    rows: list[tuple[Any, ...]] = []
+    async with connection:
+        async with connection.cursor() as cursor:
+            for statement, parameters in statements:
+                await cursor.execute(statement, parameters)
+                rows = list(await cursor.fetchall()) if cursor.description else []
+    return rows
+
+
+async def _ensure_database(manifest: DemoManifest, key: str, password: str) -> None:
+    database = manifest.databricks.database
+    rows = await _admin(manifest, key, password,
+                        [("SELECT 1 FROM pg_database WHERE datname = %s", (database,))],
+                        database="postgres")
+    if not rows:
+        await _admin(manifest, key, password,
+                     [(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)), None)],
+                     database="postgres")
+
+
+async def seed_lane_clusters(manifest: DemoManifest, password: str) -> None:
+    """The installation's database and the identical base schema on r4 and r6, as the installer
+    seeded them on r2 and r3 (`gcp_lifecycle.seed`)."""
+
+    await asyncio.gather(*(_ensure_database(manifest, key, password) for key in LANE_ROUNDS))
+    materials = [alloydb_material(manifest, key, password, database=manifest.databricks.database)
+                 for key in LANE_ROUNDS]
+    await asyncio.gather(*(lifecycle._apply_schema(material) for material in materials))
+
+
+# --- Round 4 ------------------------------------------------------------------------------------
+
+
+def cluster_batch_arguments(
+    *, source_location: str, version: int, table_id: str, cluster: AlloyDbEnvironmentSeal,
+    database: str, project_id: str,
+) -> list[str]:
+    """The Round 4 job's arguments for one sealed cluster (`gcp_spark.round4_batch_arguments`, the
+    list the App builds at the bell too, so the proof runs what the bout runs)."""
+
+    if not cluster.public_ip:
+        raise GcpLaneSetupError("the r4 instance has no public address for the batch to reach")
+    return round4_batch_arguments(
+        source_location=source_location, version=version, table_id=table_id,
+        host=cluster.public_ip, port=cluster.port, database=database, user=cluster.admin_login,
+        # The seal carries the Secret Manager id (`<installation>-alloydb-password`); the
+        # secret-scope key ADMIN_PASSWORD_SECRET is the App's name for the same value.
+        password_secret=password_secret_version(project_id, cluster.password_secret))
+
+
+def refuse_unreadable_source(profile: str, warehouse_id: str, table: str) -> None:
+    """Refuse Round 4's source while it carries a reader feature the batch's open-source Delta
+    reader can't read (`gcp_lifecycle.OPEN_DELTA_UNREADABLE_FEATURES`), read from the table's own
+    Delta log before any batch is submitted. Run 7 of the first install (2026-11-10) learned it
+    from a failed cold batch and its two-minute wait."""
+
+    carried = unreadable_features(profile, warehouse_id, table)
+    if carried:
+        raise GcpLaneSetupError(
+            f"Round 4's source {table} carries the Delta reader feature(s) {', '.join(carried)}, "
+            "which the Spark batch's open-source Delta reader can't read, so no batch was "
+            "submitted. Run the same command again: the installer repairs Round 4's source before "
+            "it gets here (gcp_lifecycle.repair_round4_source).")
+
+
+def prove_batch(
+    job: SparkBatchJob, batch: str, body: Mapping[str, Any], label: str, *,
+    echo: Callable[[str], None], sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """One cold batch to its end; raises unless it SUCCEEDED."""
+
+    job.park()
+    job.start(batch, body)
+    started = clock()
+    echo(f"PROVE {label}: batch {batch} submitted cold")
+    while True:
+        run = job.run(batch)
+        if run.ended:
+            break
+        if clock() - started > PROOF_BOUND_SECONDS:
+            job.park()
+            raise GcpLaneSetupError(f"{label}'s proof batch was still {run.state} after "
+                                    f"{PROOF_BOUND_SECONDS:.0f}s")
+        sleep(PROOF_POLL_SECONDS)
+    if run.state != "SUCCEEDED":
+        reason = f": {run.message}" if run.message else ""
+        raise GcpLaneSetupError(f"{label}'s proof batch {batch} ended {run.state}{reason}")
+    echo(f"OK    {label}: batch {batch} SUCCEEDED in {clock() - started:.0f}s")
+
+
+def ensure_round4_lane(
+    api: GcpClient, manifest: DemoManifest, outputs: Mapping[str, Any], workspace: Any, *,
+    warehouse_id: str, password: str, echo: Callable[[str], None],
+    jdbc: Callable[[], tuple[bytes, str]] = fetch_jdbc_jar,
+) -> GcpSparkLaneSeal:
+    """Round 4's AlloyDB lane, proven by one cold batch that carries the baseline row into r4."""
+
+    gcp = _gcp(manifest)
+    if manifest.round4 is None:
+        raise GcpLaneSetupError("Round 4's AlloyDB lane needs Round 4's Lakebase seal first")
+    cluster = _lane_cluster(manifest, "r4")
+    prefixes = _output(outputs, "bucket_prefixes")
+
+    async def targets() -> None:
+        connection = await lifecycle._connect(alloydb_material(
+            manifest, "r4", password, database=manifest.databricks.database), autocommit=True)
+        async with connection:
+            async with connection.cursor() as cursor:
+                await ensure_writer_target(cursor, database=manifest.databricks.database,
+                                           password=new_role_password())
+
+    echo("CREATE/VERIFY Round 4's writer role, ledger and view on r4")
+    asyncio.run(targets())
+    table = workspace.tables.get(manifest.round4.source_table_full_name)
+    location = str(getattr(table, "storage_location", "") or "")
+    if not location.startswith(f"gs://{gcp.bucket}/"):
+        raise GcpLaneSetupError(f"Round 4's source isn't in the installation's bucket: {location}")
+    table_id = str(getattr(table, "table_id", "") or "")
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", table_id):
+        raise GcpLaneSetupError("Round 4's source has no Delta table ID")
+    refuse_unreadable_source(manifest.databricks.profile, warehouse_id,
+                             manifest.round4.source_table_full_name)
+    head = int(lifecycle._sql_rows(lifecycle._sql_statement(
+        manifest.databricks.profile, warehouse_id,
+        f"DESCRIBE HISTORY {manifest.round4.source_table_full_name} LIMIT 1"))[0]["version"])
+
+    job_bytes = ROUND4_JOB.read_bytes()
+    job_file = ensure_object(api, gcp.bucket, f"{prefixes['spark_jobs']}/{ROUND4_JOB.name}",
+                             job_bytes, content_type="text/x-python", echo=echo)
+    jar_bytes, jar_digest = jdbc()
+    jdbc_jar = ensure_object(api, gcp.bucket,
+                             f"{prefixes['spark_jars']}/postgresql-{JDBC_JAR_VERSION}.jar",
+                             jar_bytes, content_type="application/java-archive", echo=echo)
+    subnet = f"projects/{gcp.project_id}/regions/{gcp.region}/subnetworks/{gcp.subnet}"
+    job = SparkBatchJob(api, gcp.region, run_id=manifest.run_id, round_key="r4")
+    body = batch_body(
+        job_file=job_file,
+        args=cluster_batch_arguments(source_location=location, version=head, table_id=table_id,
+                                     cluster=cluster, database=manifest.databricks.database,
+                                     project_id=gcp.project_id),
+        service_account=gcp.spark_service_account, subnet=subnet,
+        labels=job.labels("round4-proof"), jar_files=[jdbc_jar])
+    prove_batch(job, batch_id("adr4-proof", f"{datetime.now(UTC):%Y%m%d-%H%M%S}"), body,
+                "Round 4's Spark batch", echo=echo)
+    rows = asyncio.run(_admin(manifest, "r4", password, [(sql.SQL(
+        "SELECT delta_commit_version, delta_table_id FROM {} WHERE entity_id = %s").format(
+        sql.Identifier(ROUND4_SCHEMA, ROUND4_LEDGER_TABLE)),
+        (lifecycle.ROUND4_BASELINE_ENTITY_ID,))]))
+    if not rows or int(rows[0][0]) != head or str(rows[0][1]) != table_id:
+        raise GcpLaneSetupError("Round 4's proof batch didn't carry the baseline row into r4")
+    return GcpSparkLaneSeal(job_file=job_file, job_file_sha256=sha256_of(job_bytes),
+                            jdbc_jar=jdbc_jar, jdbc_jar_sha256=jar_digest,
+                            spark_service_account=gcp.spark_service_account, subnet=subnet)
+
+
+# --- Round 6 ------------------------------------------------------------------------------------
+
+
+def sealed_history_location(manifest: DemoManifest, outputs: Mapping[str, Any]) -> str:
+    """Where the merge batch writes Round 6's AlloyDB history, a path the `r6_history` external
+    location covers. The App recomputes it from the bucket alone (`gcp_spark.history_location`),
+    so the bucket's prefix must be the one that function assumes; a renamed prefix stops here."""
+
+    gcp = _gcp(manifest)
+    location = history_location(gcp.bucket)
+    prefix = str(_output(outputs, "bucket_prefixes")["r6_history"]).strip("/")
+    if not location.startswith(f"gs://{gcp.bucket}/{prefix}/"):
+        raise GcpLaneSetupError(f"infra/gcp's r6_history prefix is {prefix!r}, which "
+                                "gcp_spark.history_location does not expect")
+    return location
+
+
+def history_table_full_name(manifest: DemoManifest) -> str:
+    """Round 6's AlloyDB history, registered in Unity Catalog beside Lakebase's destination."""
+
+    if manifest.round6 is None:
+        raise GcpLaneSetupError("Round 6's Lakebase destination is not sealed")
+    return (f"{manifest.round6.destination_catalog}.{manifest.round6.destination_schema}."
+            f"{ROUND6_HISTORY_TABLE}")
+
+
+def ensure_datastream_agent_roles(
+    api: GcpClient, bucket: str, *, echo: Callable[[str], None]
+) -> str:
+    """Datastream's service agent with its bucket roles. The agent exists only once the API has
+    been used in the project, so this runs after the first profile; a role already granted is
+    left alone. Returns the agent's email."""
+
+    agent = DATASTREAM_AGENT.format(number=api.project_number())
+    member = f"serviceAccount:{agent}"
+    policy = api.bucket_iam_policy(bucket)
+    bindings = [dict(item) for item in policy.get("bindings") or []]
+    changed = False
+    for role in DATASTREAM_AGENT_ROLES:
+        binding = next((item for item in bindings
+                        if item.get("role") == role and not item.get("condition")), None)
+        if binding is None:
+            bindings.append({"role": role, "members": [member]})
+            changed = True
+        elif member not in (binding.get("members") or []):
+            binding["members"] = [*binding.get("members", []), member]
+            changed = True
+    if changed:
+        echo(f"GRANT Datastream's service agent its roles on gs://{bucket}")
+        api.set_bucket_iam_policy(bucket, {**policy, "bindings": bindings, "version": 3})
+    return agent
+
+
+def _failed_validations(api: GcpClient, service: str, operation: Mapping[str, Any]) -> str:
+    """The validations an operation that did not succeed names as FAILED, with their message
+    codes, from one more read of it by its name; empty when it names none or cannot be read.
+
+    Datastream's error for a source profile it could not verify said only "Unknown Error." on
+    2026-12-09; the operation's ``metadata.validationResult`` said why."""
+
+    try:
+        polled = api.request("GET", f"{service}/{operation.get('name')}")
+        body = polled.body if polled.status == 200 and isinstance(polled.body, dict) else {}
+        result = (body.get("metadata") or {}).get("validationResult") or {}
+        failed: list[str] = []
+        for validation in result.get("validations") or []:
+            if validation.get("state") != "FAILED":
+                continue
+            codes = [str(message["code"]) for message in validation.get("message") or []
+                     if message.get("code")]
+            name = str(validation.get("code") or "UNKNOWN")
+            failed.append(f"{name} ({', '.join(codes)})" if codes else name)
+    except Exception:  # noqa: BLE001 - best effort: the operation's own error stands without it
+        return ""
+    if not failed:
+        return ""
+    return f"; failed validations: {', '.join(failed)}"[:_VALIDATIONS_TEXT_LIMIT]
+
+
+def _wait(api: GcpClient, service: str, operation: Mapping[str, Any], what: str) -> Any:
+    state, detail = api.wait_operation(service, operation, bound_seconds=OPERATION_BOUND_SECONDS)
+    if state != "Succeeded":
+        failed = _failed_validations(api, service, operation)
+        raise GcpLaneSetupError(f"{what} did not finish: {state}: {detail}{failed}")
+    return detail
+
+
+def ensure_connection_profile(
+    api: GcpClient, region: str, profile: str,
+    body: Mapping[str, Any] | Callable[[], Mapping[str, Any]], *,
+    echo: Callable[[str], None],
+) -> str:
+    """The profile's resource name, created (and validated by Datastream) unless it exists. A
+    `body` that is a function is called only to create the profile, so a run that finds the
+    source profile reads no certificate and asks AlloyDB for no root CA."""
+
+    if api.get_connection_profile(region, profile) is None:
+        built = body() if callable(body) else body
+        echo(f"CREATE Datastream connection profile {profile}")
+        _wait(api, DATASTREAM, api.create_connection_profile(region, profile, built),
+              f"connection profile {profile}")
+    return f"{api.connection_profile_path(region, profile)}"
+
+
+def ensure_stream(
+    api: GcpClient, region: str, stream: str, body: Mapping[str, Any], *,
+    echo: Callable[[str], None],
+) -> str:
+    """The stream, created unless it exists, its create operation waited for (FINDINGS 19);
+    returns its state."""
+
+    if api.get_stream(region, stream) is None:
+        echo(f"CREATE Datastream stream {stream} (its validations run now)")
+        _wait(api, DATASTREAM, api.create_stream(region, stream, body), f"stream {stream}")
+    state = stream_state(api, region, stream)
+    if state is None:
+        raise GcpLaneSetupError(f"the stream {stream} was created but cannot be read")
+    return state
+
+
+def ensure_round6_lane(
+    api: GcpClient, manifest: DemoManifest, outputs: Mapping[str, Any], *,
+    warehouse_id: str, password: str, echo: Callable[[str], None],
+    replication_password: str | None = None,
+    certificate: Callable[[str, int], str] = server_certificate,
+    verifies: Callable[[str, int, str], bool] = certificate_verifies,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> GcpDatastreamLaneSeal:
+    """Round 6's AlloyDB lane, proven by one start, one file and one merge that land the baseline
+    order in the Delta history Unity Catalog reads; the stream is left paused.
+
+    `replication_password` is the replication role's, the same on every run (`install_lanes`
+    keeps it in the generation): the role is given it each time and the source profile is made
+    with it once, so a run that finds the profile finds it holding the role's password. Without
+    one, a new password is made, which only a run that makes the source profile may use."""
+
+    gcp = _gcp(manifest)
+    if manifest.round6 is None:
+        raise GcpLaneSetupError("Round 6's AlloyDB lane needs Round 6's Lakebase seal first")
+    cluster = _lane_cluster(manifest, "r6")
+    if not cluster.public_ip:
+        raise GcpLaneSetupError("the r6 instance has no public address for Datastream to reach")
+    prefixes = _output(outputs, "bucket_prefixes")
+    database = manifest.databricks.database
+    if replication_password is None:
+        replication_password = new_role_password()
+    table = sql.Identifier(ROUND6_SCHEMA, ROUND6_TABLE)
+    role = sql.Identifier(ROUND6_REPLICATION_ROLE)
+
+    async def source() -> None:
+        connection = await lifecycle._connect(alloydb_material(
+            manifest, "r6", password, database=database), autocommit=True)
+        async with connection:
+            async with connection.cursor() as cursor:
+                for statement in source_statements():
+                    await cursor.execute(statement)
+                await cursor.execute(sql.SQL(
+                    "INSERT INTO {} (order_id, sku, store, quantity, total_cents, status, "
+                    "proof_nonce) VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (order_id) DO NOTHING").format(table), BASELINE_ROW)
+                await cursor.execute(sql.SQL("DELETE FROM {} WHERE order_id <> %s").format(table),
+                                     (ROUND6_BASELINE_ORDER_ID,))
+                await cursor.execute("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s",
+                                     (ROUND6_REPLICATION_ROLE,))
+                verb = "ALTER" if await cursor.fetchone() else "CREATE"
+                await cursor.execute(sql.SQL(
+                    f"{verb} ROLE {{}} LOGIN REPLICATION PASSWORD {{}}").format(
+                    role, sql.Literal(replication_password)))
+                await cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(database), role))
+                await cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                    sql.Identifier(ROUND6_SCHEMA), role))
+                await cursor.execute(sql.SQL("GRANT SELECT ON {} TO {}").format(table, role))
+                await cursor.execute("SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = %s",
+                                     (ROUND6_PUBLICATION,))
+                if await cursor.fetchone() is None:
+                    await cursor.execute(sql.SQL("CREATE PUBLICATION {} FOR TABLE {}").format(
+                        sql.Identifier(ROUND6_PUBLICATION), table))
+
+    async def slot() -> None:
+        # The replication role makes its own slot: AlloyDB's postgres may not (FINDINGS 16).
+        material = alloydb_material(manifest, "r6", replication_password, database=database)
+        material = material.__class__(**{**material.__dict__, "user": ROUND6_REPLICATION_ROLE})
+        connection = await lifecycle._connect(material, autocommit=True)
+        async with connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    "SELECT 1 FROM pg_catalog.pg_replication_slots WHERE slot_name = %s",
+                    (ROUND6_SLOT,))
+                if await cursor.fetchone() is None:
+                    await cursor.execute(
+                        "SELECT pg_create_logical_replication_slot(%s, 'pgoutput')",
+                        (ROUND6_SLOT,))
+
+    echo("CREATE/VERIFY Round 6's source, at its baseline, its replication role, publication "
+         "and slot on r6")
+    asyncio.run(source())
+    asyncio.run(slot())
+
+    labels = gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at)
+    labels = {**labels, "anti-demo-round": "r6"}
+    source_profile = f"{cluster.cluster}-source"
+    destination_profile = f"{cluster.cluster}-bucket"
+    stream = f"{cluster.cluster}-stream"
+    root_path = f"/{str(prefixes['datastream']).strip('/')}"
+    host = cluster.public_ip
+
+    def source_body() -> dict[str, Any]:
+        # The CA is chosen only to create the profile: a run that finds it reads nothing new.
+        echo(f"READ  the r6 instance's certificate from {host}:{cluster.port}")
+        pem, which = server_verification_ca(
+            host, cluster.port, presented=certificate, verifies=verifies,
+            roots=lambda: api.cluster_root_certificates(gcp.region, cluster.cluster,
+                                                        cluster.instance))
+        echo(f"OK    Datastream's CA for the r6 instance: {which}")
+        return source_profile_body(
+            display_name=f"Lakebase Anti-Demo {manifest.run_id} r6 AlloyDB", host=host,
+            port=cluster.port, username=ROUND6_REPLICATION_ROLE, password=replication_password,
+            database=database, ca_certificate=pem, labels=labels)
+
+    source_name = ensure_connection_profile(api, gcp.region, source_profile, source_body,
+                                            echo=echo)
+    # Datastream's agent exists once the API has been used; the first profile does that.
+    ensure_datastream_agent_roles(api, gcp.bucket, echo=echo)
+    destination_name = ensure_connection_profile(api, gcp.region, destination_profile,
+                                                 destination_profile_body(
+        display_name=f"Lakebase Anti-Demo {manifest.run_id} bucket", bucket=gcp.bucket,
+        root_path=root_path, labels=labels), echo=echo)
+    state = ensure_stream(api, gcp.region, stream, stream_body(
+        display_name=f"Lakebase Anti-Demo {manifest.run_id} Round 6", source_profile=source_name,
+        destination_profile=destination_name, schema=ROUND6_SCHEMA, table=ROUND6_TABLE,
+        publication=ROUND6_PUBLICATION, replication_slot=ROUND6_SLOT, path=STREAM_PATH,
+        labels=labels), echo=echo)
+    output_prefix = f"gs://{gcp.bucket}{root_path}{STREAM_PATH}/"
+
+    merge_bytes = ROUND6_JOB.read_bytes()
+    merge_file = ensure_object(api, gcp.bucket, f"{prefixes['spark_jobs']}/{ROUND6_JOB.name}",
+                               merge_bytes, content_type="text/x-python", echo=echo)
+    target = sealed_history_location(manifest, outputs)
+    history = history_table_full_name(manifest)
+
+    # The proof: start (or resume) the stream, see its first file, merge, register, read, pause.
+    since = now()
+    if state != STREAM_RUNNING:
+        echo(f"START Datastream stream {stream} (a first start took 138 s in Phase 0)")
+        set_stream_state(api, gcp.region, stream, STREAM_RUNNING)
+    bucket, prefix = gs_split(output_prefix)
+    echo("WAIT  the stream's first file")
+    try:
+        first = wait_for_new_object(api, bucket, prefix, since)
+    except DatastreamLaneError as error:
+        raise GcpLaneSetupError(f"Round 6's stream wrote nothing: {error}") from error
+    echo(f"OK    first file {first.get('name')}")
+    subnet = f"projects/{gcp.project_id}/regions/{gcp.region}/subnetworks/{gcp.subnet}"
+    job = SparkBatchJob(api, gcp.region, run_id=manifest.run_id, round_key="r6")
+    body = batch_body(
+        job_file=merge_file,
+        args=round6_merge_arguments(source=output_prefix, target=target,
+                                    since="1970-01-01T00:00:00Z", run_seconds=0),
+        service_account=gcp.spark_service_account, subnet=subnet,
+        labels=job.labels("round6-proof"))
+    prove_batch(job, batch_id("adr6-proof", f"{since:%Y%m%d-%H%M%S}"), body,
+                "Round 6's merge batch", echo=echo)
+    profile = manifest.databricks.profile
+    lifecycle._sql_statement(profile, warehouse_id, history_table_statement(history, target))
+    quoted = ".".join(f"`{part}`" for part in history.split("."))
+    rows = lifecycle._sql_rows(lifecycle._sql_statement(
+        profile, warehouse_id,
+        f"SELECT count(*) AS n FROM {quoted} WHERE order_id = '{ROUND6_BASELINE_ORDER_ID}'"))
+    if not rows or int(rows[0]["n"]) < 1:
+        raise GcpLaneSetupError("Round 6's proof didn't land the baseline order in the history")
+    app = manifest.round4.app_service_principal_client_id if manifest.round4 else ""
+    if app:
+        lifecycle._sql_statement(profile, warehouse_id,
+                                 f"GRANT SELECT ON TABLE {quoted} TO `{app}`")
+    echo(f"PAUSE Datastream stream {stream} between bouts")
+    set_stream_state(api, gcp.region, stream, STREAM_PAUSED)
+    return GcpDatastreamLaneSeal(
+        stream=stream, source_profile=source_profile, destination_profile=destination_profile,
+        publication=ROUND6_PUBLICATION, replication_slot=ROUND6_SLOT, output_prefix=output_prefix,
+        history_table=history, merge_job_file=merge_file,
+        merge_job_file_sha256=sha256_of(merge_bytes))
+
+
+# --- The coordinator's one call ------------------------------------------------------------------
+
+
+def install_lanes(
+    setup: Any, manifest: DemoManifest, outputs: Mapping[str, Any],
+    echo: Callable[[str], None] = lambda line: print(line, flush=True), *,
+    api: GcpClient | None = None, workspace: Any | None = None,
+) -> DemoManifest:
+    """Rounds 4 and 6's AlloyDB lanes on a READY installation whose second apply has stood the r4
+    and r6 clusters: reseal the clusters, seed them, build and prove each lane, and seal it.
+    Each lane is skipped once its seal is in the manifest."""
+
+    if api is None:
+        api = gcp_client(setup.inputs)
+    if workspace is None:
+        from databricks.sdk import WorkspaceClient
+
+        workspace = WorkspaceClient(profile=setup.inputs.databricks_profile)
+    password = setup.generation.admin_password.read_text(encoding="utf-8").strip()
+    warehouse_id = setup.inputs.warehouse_id
+    if not warehouse_id:
+        raise GcpSetupError("DATABRICKS_WAREHOUSE_ID is required for Rounds 4 and 6")
+    gcp = _gcp(manifest)
+    if any(key not in gcp.clusters for key in LANE_ROUNDS):
+        manifest = reseal_clusters(manifest, outputs)
+        save_manifest(manifest, setup.generation.manifest)
+    echo("SEED  the base schema on the r4 and r6 clusters")
+    asyncio.run(seed_lane_clusters(manifest, password))
+    if _gcp(manifest).round4 is None:
+        seal = ensure_round4_lane(api, manifest, outputs, workspace, warehouse_id=warehouse_id,
+                                  password=password, echo=echo)
+        manifest.gcp = _gcp(manifest).model_copy(update={"round4": seal})
+        DemoManifest.model_validate(manifest.model_dump())
+        save_manifest(manifest, setup.generation.manifest)
+        echo("SEALED Round 4's AlloyDB lane")
+    if _gcp(manifest).round6 is None:
+        replication_password = kept_role_password(
+            setup.generation.root / ROUND6_REPLICATION_PASSWORD_FILE)
+        seal6 = ensure_round6_lane(api, manifest, outputs, warehouse_id=warehouse_id,
+                                   password=password, replication_password=replication_password,
+                                   echo=echo)
+        manifest.gcp = _gcp(manifest).model_copy(update={"round6": seal6})
+        DemoManifest.model_validate(manifest.model_dump())
+        save_manifest(manifest, setup.generation.manifest)
+        echo("SEALED Round 6's AlloyDB lane")
+    return manifest
+
+
+def lanes_summary(manifest: DemoManifest) -> dict[str, Any]:
+    """What the lanes sealed, for the installer's log and the tests."""
+
+    gcp = _gcp(manifest)
+    return {
+        "round4": None if gcp.round4 is None else json.loads(gcp.round4.model_dump_json()),
+        "round6": None if gcp.round6 is None else json.loads(gcp.round6.model_dump_json()),
+    }
+
+
+__all__ = [
+    "ALL_CLUSTER_ROUNDS",
+    "DATASTREAM_AGENT_ROLES",
+    "JDBC_JAR_PATH",
+    "JDBC_JAR_URL",
+    "JDBC_JAR_VERSION",
+    "MAVEN_MIRRORS",
+    "LANE_ROUNDS",
+    "ROUND6_HISTORY_TABLE",
+    "ROUND6_PUBLICATION",
+    "ROUND6_REPLICATION_PASSWORD_FILE",
+    "ROUND6_REPLICATION_ROLE",
+    "ROUND6_SCHEMA",
+    "ROUND6_SLOT",
+    "ROUND6_TABLE",
+    "STREAM_PATH",
+    "GcpLaneSetupError",
+    "cluster_batch_arguments",
+    "ensure_connection_profile",
+    "ensure_datastream_agent_roles",
+    "ensure_object",
+    "ensure_round4_lane",
+    "ensure_round6_lane",
+    "ensure_stream",
+    "fetch_jdbc_jar",
+    "history_table_full_name",
+    "install_lanes",
+    "kept_role_password",
+    "lanes_summary",
+    "lanes_terraform_vars",
+    "new_role_password",
+    "prove_batch",
+    "refuse_unreadable_source",
+    "reseal_clusters",
+    "sealed_history_location",
+    "seed_lane_clusters",
+    "sha256_of",
+]

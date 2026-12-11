@@ -402,3 +402,50 @@ def installation_databricks_profile(checkout: Path) -> str | None:
         if profile:
             return str(profile)
     return None
+
+
+#: The GCP edition's generation directory in a checkout (`server/gcp_lifecycle.GENERATION`). Once
+#: its own ALL GONE passes, `./antidemo gcp-cleanup` renames it
+#: `.anti-demo-gcp.removed-<YYYYMMDD-HHMMSS>` and keeps it (`server/gcp_uninstall.py`): the
+#: manifest, the App's record and Terraform's state outlive the installation they describe.
+GCP_GENERATION = ".anti-demo-gcp"
+GCP_REMOVED_PREFIX = f"{GCP_GENERATION}.removed-"
+
+
+def gcp_generation(checkout: Path, *, archived: bool = False) -> Path | None:
+    """A checkout's GCP generation directory, or None when it has none.
+
+    The live one, when it holds a manifest. With `archived`, failing that, the newest one an
+    uninstall archived: its stamp sorts as text. The AWS edition's `.anti-demo-v*` generations are
+    never read, because a checkout's installation lives in one cloud for life.
+    """
+
+    checkout = checkout.resolve()
+    live = checkout / GCP_GENERATION
+    if (live / "manifest.json").is_file():
+        return live
+    if not archived:
+        return None
+    removed = sorted(
+        (
+            path
+            for path in checkout.glob(f"{GCP_REMOVED_PREFIX}*")
+            if path.is_dir() and (path / "manifest.json").is_file()
+        ),
+        key=lambda path: path.name,
+    )
+    return removed[-1] if removed else None
+
+
+def gcp_client(project: str) -> Any:
+    """The operator's Google client, as the GCP installer and uninstall make theirs
+    (`server/gcp_lifecycle.gcp_client`): `gcloud auth login`'s token, the sealed project, no key.
+
+    Imported here, not at the top, because the server package comes from the checkout under
+    test, which each script puts on the path first.
+    """
+
+    from server.gcp_api import GcpClient
+    from server.gcp_identity import gcloud_token_source
+
+    return GcpClient(project, token_source=gcloud_token_source())

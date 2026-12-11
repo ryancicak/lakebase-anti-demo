@@ -69,6 +69,11 @@ const EDITION_STACK: Record<CompetitorKind, typeof AWS_STACK> = {
     runners: 'Run Command-managed Standard_D8ls_v7, one per lane',
     location: 'westus2',
   },
+  alloydb: {
+    owned: 'Terraform · Google Cloud APIs · Databricks SDK',
+    runners: 'Metadata-driven c3-highcpu-8, one per lane',
+    location: 'us-west1',
+  },
 }
 
 /** Reference crawl speed. Only used when there is no cue to sync to. */

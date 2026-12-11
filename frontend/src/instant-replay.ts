@@ -264,6 +264,7 @@ function roundTwoTape(session: DemoSession): ReplayTape {
       aurora: 'a point-in-time clone',
       rds: 'a point-in-time restore',
       azure: 'a point-in-time restore',
+      alloydb: 'a point-in-time restore to a new cluster',
     }))
   const metrics = observedMetrics(
     session,
@@ -339,8 +340,8 @@ function roundFiveTape(session: DemoSession): ReplayTape {
   const recurringFanIn = roundFiveUsesFanIn(session)
   const bellRuntime = roundFiveBellRuntime(session)
   const cloud = competitorCloud(session.competitor.id)
-  const build = byCompetitor(session.competitor.id, { aurora: 'build an RDS Proxy', rds: 'build an RDS Proxy', azure: 'switch on PgBouncer and raise its client limit' })
-  const ready = byCompetitor(session.competitor.id, { aurora: 'The RDS Proxy is built and answering.', rds: 'The RDS Proxy is built and answering.', azure: 'PgBouncer is on and answering.' })
+  const build = byCompetitor(session.competitor.id, { aurora: 'build an RDS Proxy', rds: 'build an RDS Proxy', azure: 'switch on PgBouncer and raise its client limit', alloydb: 'switch on AlloyDB’s managed connection pool and raise its client limit' })
+  const ready = byCompetitor(session.competitor.id, { aurora: 'The RDS Proxy is built and answering.', rds: 'The RDS Proxy is built and answering.', azure: 'PgBouncer is on and answering.', alloydb: 'The managed pool is on and answering on the private address.' })
 
   // Under the V4 bell runtime the primary clock is the observed
   // bell_to_10000_observed_ms, which stays sticky through a hold, a towel, or a
@@ -383,14 +384,16 @@ function roundFiveTape(session: DemoSession): ReplayTape {
     aurora: 'Selected AWS managed pool',
     rds: 'Selected AWS managed pool',
     azure: 'Azure built-in PgBouncer',
+    alloydb: 'AlloyDB managed connection pool',
   })
   // Each lane's time to the exact 10,000 held-client gate, in the edition's words.
   const tenThousand = byCompetitor(session.competitor.id, {
     aurora: 'Selected AWS path time to 10,000', // the held-client gate
     rds: 'Selected AWS path time to 10,000', // the held-client gate
     azure: 'Azure PgBouncer time to 10,000', // the held-client gate
+    alloydb: 'GCP path time to 10,000', // the held-client gate
   })
-  const provisioned = byCompetitor(session.competitor.id, { aurora: 'New RDS Proxy provisioned', rds: 'New RDS Proxy provisioned', azure: 'PgBouncer turned on' })
+  const provisioned = byCompetitor(session.competitor.id, { aurora: 'New RDS Proxy provisioned', rds: 'New RDS Proxy provisioned', azure: 'PgBouncer turned on', alloydb: 'Managed pool turned on' })
   const metrics = [
     exactFanInMetric(
       'lakebase',
@@ -511,7 +514,7 @@ function roundSixTape(session: DemoSession): ReplayTape {
   const checkout = total === '—' ? 'The same checkout' : `The same ${total} checkout`
   const awsLane = session.lanes.competitor.state !== 'not_supported'
   const cloud = competitorCloud(session.competitor.id)
-  const coldStack = byCompetitor(session.competitor.id, { aurora: 'DMS and Glue start cold', rds: 'DMS and Glue start cold', azure: 'The Azure data flow starts cold' })
+  const coldStack = byCompetitor(session.competitor.id, { aurora: 'DMS and Glue start cold', rds: 'DMS and Glue start cold', azure: 'The Azure data flow starts cold', alloydb: 'The Datastream stream and its Spark batch start cold' })
   const metrics = observedMetrics(
     session,
     {

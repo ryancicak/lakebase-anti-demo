@@ -230,6 +230,23 @@ async def test_a_claim_far_from_its_margin_rotates_nothing() -> None:
         await manager.close()
 
 
+async def test_a_provider_that_states_a_longer_lead_rotates_that_much_sooner() -> None:
+    # A held claim's rotation is due the provider's lead ahead of the cliff, as the READY
+    # refresh is: the 240 s the GCP provider states, not the 60 s default.
+    clock = Clock()
+    provider = _RotatingProvider(clock)
+    provider.credential_refresh_lead_seconds = 240.0
+    manager, _claim, capsule = await _claimed(provider, clock, seconds_left=900)
+    try:
+        # 180 s of launch life: outside the default lead, inside this provider's.
+        assert (capsule.launch_margin_cliff() - clock.now).total_seconds() == 180
+        await manager.run_one_cycle()
+        assert provider.rotations == 1
+        assert manager._capsule is not capsule
+    finally:
+        await manager.close()
+
+
 def _control_bound(clock: Clock, **kwargs):
     # The control session, not a dispatch session, reaches its margin first: 30 s away.
     prep = preparation(clock, **kwargs)

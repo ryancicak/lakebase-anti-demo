@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
+import psycopg
 import pytest
 
+from server.lakebase_connect import (
+    LAKEBASE_CONNECT_PATIENCE_SECONDS,
+    LAKEBASE_CONNECT_PAUSE_SECONDS,
+)
 from server.live_orders import (
     LiveOrder,
     LiveOrderHistory,
@@ -19,6 +27,8 @@ from server.live_orders import (
     LiveOrdersVerificationError,
     NativeCdfStatus,
 )
+from server.round6_race import LANE_TIMEOUT_SECONDS, Round6RaceEngine
+from server.round6_race_live import LakebaseFeedLane
 
 
 class FakeAdapter:
@@ -590,3 +600,210 @@ async def test_live_cleanup_uses_full_payload_and_verifies_absence() -> None:
         order.total_cents,
         order.status,
     )
+
+
+# ---------------------------------------------------------------------------
+# Round 6's checkout connect, made again while the compute is still starting.
+#
+# 2026-12-09: a Round 3 arm's one Lakebase connect gave up while the compute was still
+# starting. Round 6's checkout connect was one attempt too, at Prepare and at the bell's warm-up
+# read. It is now made again (`server/lakebase_connect.py`).
+# ---------------------------------------------------------------------------
+
+
+class WakeClock:
+    """The adapter's clock and sleep: time moves only when a pause or an attempt moves it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.pauses: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.now += seconds
+
+
+class CheckoutWorkspace:
+    """The SDK lookups a checkout connection makes, counted."""
+
+    def __init__(self) -> None:
+        self.lookups: list[str] = []
+        self.postgres = SimpleNamespace(
+            get_endpoint=self._endpoint, generate_database_credential=self._credential
+        )
+        self.current_user = SimpleNamespace(me=self._me)
+
+    def _endpoint(self, name: str) -> dict:
+        self.lookups.append("endpoint")
+        return {"status": {"hosts": {"host": "checkout.database.us-west-2.cloud.databricks.com"}}}
+
+    def _credential(self, name: str) -> SimpleNamespace:
+        self.lookups.append("credential")
+        return SimpleNamespace(token="oauth-token")
+
+    def _me(self) -> SimpleNamespace:
+        self.lookups.append("user")
+        return SimpleNamespace(user_name="app")
+
+
+class CheckoutConnection:
+    """A checkout connection that takes one INSERT and its COMMIT."""
+
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+        self.commits = 0
+
+    async def __aenter__(self) -> CheckoutConnection:
+        return self
+
+    async def __aexit__(self, *_args) -> None:
+        return None
+
+    def cursor(self) -> CheckoutConnection:
+        return self
+
+    async def execute(self, statement: str, parameters: tuple[object, ...]) -> None:
+        self.statements.append(statement)
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+class Logins:
+    """The adapter's connector: each attempt, in order, raises a step that is an exception or
+    returns it, and then raises what ``forever`` builds."""
+
+    def __init__(self, *steps: object, forever=None) -> None:
+        self.steps = list(steps)
+        self.forever = forever
+        self.calls: list[dict[str, object]] = []
+
+    async def __call__(self, **arguments: object) -> object:
+        self.calls.append(arguments)
+        step = self.steps.pop(0) if self.steps else self.forever()
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+def checkout_adapter(
+    logins: Logins, *, clock, sleep, workspace: CheckoutWorkspace | None = None
+) -> LiveOrdersLiveAdapter:
+    sealed = contract()
+    return LiveOrdersLiveAdapter(
+        LiveOrdersLiveConfig(
+            profile="test",
+            warehouse_id="warehouse",
+            setup_principal="setup",
+            app_service_principal_client_id="app",
+            endpoint_name="projects/demo/branches/production/endpoints/primary",
+            database_resource_name=sealed.database_resource_name,
+            postgres_database=sealed.postgres_database,
+            source_schema=sealed.source_schema,
+            source_table=sealed.source_table,
+            cdf_config_name=sealed.cdf_config_name,
+            cdf_status_name=sealed.cdf_status_name,
+            destination_table_full_name=sealed.history_table,
+        ),
+        workspace=workspace or CheckoutWorkspace(),
+        connector=logins,
+        sleep=sleep,
+        clock=clock,
+    )
+
+
+def waited(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "server.lakebase_connect" and record.levelno == logging.WARNING
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "last"),
+    [
+        (psycopg.OperationalError("connection is bad"), "OperationalError"),
+        (psycopg.errors.ConnectionTimeout("timeout expired"), "ConnectionTimeout"),
+        (psycopg.errors.CannotConnectNow("the database system is starting up"), "57P03"),
+        (OSError("Network is unreachable"), "OSError"),
+    ],
+    ids=["no-sqlstate", "timeout", "57P03", "os-error"],
+)
+async def test_the_checkout_connect_is_made_again_while_the_compute_is_starting(
+    caplog, failure, last
+) -> None:
+    caplog.set_level(logging.WARNING, logger="server.lakebase_connect")
+    clock = WakeClock()
+    workspace = CheckoutWorkspace()
+    connection = CheckoutConnection()
+    logins = Logins(failure, connection)
+    adapter = checkout_adapter(logins, clock=clock, sleep=clock.sleep, workspace=workspace)
+
+    assert await adapter._connect() is connection
+
+    assert len(logins.calls) == 2 and logins.calls[0] == logins.calls[1]
+    assert logins.calls[0]["connect_timeout"] == 30
+    # The endpoint, the credential and the principal are looked up once for both attempts.
+    assert sorted(workspace.lookups) == ["credential", "endpoint", "user"]
+    assert clock.pauses == [0.5]
+    assert waited(caplog) == [
+        f"lakebase_connect_waited round=6 attempts=2 seconds=0.5 last={last} outcome=connected"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_checkout_login_is_not_made_again(caplog) -> None:
+    caplog.set_level(logging.WARNING, logger="server.lakebase_connect")
+    clock = WakeClock()
+    refused = psycopg.errors.InvalidPassword("password authentication failed")
+    logins = Logins(refused)
+
+    with pytest.raises(psycopg.errors.InvalidPassword):
+        await checkout_adapter(logins, clock=clock, sleep=clock.sleep)._connect()
+
+    assert (len(logins.calls), clock.pauses, waited(caplog)) == (1, [], [])
+
+    # Refused once the compute has started, the connect ends there too, and says so.
+    logins = Logins(psycopg.errors.CannotConnectNow("starting up"), refused)
+
+    with pytest.raises(psycopg.errors.InvalidPassword):
+        await checkout_adapter(logins, clock=clock, sleep=clock.sleep)._connect()
+
+    assert (len(logins.calls), clock.pauses) == (2, [0.5])
+    assert waited(caplog) == [
+        "lakebase_connect_waited round=6 attempts=2 seconds=0.5 last=28P01 outcome=gave_up"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_on_the_clock_a_checkout_connect_still_waiting_ends_inside_the_bouts_bounds() -> None:
+    """The guardrail's commit and read are each capped at the race's commit timeout, which ends
+    a connect still waiting for the compute there, and not at its patience. The bell's checkout
+    commit makes its connect once, at the bell, so its longest wait (the patience and one more
+    attempt) is well inside the lane's bound from the bell."""
+
+    connection = CheckoutConnection()
+    logins = Logins(connection, forever=lambda: psycopg.OperationalError("connection is bad"))
+    # The adapter's clock never moves, so only the cap can end the read's connect.
+    adapter = checkout_adapter(logins, clock=lambda: 0.0, sleep=asyncio.sleep)
+    lane = LakebaseFeedLane(adapter, contract().baseline)
+    race = Round6RaceEngine([lane], baseline=contract().baseline, commit_timeout_seconds=1.0)
+    started = time.monotonic()
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            race._guardrail(lane, live_order("guardrail-order", "r6-bout-guardrail")), timeout=10
+        )
+
+    assert time.monotonic() - started < 5
+    # The guardrail's commit landed, and its read was still connecting at the cap.
+    assert connection.commits == 1
+    assert len(logins.calls) >= 2
+    # The checkout's connect timeout, 30 s, is `_connect`'s own.
+    longest_bell_connect = LAKEBASE_CONNECT_PATIENCE_SECONDS + LAKEBASE_CONNECT_PAUSE_SECONDS + 30
+    assert longest_bell_connect < LANE_TIMEOUT_SECONDS

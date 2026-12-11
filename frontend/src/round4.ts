@@ -23,7 +23,8 @@ export function isRoundFour(
  * The lane's own name stays the database the application reads (Lakebase, or the
  * matchup's Aurora, RDS or Azure PostgreSQL), because that is where the clock stops.
  * What moved the row there is the stack, and it is the only thing the two lanes do
- * differently: AWS's Glue job, or Azure's Data Factory data flow.
+ * differently: AWS's Glue job, Azure's Data Factory data flow, or GCP's Serverless for Apache
+ * Spark batch.
  */
 export function roundFourStackLabel(
   session: Pick<DemoSession, 'competitor'>,
@@ -35,6 +36,7 @@ export function roundFourStackLabel(
     aurora: `AWS Glue → ${name}`,
     rds: `AWS Glue → ${name}`,
     azure: `Azure Data Factory → ${name}`,
+    alloydb: `Serverless Spark → ${name}`,
   })
 }
 

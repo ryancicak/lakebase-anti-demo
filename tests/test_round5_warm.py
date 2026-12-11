@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -12,6 +14,7 @@ import pytest
 from server.round5_warm import (
     AWS_ROUND5_VARIANTS,
     MAX_PROVENANCE_PROBE_FAILURES,
+    RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS,
     SELF_VERIFIABLE_BLOCK_RETRY_SECONDS,
     WARM_ATTEMPT_TOKEN_REUSE_SECONDS,
     BlockedWarmError,
@@ -753,6 +756,220 @@ async def test_idle_keepalive_soak_stays_claimable_across_credential_cliffs() ->
 
     # The credential was actually refreshed across the soak (not a frozen capsule).
     assert provider.refresh_calls > refreshes_before
+
+
+# The refresh lead is the provider's to state --------------------------------------------------
+
+#: The GCP edition's keep-alive refresh as its live installation measured it (FINDINGS 64): about
+#: 66 to 70 s through the runners' metadata channel, longer than the 60 s default lead.
+SLOW_REFRESH_SECONDS = 70
+
+
+def cliff_paced(clock: Clock, **kwargs) -> Round5WarmPreparation:
+    """A preparation whose ``renew_by`` lands after its launch-margin cliff (2,140 s after it is
+    minted), so the cliff alone decides when the keep-alive refreshes it."""
+
+    return preparation(clock, renew_in=3_000, **kwargs)
+
+
+class SlowRefreshProvider(Provider):
+    """A provider whose keep-alive refresh takes ``SLOW_REFRESH_SECONDS`` on the injected clock.
+
+    The clock moves a second at a time inside the refresh and ``observe`` runs at each, so a test
+    sees the slot as the fight card's poll does while the refresh is in flight. ``leads`` records
+    how far ahead of the held capsule's cliff each refresh started.
+    """
+
+    def __init__(self, clock: Clock, *, lead: float | None = None) -> None:
+        super().__init__(clock)
+        self.preparation_factory = cliff_paced
+        self.observe: Callable[[], None] = lambda: None
+        self.leads: list[float] = []
+        if lead is not None:
+            self.credential_refresh_lead_seconds = lead
+
+    async def refresh_preparation(self, slot, previous: Round5LaunchCapsule):
+        self.refresh_calls += 1
+        self.leads.append((previous.launch_margin_cliff() - self.clock.now).total_seconds())
+        for _ in range(SLOW_REFRESH_SECONDS):
+            self.clock.advance(1)
+            self.observe()
+            await asyncio.sleep(0)
+        return cliff_paced(
+            self.clock,
+            generation=slot.generation,
+            fence=slot.coordinator_fence,
+            credential_generation=previous.credential_generation + 1,
+            warm_attempt_token=previous.warm_attempt_token,
+            broker_epoch=previous.broker_epoch,
+        )
+
+
+async def keep_alive_until(
+    manager: Round5WarmCoordinator,
+    clock: Clock,
+    provider: Provider,
+    observe: Callable[[bool], None],
+    *,
+    refreshes: int,
+) -> None:
+    """Run the READY keep-alive on its own wake schedule until ``refreshes`` refreshes have
+    published, observing every second the loop sleeps between its cycles.
+
+    ``observe`` is told whether the sleep follows a cycle that refreshed: until the next cycle
+    renews provenance, that sleep still rests on the provenance renewed before the refresh.
+    """
+
+    for _ in range(5_000):
+        if provider.refresh_calls >= refreshes:
+            return
+        before = provider.refresh_calls
+        delay = await manager.run_one_cycle()
+        refreshed = provider.refresh_calls > before
+        slept = 0.0
+        while slept < delay:
+            step = min(1.0, delay - slept)
+            clock.advance(step)
+            slept += step
+            observe(refreshed)
+    raise AssertionError(f"the keep-alive ran {provider.refresh_calls} of {refreshes} refreshes")
+
+
+async def test_a_refresh_slower_than_the_default_lead_lets_its_capsule_lapse() -> None:
+    # The live GCP symptom (FINDINGS 64): the default lead starts the refresh 60 s before the
+    # launch-margin cliff, a 70 s refresh publishes after it, and in between the held capsule no
+    # longer meets its launch margin, so the idle card reads "identity-refresh".
+    clock = Clock()
+    provider = SlowRefreshProvider(clock)
+    manager = coordinator(clock, provider)
+    lapsed: list[tuple[bool, object]] = []
+
+    def observe() -> None:
+        held = manager.capsule
+        assert held is not None
+        if not held.meets_launch_margin(clock.now):
+            stage = manager.public_status_cached()["round5_start_stage"]
+            lapsed.append((manager.ring_ready, stage))
+
+    provider.observe = observe
+    await warm_ready(manager, provider)
+    await keep_alive_until(
+        manager, clock, provider, lambda _after_refresh: observe(), refreshes=1
+    )
+
+    assert provider.leads == [pytest.approx(RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS)]
+    assert lapsed, "the held capsule kept its launch margin until its successor was published"
+    assert set(lapsed) == {(False, "identity-refresh")}
+
+
+async def test_a_provider_that_states_a_longer_lead_keeps_its_capsule_launchable() -> None:
+    # The same 70 s refresh from a provider that states 240 s, as the GCP provider does. At every
+    # second from one publish to the next, refreshes included, across two refreshes, the held
+    # capsule meets its launch margin, so it never takes the slot out of claimability; between
+    # refreshes, once a cycle has renewed provenance, the slot is claimable at every second.
+    # (Inside a refresh, and until the cycle after it, claimability also rests on the 15 s
+    # provenance window, which no lead moves.)
+    clock = Clock()
+    provider = SlowRefreshProvider(clock, lead=240.0)
+    manager = coordinator(clock, provider)
+    launchable: list[bool] = []
+    claimable: list[bool] = []
+
+    def held_launchable() -> None:
+        held = manager.capsule
+        launchable.append(held is not None and held.meets_launch_margin(clock.now))
+
+    def between_cycles(after_refresh: bool) -> None:
+        held_launchable()
+        if not after_refresh:
+            claimable.append(manager.ring_ready)
+
+    provider.observe = held_launchable
+    await warm_ready(manager, provider)
+    first = manager.capsule
+    assert first is not None
+    life = (first.launch_margin_cliff() - clock.now).total_seconds()
+    await keep_alive_until(manager, clock, provider, between_cycles, refreshes=2)
+
+    assert provider.leads == [pytest.approx(240.0), pytest.approx(240.0)]
+    # One observation a second, over two capsules' lives less their leads at the least.
+    assert len(launchable) >= 2 * (life - 240.0) and all(launchable)
+    assert claimable and all(claimable)
+    slot = await manager.store.read("install-one")
+    assert slot is not None and slot.state == Round5WarmState.READY
+    assert manager.capsule is not None and manager.capsule.credential_generation == 3
+
+
+#: A provider that states no lead at all: the AWS and Azure providers.
+STATES_NOTHING = object()
+
+
+@pytest.mark.parametrize(
+    ("stated", "lead", "refused"),
+    [
+        (STATES_NOTHING, RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS, False),
+        (240.0, 240.0, False),
+        (240, 240.0, False),
+        (0, RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS, True),
+        (-30.0, RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS, True),
+        (math.nan, RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS, True),
+        (math.inf, RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS, True),
+        ("240", RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS, True),
+        ("soon", RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS, True),
+        (True, RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS, True),
+    ],
+    ids=[
+        "nothing", "240.0", "240", "zero", "negative", "nan", "infinite", "numeric-string",
+        "string", "bool",
+    ],
+)
+async def test_the_keep_alive_refreshes_exactly_its_providers_lead_ahead_of_the_cliff(
+    stated: object, lead: float, refused: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A second short of the lead the keep-alive does not refresh and wakes exactly at the lead; at
+    # the lead it refreshes. Anything but a positive, finite number of seconds is refused, by name,
+    # for the 60 s default.
+    caplog.set_level(logging.WARNING, logger="server.round5_warm")
+    clock = Clock()
+    provider = Provider(clock)
+    provider.preparation_factory = cliff_paced
+    if stated is not STATES_NOTHING:
+        provider.credential_refresh_lead_seconds = stated
+    manager = coordinator(clock, provider)
+    await warm_ready(manager, provider)
+    held = manager.capsule
+    assert held is not None
+    clock.advance((held.launch_margin_cliff() - clock.now).total_seconds() - lead - 1)
+
+    delay = await manager.run_one_cycle()
+    assert provider.refresh_calls == 0
+    assert delay == pytest.approx(1.0)
+    clock.advance(delay)
+    await manager.run_one_cycle()
+    assert provider.refresh_calls == 1
+    assert manager.capsule is not None and manager.capsule.credential_generation == 2
+    refusals = [
+        record for record in caplog.records
+        if record.getMessage().startswith("round5_warm_refresh_lead_refused")
+    ]
+    assert len(refusals) == (1 if refused else 0)
+
+
+def test_the_aws_and_azure_providers_keep_the_default_lead() -> None:
+    # Neither states a lead, so the coordinator built on either keeps the 60 s default: their
+    # keep-alive is exactly what it was.
+    from server.azure_round5_engine import AzureRound5WarmProvider
+    from server.connection_spike_live import LiveRound5WarmProvider
+
+    for provider_class in (LiveRound5WarmProvider, AzureRound5WarmProvider):
+        assert not hasattr(provider_class, "credential_refresh_lead_seconds")
+        built = Round5WarmCoordinator(
+            installation_id="install-one",
+            warm_contract_sha256=DIGEST,
+            store=InMemoryRound5WarmStore(),
+            provider=provider_class(SimpleNamespace(), lambda _competitor: None),
+        )
+        assert built._credential_refresh_lead_seconds == RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS
 
 
 async def test_stale_attestation_is_strike_not_identity_change() -> None:

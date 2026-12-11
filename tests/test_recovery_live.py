@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import botocore.session
+import psycopg
 import pytest
 from botocore.exceptions import ClientError
 from botocore.loaders import Loader
@@ -13,7 +16,13 @@ from botocore.model import ServiceModel
 from botocore.stub import Stubber
 from botocore.validate import ParamValidator
 
-from server.recovery import RecoveryPlan
+from server.recovery import (
+    RecoveryContract,
+    RecoveryEngine,
+    RecoveryLaneArm,
+    RecoveryPlan,
+    deterministic_recovery_artifact_id,
+)
 from server.recovery_live import (
     AuroraRecoveryAdapter,
     LakebaseRecoveryAdapter,
@@ -28,11 +37,20 @@ from server.safe_change import (
 from server.safe_change_live import (
     LAKEBASE_API_ROOT,
     ControlPlaneCommandError,
+    PsycopgSafeChangeConnection,
     SafeChangeControlPlaneError,
     SafeChangeLiveConfigurationError,
     _AwsSafeChangeAdapter,
     _lakebase_create_path,
     lakebase_resource_path,
+)
+from tests.test_safe_change_live import (
+    LAKEBASE_SOURCE,
+    StartingConnector,
+    WakeClock,
+    lakebase_on,
+    quiet_report,
+    waited_lines,
 )
 
 SCOPE = SafeChangeOwnershipScope(
@@ -1187,6 +1205,120 @@ async def test_lakebase_recovery_abandon_tolerates_a_branch_that_never_existed()
             "recovery-ad-test-003",
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Lakebase's Round 3 connects, made again while the compute is still starting.
+#
+# 2026-12-09, the AWS release bar: a Round 3 arm was refused with "Lakebase data-plane
+# connection was refused", its one connect given up while the compute was still starting.
+# Round 3's connects are Round 2's adapter's (`tests/test_safe_change_live.py`), so these pin
+# what is Round 3's own: the round its WARNING names, its connect to the recovered branch, and
+# its lane's bound.
+# ---------------------------------------------------------------------------
+
+
+def lakebase_recovery_plan() -> RecoveryPlan:
+    return RecoveryPlan(
+        lane_id="lakebase",
+        name="Lakebase",
+        provider=SafeChangeProvider.LAKEBASE,
+        source_id=LAKEBASE_SOURCE,
+        artifact_id=deterministic_recovery_artifact_id(SCOPE.run_id, SafeChangeProvider.LAKEBASE),
+        scope=SCOPE,
+    )
+
+
+@pytest.mark.parametrize("connection", ["source", "recovered"])
+async def test_round3_lakebase_connects_are_made_again_and_name_round_3(
+    caplog: pytest.LogCaptureFixture, connection: str
+) -> None:
+    caplog.set_level(logging.WARNING, logger="server.lakebase_connect")
+    clock = WakeClock()
+    connector = StartingConnector(
+        clock, lambda: psycopg.errors.CannotConnectNow("the database system is starting up")
+    )
+    adapter, runner = lakebase_on(connector, clock=clock, sleep=clock.sleep)
+    recovery = LakebaseRecoveryAdapter(adapter)
+    recovery_plan = lakebase_recovery_plan()
+
+    if connection == "source":
+        connected = await recovery.connect_source(recovery_plan)
+    else:
+        artifact = await recovery.create_recovery(recovery_plan, RECOVERY_AT, quiet_report)
+        connected = await recovery.connect_recovery(recovery_plan, artifact)
+
+    assert isinstance(connected, PsycopgSafeChangeConnection)
+    assert len(connector.calls) == 2 and connector.calls[0] == connector.calls[1]
+    assert clock.pauses == [0.5]
+    assert runner.commands.count(["POST", f"{LAKEBASE_API_ROOT}/credentials"]) == 1
+    assert waited_lines(caplog) == [
+        "lakebase_connect_waited round=3 attempts=2 seconds=0.5 last=57P03 outcome=connected"
+    ]
+
+
+class TimedDelete:
+    """The source connection the bell's recheck leaves open, which makes the timed DELETE."""
+
+    def __init__(self, contract: RecoveryContract) -> None:
+        self.contract = contract
+        self.closed = False
+
+    async def fetch_one(self, statement, parameters=()):
+        assert statement == self.contract.delete_with_boundary_sql
+        observed_at = datetime(2026, 8, 18, 15, 0, 3, 250_000, tzinfo=UTC)
+        recovery_at = observed_at.replace(microsecond=0) - timedelta(seconds=1)
+        return (observed_at, recovery_at, *self.contract.row)
+
+    async def execute(self, statement, parameters=()) -> None:
+        raise AssertionError(statement)
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_round3_lane_bound_ends_a_lakebase_connect_still_waiting() -> None:
+    """The connect to the recovered branch is made on the clock, inside the lane's bound from
+    the bell, so a compute that never starts loses the lane there, as any stuck lane does.
+
+    The adapter's clock never moves, so only the bound can end this connect, and the pause is
+    the real sleep, which the bound's cancellation lands in.
+    """
+
+    connector = StartingConnector(
+        WakeClock(), forever=lambda: psycopg.OperationalError("connection is bad")
+    )
+    adapter, _ = lakebase_on(connector, clock=lambda: 0.0, sleep=asyncio.sleep)
+    recovery = LakebaseRecoveryAdapter(adapter)
+    engine = RecoveryEngine(scope=SCOPE, lakebase=recovery, competitors={}, run_timeout_seconds=0.2)
+    source = TimedDelete(engine.contract)
+    bell = asyncio.Event()
+    bell.set()
+    started = time.monotonic()
+
+    result = await asyncio.wait_for(
+        engine._run_lane(
+            RecoveryLaneArm(plan=engine._plan("lakebase", recovery), evidence={}),
+            source,  # type: ignore[arg-type]
+            bell,
+            {"started_ns": time.monotonic_ns()},
+            None,
+            None,
+        ),
+        timeout=10,
+    )
+
+    assert result.ok is False
+    assert result.timed_out is True
+    assert source.closed
+    assert connector.calls, "the recovered branch was never connected to"
+    assert time.monotonic() - started < 5
 
 
 # ---------------------------------------------------------------------------

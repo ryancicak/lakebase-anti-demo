@@ -270,6 +270,40 @@ table is missing or ungranted, startup refuses rather than installing no power
 store and serving anyway. `antidemo renew` is not the upgrade either: its
 Round 5 re-seal can create this table, but it never grants it to the app.
 
+### Upgrading from v1.3.1
+
+v1.4.0 adds the Google Cloud edition ([GCP.md](GCP.md)), and it changes the Round 5
+runner on every edition: a Lakebase lane rung 30 seconds or more after its fight
+card was prepared first makes sure Lakebase answers one query, on Lakebase's own
+clock, before its clients start
+([ROUND5_10K_PROTOCOL.md](ROUND5_10K_PROTOCOL.md#lakebase-lane)). For an AWS or
+Azure installation it changes neither the coordination schema nor `infra/aws` or
+`infra/azure`, and an AWS or Azure manifest reads as it did: the schema grew a
+cloud, not a migration. So an AWS installation refreshes its sealed runner before
+the usual redeploy. From the checkout the installation was made from, while
+nobody is presenting:
+
+```bash
+git pull                     # or check out the release tag
+uv sync --locked             # a no-op unless uv.lock changed
+export ANTI_DEMO_MANIFEST="$PWD/$(ls -d .anti-demo-v*/ | sort -V | tail -1)manifest.json"
+./antidemo runner refresh
+env -u AWS_PROFILE -u AWS_DEFAULT_PROFILE ./bootstrap.sh --deploy-only --yes
+```
+
+`--deploy-only` refuses until the runner is refreshed, and says so. An Azure
+installation takes the same first two steps in its own folder, then its edition's
+one command, `./bootstrap.sh --apply --deploy-app --yes`: the Azure and Google
+Cloud editions refuse `--deploy-only`. On a ready installation that command
+deploys the App, and it reinstalls Round 5's runners only when their files differ
+from the ones they run, as v1.4.0's do. An installation on v1.3.0, on either
+edition, takes the same steps.
+
+The Google Cloud edition is new in v1.4.0, so there is no earlier release of it
+to upgrade from. Its one command, run again in its folder, is its redeploy: it
+resumes the ready installation, applies `infra/gcp` again only if its files
+changed, reinstalls Round 5's runners only if theirs did, and deploys the App.
+
 ### Upgrading from v1.2.2
 
 v1.3.0 changes the Round 5 runner: a held client the server resets is now

@@ -1,4 +1,4 @@
-export type CompetitorId = 'aurora_serverless_v2' | 'rds_postgres' | 'azure_postgres'
+export type CompetitorId = 'aurora_serverless_v2' | 'rds_postgres' | 'azure_postgres' | 'alloydb_postgres'
 export type PersonaId =
   | 'data_engineer'
   | 'software_engineer'
@@ -104,7 +104,7 @@ export interface RecoveryOffer {
 export type InstallationAudience = 'operator' | 'viewer'
 
 /** The clouds an installation can be of, as the server names them. */
-export type InstallationCloudName = 'aws' | 'azure'
+export type InstallationCloudName = 'aws' | 'azure' | 'gcp'
 
 export interface InstallationStatus {
   /**
@@ -581,7 +581,7 @@ export interface StandingCostFigure {
  */
 export interface StandingCostComponent {
   component: string
-  cloud: 'aws' | 'azure' | 'databricks'
+  cloud: 'aws' | 'azure' | 'gcp' | 'databricks'
   kind: 'compute' | 'storage' | 'network' | 'other'
   provenance: 'measured' | 'modeled' | 'assumed' | 'unavailable'
   quantity_basis: string

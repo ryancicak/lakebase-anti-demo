@@ -1334,6 +1334,9 @@ ROUND_FIVE_AUDIENCE_FILES = (
     "README.md",
     "ROUNDS.md",
     "RINGSIDE.md",
+    # Each cloud edition's own guide describes its Round 5 lane to the same readers.
+    "docs/AZURE.md",
+    "docs/GCP.md",
     "server/catalog.py",
     "server/bout_cost.py",
     "server/towel.py",

@@ -20,8 +20,8 @@ from .safe_change import (
     ArtifactInspection,
     SafeChangePlan,
     SafeChangeProvider,
-    UnsafeCleanupError,
     deterministic_artifact_id,
+    ownership_refusal,
 )
 from .safe_change_live import (
     _ABSENT_CLUSTER_CODES,
@@ -104,6 +104,9 @@ class LakebaseRecoveryAdapter(_RecoveryAdapterBase):
 
     def __init__(self, adapter: LakebaseSafeChangeAdapter) -> None:
         self.adapter = adapter
+        # Every edition builds the adapter it wraps for Round 3 alone, so its connects are
+        # Round 3's (`lakebase_connect`'s WARNING names the round).
+        adapter.round_number = 3
         self.name = adapter.name
         self.source_id = adapter.source_id
         self._pending_mutations: set[asyncio.Task[Any]] = set()
@@ -211,7 +214,7 @@ class LakebaseRecoveryAdapter(_RecoveryAdapterBase):
             or artifact.metadata.get("ownership_marker_valid") is not True
             or artifact.metadata.get("recovery_contract") != _CONTRACT_VALUE
         ):
-            raise UnsafeCleanupError("Lakebase recovery branch ownership mismatch")
+            raise ownership_refusal("Lakebase recovery branch ownership mismatch", artifact.state)
 
     async def wait_recovery_point(
         self,
@@ -600,7 +603,7 @@ class AuroraRecoveryAdapter(_AwsRecoveryAdapter):
             or artifact.metadata.get("topology_valid") is not True
             or artifact.metadata.get("recovery_contract") != _CONTRACT_VALUE
         ):
-            raise UnsafeCleanupError("Aurora recovery cluster ownership mismatch")
+            raise ownership_refusal("Aurora recovery cluster ownership mismatch", artifact.state)
 
     async def create_recovery(
         self,
@@ -1000,7 +1003,7 @@ class RdsRecoveryAdapter(_AwsRecoveryAdapter):
             or artifact.metadata.get("topology_valid") is not True
             or artifact.metadata.get("recovery_contract") != _CONTRACT_VALUE
         ):
-            raise UnsafeCleanupError("RDS recovery restore ownership mismatch")
+            raise ownership_refusal("RDS recovery restore ownership mismatch", artifact.state)
 
     async def create_recovery(
         self,
@@ -1146,6 +1149,11 @@ def build_recovery_engine(
     cleanup_only: bool = False,
 ) -> RecoveryEngine:
     owned = manifest or load_manifest()
+    if getattr(owned, "gcp", None) is not None:
+        # The GCP edition's adapter is the installer track's (Phase 2 wave 2); named, not AWS's.
+        from .gcp_runtime import build_gcp_recovery_engine
+
+        return build_gcp_recovery_engine(owned, cleanup_only=cleanup_only)
     if getattr(owned, "azure", None) is not None:
         from .azure_runtime import build_azure_recovery_engine
 

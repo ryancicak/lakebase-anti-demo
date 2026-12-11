@@ -589,4 +589,11 @@ def build_round6_race_engine(manifest: DemoManifest, competitor: CompetitorId) -
 
         return build_azure_round6_race_engine(manifest, competitor)
 
-    return by_cloud(installation_cloud(manifest), aws=aws_engine, azure=azure_engine)()
+    def gcp_engine() -> Round6RaceEngine:
+        from .gcp_runtime import build_gcp_round6_race_engine
+
+        return build_gcp_round6_race_engine(manifest, competitor)
+
+    return by_cloud(
+        installation_cloud(manifest), aws=aws_engine, azure=azure_engine, gcp=gcp_engine
+    )()

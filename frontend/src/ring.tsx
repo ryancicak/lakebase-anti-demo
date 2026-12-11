@@ -184,6 +184,7 @@ const OPPONENT_BADGES: Record<CompetitorId, string> = {
   aurora_serverless_v2: 'AUR',
   rds_postgres: 'RDS',
   azure_postgres: 'AZR',
+  alloydb_postgres: 'ALY',
 }
 
 export function opponentBadge(competitorId: CompetitorId): string {

@@ -5563,6 +5563,45 @@ def test_every_lakebase_branch_role_comes_with_its_project_permission(monkeypatc
     assert permission_calls == []
 
 
+def test_an_empty_spec_beside_a_full_status_is_no_mismatch() -> None:
+    """Lakebase on Google Cloud answers a role read with `"spec": {}` beside the full status.
+
+    The installer's re-run on 2026-11-11 stopped there, "Lakebase application role authentication
+    is incompatible", on a role whose status was exact: the validator read the empty spec as a
+    spec that stated other values. An empty spec states nothing; one that states a value still
+    has to match, and the status always does.
+    """
+
+    from server.lifecycle import _validate_lakebase_app_role
+
+    principal = "11111111-2222-3333-4444-555555555555"
+    branch = "projects/install-coord/branches/production"
+    exact = {
+        "role_id": f"app-{principal}",
+        "identity_type": "SERVICE_PRINCIPAL",
+        "auth_method": "LAKEBASE_OAUTH_V1",
+        "postgres_role": principal,
+        "attributes": {"bypassrls": False, "createdb": False, "createrole": False},
+    }
+
+    def role(**parts: object) -> dict[str, object]:
+        return {"name": f"{branch}/roles/app-{principal}", "role_id": f"app-{principal}",
+                "parent": branch, **parts}
+
+    _validate_lakebase_app_role(role(status=exact, spec={}), branch, principal)
+    _validate_lakebase_app_role(role(status=exact), branch, principal)
+    _validate_lakebase_app_role(role(status=exact, spec=dict(exact)), branch, principal)
+    with pytest.raises(RuntimeError, match="authentication is incompatible"):
+        _validate_lakebase_app_role(
+            role(status=exact, spec={**exact, "auth_method": "PG_PASSWORD_SCRAM_SHA_256"}),
+            branch, principal)
+    with pytest.raises(RuntimeError, match="authentication is incompatible"):
+        _validate_lakebase_app_role(
+            role(status={**exact, "identity_type": "USER"}, spec={}), branch, principal)
+    with pytest.raises(RuntimeError, match="no authoritative status"):
+        _validate_lakebase_app_role(role(status={}, spec=dict(exact)), branch, principal)
+
+
 @pytest.mark.parametrize("isolated_round1_project", (False, True))
 def test_cleanup_deletes_synced_table_then_schemas_before_project(
     monkeypatch,
@@ -6429,6 +6468,108 @@ def test_an_install_raises_a_lakebase_refusal_at_once_and_a_transient_one_in_the
     with pytest.raises(RuntimeError, match="INTERNAL_ERROR"):
         lifecycle._ensure_and_seal_lakebase(object(), _COORDINATION_BINDING, display_label="x")
     assert len(asked) == lifecycle.LAKEBASE_ENSURE_ATTEMPTS
+
+
+def _endpoint_updates(endpoint: str, limits: str) -> list[list[str]]:
+    """The two `update-endpoint` calls `_configure_lakebase` sends for one endpoint, byte for byte:
+    its autoscaling limits as `limits`, then its 60-second suspend timeout."""
+
+    tail = ["--timeout", "10m", "-p", "anti-demo-test", "-o", "json"]
+    return [
+        ["databricks", "postgres", "update-endpoint", endpoint,
+         "spec.autoscaling_limit_min_cu,spec.autoscaling_limit_max_cu", "--json", limits, *tail],
+        ["databricks", "postgres", "update-endpoint", endpoint, "spec.suspension", "--json",
+         '{"spec": {"suspend_timeout_duration": "60s"}}', *tail],
+    ]
+
+
+def _recorded_lakebase_updates(monkeypatch) -> list[list[str]]:
+    """Every command `_configure_lakebase` runs, with the project it re-reads afterwards found."""
+
+    sent: list[list[str]] = []
+
+    def run(arguments, **kwargs):
+        assert kwargs == {"capture": True, "timeout": 700}
+        sent.append(list(arguments))
+
+    monkeypatch.setattr("server.lifecycle._run", run)
+    monkeypatch.setattr(
+        "server.lifecycle._get_lakebase_project_or_none",
+        lambda manifest, *, project_id=None, profile=None: {"project_id": project_id})
+    monkeypatch.setattr(
+        "server.lifecycle._validate_lakebase_project",
+        lambda manifest, project, *, project_id=None: None)
+    return sent
+
+
+def _lakebase_endpoint(project_id: str) -> str:
+    return f"projects/{project_id}/branches/production/endpoints/primary"
+
+
+def test_configuring_an_endpoint_sends_lakebases_floor_unless_the_caller_names_another(
+    monkeypatch,
+) -> None:
+    # Google's Round 5 endpoint is fixed at its ceiling (gcp_round5_setup.fix_lakebase_size,
+    # FINDINGS 69 of the GCP edition); every other caller names no floor and sends the bytes it
+    # always sent.
+    sent = _recorded_lakebase_updates(monkeypatch)
+    manifest = SimpleNamespace(databricks=SimpleNamespace(profile="anti-demo-test"))
+    round2 = _lakebase_endpoint("anti-demo-x-r2")
+
+    lifecycle._configure_lakebase(
+        manifest, project_id="anti-demo-x-r2", endpoint_name=round2, max_cu=2)
+    assert sent == _endpoint_updates(
+        round2, '{"spec": {"autoscaling_limit_min_cu": 0.5, "autoscaling_limit_max_cu": 2}}')
+
+    sent.clear()
+    round5 = _lakebase_endpoint("anti-demo-x-r5")
+    lifecycle._configure_lakebase(
+        manifest, project_id="anti-demo-x-r5", endpoint_name=round5, max_cu=2.0, min_cu=2.0)
+    assert sent == _endpoint_updates(
+        round5, '{"spec": {"autoscaling_limit_min_cu": 2.0, "autoscaling_limit_max_cu": 2.0}}')
+
+
+def test_aws_and_azure_configure_all_seven_lakebase_endpoints_exactly_as_before(
+    monkeypatch,
+) -> None:
+    # Both installers seal Lakebase through `_ensure_v7_lakebase_projects` (AWS's
+    # `_prepare_v7_round_environments`, Azure's `seal_lakebase`), which names no floor: every
+    # round's endpoint keeps Lakebase's 0.5 CU floor under its 2 CU ceiling, and coordination's
+    # under its 1 CU, byte for byte as before `_configure_lakebase` could take another floor.
+    from server.models import RoundId
+
+    sent = _recorded_lakebase_updates(monkeypatch)
+    monkeypatch.setattr(
+        "server.lifecycle._seal_lakebase_environment",
+        lambda manifest, binding: binding.endpoint_name)
+    numbers = {round_id: number for number, round_id in enumerate(RoundId, start=1)}
+    manifest = SimpleNamespace(
+        databricks=SimpleNamespace(profile="anti-demo-test"),
+        round_environments=object(),
+        round_lakebase=lambda round_id: SimpleNamespace(
+            project_id=f"anti-demo-x-r{numbers[round_id]}",
+            endpoint_name=_lakebase_endpoint(f"anti-demo-x-r{numbers[round_id]}")),
+        coordination_lakebase=SimpleNamespace(
+            project_id=_COORDINATION_BINDING.project_id,
+            endpoint_name=_COORDINATION_BINDING.endpoint_name),
+        run_id="ad-test")
+
+    rounds, coordination = lifecycle._ensure_v7_lakebase_projects(manifest)
+
+    assert rounds == {
+        round_id: _lakebase_endpoint(f"anti-demo-x-r{number}")
+        for round_id, number in numbers.items()}
+    assert coordination == _COORDINATION_BINDING.endpoint_name
+    ceiling = '{"spec": {"autoscaling_limit_min_cu": 0.5, "autoscaling_limit_max_cu": 2}}'
+    expected = [
+        update
+        for number in range(1, 7)
+        for update in _endpoint_updates(_lakebase_endpoint(f"anti-demo-x-r{number}"), ceiling)
+    ]
+    expected += _endpoint_updates(
+        _COORDINATION_BINDING.endpoint_name,
+        '{"spec": {"autoscaling_limit_min_cu": 0.5, "autoscaling_limit_max_cu": 1}}')
+    assert sent == expected
 
 
 def test_a_pipeline_that_outlived_its_synced_table_is_deleted_not_assumed_gone(

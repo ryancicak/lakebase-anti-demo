@@ -218,6 +218,37 @@ FANIN_WORKER_READY_BUDGET_SECONDS = (
 # budget always begins at T0.  The pre-release readiness barrier uses
 # FANIN_WORKER_READY_BUDGET_SECONDS above; the two never share a clock.
 FANIN_WORKER_RUN_TIMEOUT_SECONDS = fanin.RUN_TIMEOUT_SECONDS
+#: A Lakebase lane released this long after its workers reported ready first makes sure Lakebase
+#: answers a query, and only then lets its clients go (`_wake_lane_database`). The installer gives
+#: every Lakebase endpoint a 60-second scale-to-zero timeout (`LAKEBASE_SUSPEND_SECONDS`, in
+#: server/capacity.py, which server/lifecycle.py applies), and a worker reports ready only after its
+#: observer's last preflight query. So a lane released sooner cannot find its compute asleep, and
+#: it is released exactly as before.
+#:
+#: On 2026-12-04 a bout rung 150 s after its arm released its clients onto a compute that had
+#: suspended. It took more than 20 s to start, every login of the first wave ran out of the
+#: harness's 20-second login limit together (`connect_timeout`, terminal on the first failure on
+#: AWS and Azure), and the lane failed with no client logged in. That wake usually costs under a
+#: second (851 ms from the first socket to the first login in a good bout rung 150 s after its arm,
+#: against 49 to 192 ms rung at once); a start of 12 to 28 s was seen about once in a hundred cold
+#: starts over the two days before, in Rounds 1 to 3, which simply wait for it. On Google Cloud the
+#: runner's shim switches the step off (runner/gcp_runner.py, `switch_off_the_lakebase_wake`),
+#: because there the App holds the endpoint awake from the arm (server/gcp_round5_pool.py).
+#: tests/test_round5_lane_database_wake.py holds this below the installer's timeout.
+LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS = 30.0
+#: How long that lane waits for the answer, counted from its release: the patience its observers
+#: get when the arm prepares it (round5_fanin.OBSERVER_READY_TIMEOUT_SECONDS). The wait is after
+#: T0, so it is on the lane's own clock, inside bell to 10,000 and the runner's ramp time alike,
+#: and it comes out of FANIN_WORKER_RUN_TIMEOUT_SECONDS.
+LANE_DATABASE_WAKE_TIMEOUT_SECONDS = fanin.OBSERVER_READY_TIMEOUT_SECONDS
+#: How long one query may take to answer on a connection that has logged in: what a login gets
+#: (round5_fanin.CONNECT_TIMEOUT_SECONDS). An unanswered one is tried again on a new connection.
+LANE_DATABASE_WAKE_QUERY_SECONDS = fanin.CONNECT_TIMEOUT_SECONDS
+#: The job's code when Lakebase has not answered by LANE_DATABASE_WAKE_TIMEOUT_SECONDS.
+LANE_DATABASE_WAKE_TIMEOUT_CODE = "lakebase_database_wake_timeout"
+#: The job's code when Lakebase answered with an error that is not the server going away.
+LANE_DATABASE_WAKE_FAILED_CODE = "lakebase_database_wake_failed"
+LANE_DATABASE_WAKE_TRACE_PREFIX = "FANIN_DATABASE_WAKE_TRACE_JSON:"
 AWS_CREDENTIAL_IDS = frozenset({"rds", "aurora"})
 SEALED_BOX_KEY_PATH = CREDENTIAL_ROOT / "sealed-box.key"
 BASELINE_ROLE = "anti_demo_burst"
@@ -1600,6 +1631,170 @@ def _bout_prepare_evidence(
     return evidence
 
 
+class _LaneDatabaseWake(fanin.DirectObserver):
+    """The lane's observer, opened once more by the parent at the bell, counting its logins.
+
+    Everything it does is the observer's own (`round5_fanin.DirectObserver`): the descriptor's
+    connection fields and trust bundle, a login tried again on `psycopg.OperationalError` every
+    `OBSERVER_RETRY_SECONDS` until a deadline, each try bounded by `CONNECT_TIMEOUT_SECONDS`
+    (`_connect_until`), `SELECT current_user` and its commit (`_verify_identity`), and its reading
+    of which failures mean the server went away (`_transient`). Only the count is added, for the
+    trace.
+    """
+
+    def __init__(
+        self,
+        lane_id: str,
+        database: Mapping[str, object],
+        application_name: str,
+    ) -> None:
+        super().__init__(lane_id, database, application_name)
+        self.connection_attempts = 0
+
+    async def _connect(self) -> None:
+        self.connection_attempts += 1
+        await super()._connect()
+
+
+def _lane_database_to_wake(
+    request: Mapping[str, object],
+    dwell_seconds: float,
+) -> Mapping[str, object] | None:
+    """The Lakebase target whose database must answer before its clients go, or None.
+
+    Only a lane that sat staged at least LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS, and only
+    Lakebase's. The competitor is released only after its pooled path has verified end to end on
+    its own clock, so its database has just answered. The threshold is read from this module on
+    every call, so an edition's runner can move it in its own process: Google's switches the step
+    off (`gcp_runner.switch_off_the_lakebase_wake`).
+    """
+
+    if dwell_seconds < LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS:
+        return None
+    targets = request.get("targets")
+    return next(
+        (
+            target
+            for target in (targets if isinstance(targets, list) else [])
+            if isinstance(target, Mapping) and target.get("lane_id") == "lakebase"
+        ),
+        None,
+    )
+
+
+async def _wake_lane_database(
+    target: Mapping[str, object],
+    *,
+    run_id: str,
+    cancelled: asyncio.Event,
+    dwell_seconds: float,
+    released_at: float,
+) -> None:
+    """Return once Lakebase has answered one query on a new observer connection, now closed.
+
+    Called after T0 and before the workers are released, so the wait is the lane's own: inside
+    bell to 10,000 and inside the runner's ramp time. Nothing is warmed before the bell and nothing
+    is kept awake while the round is armed. The connection is the observer's (its role, on the
+    direct host), it is closed before any client goes, and the four workers still go together.
+
+    A query that fails as the server going away, or does not answer within
+    LANE_DATABASE_WAKE_QUERY_SECONDS, is tried again on a new connection. A towel ends the wait
+    at once (`RunnerCancelled`), and LANE_DATABASE_WAKE_TIMEOUT_SECONDS after the release it
+    fails the job (LANE_DATABASE_WAKE_TIMEOUT_CODE); either way no worker is released and no
+    connection is left open. One LANE_DATABASE_WAKE_TRACE_PREFIX line says what happened.
+    """
+
+    lane_id = str(target.get("lane_id") or "")
+    # The descriptor and the application name each worker's observer is given
+    # (`round5_fanin.execute_fanin`).
+    database = dict(target.get("observer_database") or {})
+    database["sslrootcert"] = str(TRUST_BUNDLE_PATH)
+    observer = _LaneDatabaseWake(lane_id, database, f"{fanin.APP_PREFIX}-{run_id}-{lane_id}")
+    loop = asyncio.get_running_loop()
+    deadline = released_at + LANE_DATABASE_WAKE_TIMEOUT_SECONDS
+
+    async def answered() -> bool:
+        """True once a query has answered; False once the deadline has passed."""
+
+        while True:
+            try:
+                await observer._connect_until(deadline)
+            except fanin.FanInProtocolError:
+                # The observer gives up on its logins only at the deadline.
+                return False
+            query = asyncio.create_task(observer._verify_identity())
+            try:
+                await asyncio.wait((query,), timeout=LANE_DATABASE_WAKE_QUERY_SECONDS)
+            finally:
+                if not query.done():
+                    # Unanswered, or this wait is ending. The connection goes first: psycopg
+                    # meets a cancelled query by asking the server to cancel it and waiting for
+                    # the server's reply, which a server that has stopped answering never sends.
+                    await observer.close()
+                    query.cancel()
+                    await asyncio.gather(query, return_exceptions=True)
+            if not query.cancelled():
+                error = query.exception()
+                if error is None:
+                    return True
+                if not isinstance(error, psycopg.OperationalError) or not observer._transient(
+                    error
+                ):
+                    if isinstance(error, psycopg.Error):
+                        raise RunnerContractError(LANE_DATABASE_WAKE_FAILED_CODE) from error
+                    raise error
+            await observer.close()
+            if loop.time() >= deadline:
+                return False
+
+    wake = asyncio.create_task(answered())
+    towel = asyncio.create_task(cancelled.wait())
+    outcome = "failed"
+    try:
+        await asyncio.wait(
+            (wake, towel),
+            timeout=max(0.0, deadline - loop.time()),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancelled.is_set():
+            outcome = "cancelled"
+        elif wake.done() and wake.result():
+            outcome = "answered"
+        else:
+            outcome = "timeout"
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    finally:
+        wake.cancel()
+        towel.cancel()
+        await asyncio.gather(wake, towel, return_exceptions=True)
+        # Nothing here holds the two tasks any more, so a login still in flight when the wait
+        # ended lets its socket go on the loop's next turn (measured with psycopg 3.3.4 and the
+        # cyclic collector off: one turn). `close` ends a connection that had logged in.
+        del wake, towel
+        await observer.close()
+        await asyncio.sleep(0)
+        print(
+            LANE_DATABASE_WAKE_TRACE_PREFIX
+            + _canonical_json(
+                {
+                    "lane_id": lane_id,
+                    "dwell_ms": round(dwell_seconds * 1000.0, 3),
+                    "wait_ms": round((loop.time() - released_at) * 1000.0, 3),
+                    "connection_attempts": observer.connection_attempts,
+                    "outcome": outcome,
+                    "limit_seconds": LANE_DATABASE_WAKE_TIMEOUT_SECONDS,
+                }
+            ).decode("utf-8"),
+            flush=True,
+        )
+    if outcome == "cancelled":
+        raise RunnerCancelled("fanin_cancelled")
+    if outcome == "timeout":
+        raise RunnerContractError(LANE_DATABASE_WAKE_TIMEOUT_CODE)
+
+
 async def _execute_sharded_fanin(
     request: Mapping[str, object],
     cancelled: asyncio.Event,
@@ -2112,6 +2307,20 @@ async def _execute_sharded_fanin(
             ).decode("utf-8"),
             flush=True,
         )
+        if resident_release_gate is not None:
+            # A Lakebase lane staged long enough for its compute to have suspended makes sure
+            # Lakebase answers before its clients go: after T0, so on the lane's own clock, and
+            # before the one barrier that releases the four workers together.
+            dwell_seconds = released_at - (ready_reached_at or released_at)
+            lane_to_wake = _lane_database_to_wake(request, dwell_seconds)
+            if lane_to_wake is not None:
+                await _wake_lane_database(
+                    lane_to_wake,
+                    run_id=str(request.get("run_id") or ""),
+                    cancelled=cancelled,
+                    dwell_seconds=dwell_seconds,
+                    released_at=released_at,
+                )
         transition_barrier("READY", "RELEASED")
         release_event.set()
         ramp_proofs = await await_stage("ramp_ready")

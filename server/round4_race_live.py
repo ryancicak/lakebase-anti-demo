@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import threading
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -33,6 +34,7 @@ from psycopg import sql
 from . import pipeline_power
 from .aws_auth import runtime_auth_from_environment
 from .home_cloud import by_cloud, installation_cloud
+from .lakebase_connect import connect_through_wake
 from .manifest import DemoManifest
 from .model_score import DeltaCommit, ModelScoreRow, ModelScoreUpdate
 from .model_score_live import (
@@ -270,6 +272,7 @@ class LakebaseSyncLane:
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._manifest = manifest
         self._adapter = adapter
@@ -278,6 +281,8 @@ class LakebaseSyncLane:
         self._pipeline_id = adapter.config.pipeline_id
         self._sleep = sleep
         self._now = now
+        # Times how long the verifier's connect waits for a compute that is still starting.
+        self._clock = clock
         self._started_update = ""
         self._started_full_refresh = False
         self._rebase_event_id: int | None = None
@@ -406,11 +411,34 @@ class LakebaseSyncLane:
         return PostgresReader(
             await self._connect_verifier(),
             sql.Identifier(config.physical_schema, config.physical_table),
-            reconnect=self._connect_verifier,
+            # One attempt, as before: the race reconnects at its next 250 ms read while the
+            # lane's clock runs, and waiting for a compute there could hold a read past the
+            # lane's bound.
+            reconnect=self._connect_verifier_once,
         )
 
     async def _connect_verifier(self) -> Any:
-        """A new verifier connection, on a credential minted for it."""
+        """A new verifier connection, made again while the compute is still starting
+        (`server/lakebase_connect.py`). Only `open_reader` makes it, and every reader is opened
+        before a clock starts: by Prepare, by the bell before it rings, by settling and by the
+        fight card's wake."""
+
+        return await connect_through_wake(
+            await self._verifier_connect(), round_number=4, clock=self._clock, sleep=self._sleep
+        )
+
+    async def _connect_verifier_once(self) -> Any:
+        """A new verifier connection in one attempt: the reader's reconnect."""
+
+        connect = await self._verifier_connect()
+        return await connect()
+
+    async def _verifier_connect(self) -> Callable[[], Awaitable[Any]]:
+        """The connect a verifier connection makes, on a credential minted for it.
+
+        The host, the credential and the user are looked up here, once, so a connect made again
+        reuses them.
+        """
 
         config = self._adapter.config
         workspace = self._adapter.workspace
@@ -429,17 +457,21 @@ class LakebaseSyncLane:
             raise ModelScoreLiveConfigurationError(
                 "Lakebase's host, credential, or database user is missing"
             )
-        return await psycopg.AsyncConnection.connect(
-            host=host,
-            port=config.port,
-            dbname=config.physical_database,
-            user=user,
-            password=token,
-            sslmode="require",
-            application_name="lakebase-anti-demo-round4-verifier",
-            connect_timeout=max(1, math.ceil(config.connect_timeout_seconds)),
-            autocommit=True,
-        )
+
+        async def connect() -> Any:
+            return await psycopg.AsyncConnection.connect(
+                host=host,
+                port=config.port,
+                dbname=config.physical_database,
+                user=user,
+                password=token,
+                sslmode="require",
+                application_name="lakebase-anti-demo-round4-verifier",
+                connect_timeout=max(1, math.ceil(config.connect_timeout_seconds)),
+                autocommit=True,
+            )
+
+        return connect
 
     async def before_bell(self) -> None:
         """Read whether a rebase is owed and reserve the start's pair key, off every clock."""
@@ -816,4 +848,11 @@ def build_round4_race_engine(
 
         return build_azure_round4_race_engine(manifest, competitor)
 
-    return by_cloud(installation_cloud(manifest), aws=aws_engine, azure=azure_engine)()
+    def gcp_engine() -> Round4RaceEngine:
+        from .gcp_runtime import build_gcp_round4_race_engine
+
+        return build_gcp_round4_race_engine(manifest, competitor)
+
+    return by_cloud(
+        installation_cloud(manifest), aws=aws_engine, azure=azure_engine, gcp=gcp_engine
+    )()

@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Protocol, get_args
 from uuid import uuid4
 
+import psycopg
+
 from .home_cloud import by_cloud
 from .models import CompetitorId, InstallationCloud
 
@@ -51,6 +53,57 @@ class UnsafeCleanupError(SafeChangeError):
     """Cleanup was refused because ownership or identity did not match."""
 
 
+#: Provider states in which a copy's description is still changing under it. A copy
+#: being created, deleted or modified can describe itself without the member, flag or
+#: field that proves it is this installation's: on 2026-12-08 an App restarted mid-bout
+#: met Round 2's Aurora clone deleting, its writer created and deleted by the process
+#: before it, and the proof failed. Compared upper-case, per part of an "A/B" state.
+#: RDS and Aurora say CREATING, DELETING and MODIFYING. Lakebase has its own words: a
+#: branch reads INIT, IMPORTING, RESETTING or DELETED on its way in or out, and an
+#: endpoint reads INIT while it starts (the SDK's BranchStatusState and
+#: EndpointStatusState). ARCHIVED, DEGRADED and IDLE are settled.
+TRANSITIONAL_ARTIFACT_STATES = frozenset(
+    {"CREATING", "DELETING", "MODIFYING", "INIT", "IMPORTING", "RESETTING", "DELETED"}
+)
+
+
+class ArtifactInTransitionError(UnsafeCleanupError):
+    """Cleanup was refused because ownership could not be proven while the provider
+    reported the copy mid-transition.
+
+    Still a refusal: nothing is deleted without proof. But not a final one: once the
+    transition ends, the copy either proves it is this installation's or is gone. So
+    the readiness gate waits and asks again instead of stopping for good.
+    """
+
+    #: Read by ``server/coordination.py``'s classifier, which is duck-typed so that it
+    #: knows nothing about the round engines.
+    retry_can_clear = True
+
+    def __init__(self, message: str, *, state: str) -> None:
+        self.state = state
+        # Only the readiness gate asks again on its own; a towel's card and a refused
+        # Prepare show this too, so it says what is true for every reader.
+        super().__init__(f"{message} (the copy reads {state}: it is still changing)")
+
+
+def artifact_in_transition(state: str | None) -> bool:
+    """Whether a provider state (``"A"`` or ``"A/B"``) names a copy mid-transition."""
+
+    return any(
+        part.strip().upper() in TRANSITIONAL_ARTIFACT_STATES
+        for part in str(state or "").split("/")
+    )
+
+
+def ownership_refusal(message: str, state: str | None) -> UnsafeCleanupError:
+    """The refusal for an ownership proof that failed, final unless the copy is mid-transition."""
+
+    if artifact_in_transition(state):
+        return ArtifactInTransitionError(message, state=str(state))
+    return UnsafeCleanupError(message)
+
+
 class SafeChangeResetError(SafeChangeError):
     """One or more deterministic Round 2 artifacts could not be reset.
 
@@ -79,6 +132,9 @@ class SafeChangeProvider(StrEnum):
     # (`adsc-<run>-<provider>`, `adrc-<run>-<provider>`) and Azure server names allow lowercase
     # letters, digits and hyphens only: "azure_postgres" would be refused at the restore.
     AZURE_POSTGRES = "azure"
+    # AlloyDB cluster IDs have the same grammar, so the same rule: "alloydb_postgres" would be
+    # refused at the restore.
+    ALLOYDB_POSTGRES = "alloydb"
 
 
 class SafeChangePhase(StrEnum):
@@ -147,6 +203,132 @@ async def connect_saying_waits[T](
     return result
 
 
+#: Postgres's own words for a server shutting down or starting up under a connection: 57P01 an
+#: administrator's shutdown, 57P02 a crash's, 57P03 a start-up. `server.lifecycle` reads the same
+#: three for the installer's seed.
+_SERVER_GOING_AWAY_SQLSTATES = frozenset({"57P01", "57P02", "57P03"})
+#: How many times a source check is made in all, the first included, while the database keeps
+#: closing the connection it is made on.
+SOURCE_CHECK_TRIES = 3
+
+
+def connection_cut(error: BaseException, connection: object) -> str | None:
+    """How the database went away under `connection` while a check was using it, if it did.
+
+    Its SQLSTATE when it said why (one of `_SERVER_GOING_AWAY_SQLSTATES`, or a connection
+    failure, class 08), or the error's type when it said nothing and the connection now reads
+    closed or broken. None for every other error, which is the check's answer and not a cut: a
+    wrong row, a refused credential, a constraint, or the check's own refusal. Read before the
+    check's connection is closed, since closing it makes it read closed.
+    """
+
+    if not isinstance(error, psycopg.OperationalError | psycopg.InterfaceError):
+        return None
+    sqlstate = error.sqlstate
+    if sqlstate:
+        going_away = sqlstate.startswith("08") or sqlstate in _SERVER_GOING_AWAY_SQLSTATES
+        return sqlstate if going_away else None
+    gone = (
+        getattr(connection, "closed", False) is True
+        or getattr(connection, "broken", False) is True
+    )
+    return type(error).__name__ if gone else None
+
+
+def _error_label(error: BaseException) -> str:
+    """An error as the cut line names it: its SQLSTATE, or its type. Neither can carry a host, a
+    role, a user or a DSN, as a message can."""
+
+    sqlstate = getattr(error, "sqlstate", None)
+    if isinstance(sqlstate, str) and len(sqlstate) == 5 and sqlstate.isalnum():
+        return sqlstate
+    return type(error).__name__
+
+
+async def _close_quietly(connection: SafeChangeSqlConnection) -> None:
+    try:
+        await connection.close()
+    except Exception:
+        # A connection the database already closed, or a check that is over: best effort.
+        return
+
+
+async def check_source[C: SafeChangeSqlConnection, T](
+    connect: Callable[[], Awaitable[C]],
+    check: Callable[[C], Awaitable[T]],
+    *,
+    say: Callable[[str], Awaitable[None]],
+    provider: SafeChangeProvider,
+    round_number: int,
+    lane: str,
+    stage: str,
+    keep_open: bool = False,
+) -> T:
+    """`check` on a connection from `connect`, made again on a new one if the database cuts it.
+
+    Lakebase shuts a compute down a minute after its last query, and Aurora Serverless v2 pauses
+    this installation's writer 300 s after its last use; a connection that lands as either does
+    is accepted, then cut. On 2026-12-05 a Round 3 arm reached Aurora 4 s into its pause, which
+    took 11 s, and failed on 57P01; in the cycle before, arms made after the pause resumed Aurora
+    in 17 s and armed. Rounds 2 and 3 check their sources at the arm and again at the bell,
+    before any clock starts, so a cut connection is closed and `check` runs again from its start
+    on a new one from the same `connect`, whose connects already ride out a database that is
+    resuming. That is `SOURCE_CHECK_TRIES` tries at most; then the check fails with the last
+    error, as it always did. Any other error fails at once, a failed connect included, and
+    cancellation passes straight through.
+
+    `check` must be safe to repeat from its start. Only the connection it is given is open while
+    it runs: a cut one is closed before the next is made, and every connection is closed when the
+    check ends, except, with `keep_open`, the one a successful `check` returns to its caller.
+    `say` tells the room each time the check is made again. Each check that had to be made again
+    logs one WARNING, `source_connection_cut`, for the release bar to count; it names no host,
+    role, user or DSN.
+    """
+
+    tries = 0
+    last = ""
+
+    def log(last_error: str, outcome: str) -> None:
+        LOGGER.warning(
+            "source_connection_cut round=%d lane=%s stage=%s tries=%d last=%s outcome=%s",
+            round_number,
+            lane,
+            stage,
+            tries,
+            last_error,
+            outcome,
+        )
+
+    try:
+        while True:
+            tries += 1
+            connection = await connect()
+            try:
+                result = await check(connection)
+            except BaseException as error:
+                cut = connection_cut(error, connection)
+                last = cut or last
+                await _close_quietly(connection)
+                if cut is None or tries >= SOURCE_CHECK_TRIES:
+                    raise
+            else:
+                if not keep_open:
+                    await _close_quietly(connection)
+                break
+            await say(
+                "Aurora closed the connection as it paused · connecting again"
+                if provider == SafeChangeProvider.AURORA
+                else "The database closed the connection · connecting again"
+            )
+    except BaseException as error:
+        if last:
+            log(_error_label(error), "gave_up")
+        raise
+    if last:
+        log(last, "recovered")
+    return result
+
+
 class SafeChangeLaneState(StrEnum):
     VERIFIED = "verified"
     FAILED = "failed"
@@ -160,6 +342,10 @@ _AZURE_SUBSCRIPTION_ID = re.compile(
 )
 #: Azure's programmatic region names: lowercase letters and digits, e.g. westus2.
 _AZURE_REGION = re.compile(r"^[a-z]+[0-9]?$")
+#: Google project IDs: 6-30 lowercase letters, digits and hyphens, starting with a letter.
+_GCP_PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+#: Google region names, e.g. us-west1.
+_GCP_REGION = re.compile(r"^[a-z]+-[a-z]+[0-9]$")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SAFE_CHANGE_MIGRATION_PATH = PROJECT_ROOT / "sql" / "003_add_delivery_instructions.sql"
 
@@ -185,8 +371,9 @@ class SafeChangeOwnershipScope:
     """Exact ownership boundary inherited from the secret-free run manifest.
 
     An installation lives in one cloud for life (Azure design, section 1). On ``aws`` the
-    account and region are AWS's and the Azure fields stay empty; on ``azure`` it is the reverse,
-    so an artifact can never be proved owned by the wrong cloud's identity.
+    account and region are AWS's and the other clouds' fields stay empty; on ``azure`` the
+    subscription and region are Azure's, on ``gcp`` the project and region are Google's, and the
+    rest stay empty, so an artifact can never be proved owned by the wrong cloud's identity.
     """
 
     run_id: str
@@ -197,6 +384,8 @@ class SafeChangeOwnershipScope:
     cloud: str = "aws"
     azure_subscription_id: str = ""
     azure_region: str = ""
+    gcp_project_id: str = ""
+    gcp_region: str = ""
 
     def __post_init__(self) -> None:
         if _RUN_ID.fullmatch(self.run_id) is None or "--" in self.run_id:
@@ -215,20 +404,39 @@ class SafeChangeOwnershipScope:
             raise ValueError("expires_at must use canonical RFC 3339 UTC form")
         clouds = get_args(InstallationCloud)
         if self.cloud not in clouds:
-            raise ValueError(f"cloud must be {' or '.join(clouds)}")
-        by_cloud(self.cloud, aws=self._validate_aws_identity, azure=self._validate_azure_identity)()
+            raise ValueError(f"cloud must be {', '.join(clouds[:-1])} or {clouds[-1]}")
+        by_cloud(
+            self.cloud,
+            aws=self._validate_aws_identity,
+            azure=self._validate_azure_identity,
+            gcp=self._validate_gcp_identity,
+        )()
 
     def _validate_azure_identity(self) -> None:
         if self.aws_account_id or self.aws_region:
             raise ValueError("an Azure ownership scope carries no AWS account or region")
+        if self.gcp_project_id or self.gcp_region:
+            raise ValueError("an Azure ownership scope carries no GCP project or region")
         if _AZURE_SUBSCRIPTION_ID.fullmatch(self.azure_subscription_id) is None:
             raise ValueError("azure_subscription_id must be a lowercase GUID")
         if _AZURE_REGION.fullmatch(self.azure_region) is None:
             raise ValueError("azure_region is invalid")
 
+    def _validate_gcp_identity(self) -> None:
+        if self.aws_account_id or self.aws_region:
+            raise ValueError("a GCP ownership scope carries no AWS account or region")
+        if self.azure_subscription_id or self.azure_region:
+            raise ValueError("a GCP ownership scope carries no Azure subscription or region")
+        if _GCP_PROJECT_ID.fullmatch(self.gcp_project_id) is None:
+            raise ValueError("gcp_project_id must be a Google project ID")
+        if _GCP_REGION.fullmatch(self.gcp_region) is None:
+            raise ValueError("gcp_region is invalid")
+
     def _validate_aws_identity(self) -> None:
         if self.azure_subscription_id or self.azure_region:
             raise ValueError("an AWS ownership scope carries no Azure subscription or region")
+        if self.gcp_project_id or self.gcp_region:
+            raise ValueError("an AWS ownership scope carries no GCP project or region")
         if _AWS_ACCOUNT_ID.fullmatch(self.aws_account_id) is None:
             raise ValueError("aws_account_id must be exactly 12 digits")
         if _AWS_REGION.fullmatch(self.aws_region) is None:
@@ -264,6 +472,8 @@ class ArtifactInspection:
     metadata: Mapping[str, object] = field(default_factory=dict)
     azure_subscription_id: str | None = None
     azure_region: str | None = None
+    gcp_project_id: str | None = None
+    gcp_region: str | None = None
 
 
 @dataclass(frozen=True)
@@ -687,6 +897,7 @@ class SafeChangeEngine:
             # The Azure edition's competitor (design section 12). A string key, because
             # CompetitorId gains the member in Phase 2, and a StrEnum member finds its string.
             "azure_postgres": SafeChangeProvider.AZURE_POSTGRES,
+            CompetitorId.ALLOYDB_POSTGRES: SafeChangeProvider.ALLOYDB_POSTGRES,
         }
         for competitor, adapter in competitors.items():
             if competitor not in expected:
@@ -936,13 +1147,21 @@ class SafeChangeEngine:
 
         try:
             async with asyncio.timeout(self.preflight_timeout_seconds):
+                # Control-plane reads, which a cut connection does not undo, so they are not
+                # made again with the source check below; each new connection reads the source
+                # from the control plane again anyway.
                 evidence = dict(await adapter.preflight(plan))
-                source = await connect_saying_waits(
-                    adapter.connect_source(plan), say, plan.provider, self._clock_ns)
-                try:
-                    await self._assert_source_clean(source)
-                finally:
-                    await self._close(source)
+                await check_source(
+                    lambda: connect_saying_waits(
+                        adapter.connect_source(plan), say, plan.provider, self._clock_ns),
+                    self._assert_source_clean,
+                    say=say,
+                    provider=plan.provider,
+                    round_number=2,
+                    lane=plan.lane_id,
+                    # Only the arm clears a previous environment; the bell's check refuses one.
+                    stage="arm" if cleanup_existing else "bell",
+                )
                 return evidence
         except TimeoutError as exc:
             raise SafeChangeNotArmedError(
@@ -1347,11 +1566,16 @@ class SafeChangeEngine:
                      plan.scope.azure_subscription_id),
                     ("Azure region", artifact.azure_region, plan.scope.azure_region),
                 ),
+                gcp=(
+                    ("GCP project", artifact.gcp_project_id, plan.scope.gcp_project_id),
+                    ("GCP region", artifact.gcp_region, plan.scope.gcp_region),
+                ),
             )
             failures.extend(name for name, found, expected in identity if found != expected)
         if failures:
-            raise UnsafeCleanupError(
-                f"Artifact ownership mismatch for {plan.artifact_id}: {', '.join(failures)}"
+            raise ownership_refusal(
+                f"Artifact ownership mismatch for {plan.artifact_id}: {', '.join(failures)}",
+                artifact.state,
             )
 
     async def _emit(

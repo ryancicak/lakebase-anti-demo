@@ -25,6 +25,7 @@ from server.manager import RunManager
 from server.model_score_live import (
     DeltaPathDoesNotExistError,
     LiveModelScoreAdapter,
+    ModelScoreLiveConfigurationError,
     PipelineSignals,
     WorkspaceStatementExecutionError,
 )
@@ -823,6 +824,63 @@ async def test_failed_durable_owed_append_refuses_repair_and_blocks_incremental_
     await later.check_storage(R4_BASELINE.entity_id)
     await _start(_lane(later))
     assert requested == [False]
+
+
+#: GCP's source as `gcp_lifecycle.prepare_round4_source` makes it: EXTERNAL, in its own folder.
+GCP_SOURCE = {
+    "table_type": "EXTERNAL",
+    "storage_location": "gs://example-bucket/r4/source/external/round4/model_scores",
+}
+
+
+def _preflight_adapter(cloud: str, **table: object) -> LiveModelScoreAdapter:
+    """A live adapter on `cloud` whose source reads as `_table_payload` with `table` laid over it,
+    and whose Delta path, change feed and baseline row are all there."""
+
+    from dataclasses import replace
+
+    config = replace(live_config(), cloud=cloud)
+    adapter = LiveModelScoreAdapter(
+        config,
+        workspace_client=SimpleNamespace(api_client=None),
+        statement_runner=SimpleNamespace(),
+    )
+
+    async def get_json(_path):
+        return {**_table_payload(config), **table}
+
+    async def source_head():
+        return 1, datetime.now(UTC)
+
+    async def cdf_enabled():
+        return True
+
+    async def read_source(_entity):
+        return R4_BASELINE
+
+    adapter._get_json = get_json
+    adapter._source_head = source_head
+    adapter._cdf_enabled = cdf_enabled
+    adapter.read_source = read_source
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_preflight_wants_an_external_source_on_gcp_and_a_managed_one_elsewhere():
+    # GCP's metastore makes a new MANAGED table catalog-managed, which the Spark lane's
+    # open-source Delta reader can't read, so its source is EXTERNAL; AWS's and Azure's stay
+    # MANAGED, and each cloud refuses the other kind with the same words.
+    changed = "Round 4 source table identity, ownership, schema, or Delta format changed"
+    entity = R4_BASELINE.entity_id
+    assert await _preflight_adapter("gcp", **GCP_SOURCE).preflight_source(entity) == R4_BASELINE
+    with pytest.raises(ModelScoreLiveConfigurationError, match=changed):
+        await _preflight_adapter(
+            "gcp", storage_location=GCP_SOURCE["storage_location"]
+        ).preflight_source(entity)
+    for cloud in ("aws", "azure"):
+        assert await _preflight_adapter(cloud).preflight_source(entity) == R4_BASELINE
+        with pytest.raises(ModelScoreLiveConfigurationError, match=changed):
+            await _preflight_adapter(cloud, table_type="EXTERNAL").preflight_source(entity)
 
 
 @pytest.mark.asyncio

@@ -354,8 +354,10 @@ AWS_SESSION_TOKEN remains optional implementation plumbing, but the documented
 unattended app path is a permanent pair with no token. Advanced and test-only
 overrides remain internal controls; none is a public setup input.
 
-Start from docs/bootstrap.env.example. Never commit .env.bootstrap — .gitignore
-already excludes .env.* . Full walkthrough in docs/BOOTSTRAP.md.
+Start from docs/bootstrap.env.example for AWS, docs/bootstrap.azure.env.example
+for Azure or docs/bootstrap.gcp.env.example for Google Cloud. Never commit
+.env.bootstrap — .gitignore already excludes .env.* . Full walkthrough in
+docs/BOOTSTRAP.md.
 USAGE
 }
 
@@ -474,6 +476,10 @@ if [[ -z "$AZURE_HOST_PEEK" && -f "$ENV_FILE" ]]; then
 fi
 [[ "$AZURE_HOST_PEEK" == *.azuredatabricks.net* ]] &&
   REQUIRED_TOOLS=(uv node npm databricks az terraform python3 jq)
+# The GCP edition needs gcloud and neither aws nor az (GCP design, section 8.1); the same peek
+# at the host chooses it.
+[[ "$AZURE_HOST_PEEK" == *.gcp.databricks.com* ]] &&
+  REQUIRED_TOOLS=(uv node npm databricks gcloud terraform python3 jq)
 for tool in "${REQUIRED_TOOLS[@]}"; do
   if command -v "$tool" >/dev/null 2>&1; then
     ok "$tool"
@@ -503,6 +509,12 @@ TF_TREE=infra/aws
 TF_MINIMUM=1.9.0
 if [[ "$AZURE_HOST_PEEK" == *.azuredatabricks.net* ]]; then
   TF_TREE=infra/azure
+  TF_MINIMUM=1.12
+fi
+# The GCP edition's tree is infra/gcp, which needs 1.12 too (write-only variables keep the
+# clusters' password out of its state).
+if [[ "$AZURE_HOST_PEEK" == *.gcp.databricks.com* ]]; then
+  TF_TREE=infra/gcp
   TF_MINIMUM=1.12
 fi
 [[ "$TF_VERSION" == unknown ]] && warn "could not read the Terraform version; $TF_TREE requires >= $TF_MINIMUM"
@@ -614,13 +626,16 @@ if [[ -f "$ENV_FILE" ]]; then
   if [[ "${DATABRICKS_HOST:-}" == *.azuredatabricks.net* ]]; then
     say "  The Azure edition reads DATABRICKS_HOST, DATABRICKS_PROFILE, DATABRICKS_WAREHOUSE_ID"
     say "  and the AZURE_* settings (docs/AZURE.md), and takes no AWS value."
+  elif [[ "${DATABRICKS_HOST:-}" == *.gcp.databricks.com* ]]; then
+    say "  The GCP edition reads DATABRICKS_HOST, DATABRICKS_PROFILE, DATABRICKS_WAREHOUSE_ID"
+    say "  and GCP_PROJECT (docs/bootstrap.gcp.env.example), and takes no AWS or Azure value."
   else
     say "  Only five values are required: DATABRICKS_HOST, DATABRICKS_CLIENT_ID,"
     say "  DATABRICKS_CLIENT_SECRET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY. Everything"
     say "  else in the file is optional -- bootstrap derives it and asks only if it must."
   fi
 else
-  say "No env file at $ENV_FILE_ABS (start from docs/bootstrap.env.example); missing inputs will be prompted for."
+  say "No env file at $ENV_FILE_ABS (start from docs/bootstrap.env.example for AWS, docs/bootstrap.azure.env.example for Azure or docs/bootstrap.gcp.env.example for Google Cloud); missing inputs will be prompted for."
   say "  Only five values are required: the Databricks host, client id and secret, and the"
   say "  AWS access-key/secret pair. Everything else is optional and derived."
 fi
@@ -649,6 +664,33 @@ if [[ "${DATABRICKS_HOST:-}" == *.azuredatabricks.net* ]]; then
     AZURE_POLICY_TAGS AZURE_LEASE_DATE_TAG ANTI_DEMO_OWNER ANTI_DEMO_OPERATOR_IP
   say "Azure workspace: installing the Azure edition (./antidemo azure-setup)"
   exec ./antidemo azure-setup
+fi
+
+# The GCP edition (GCP design, section 8): a gcp.databricks.com workspace is installed by its own
+# installer, which takes no AWS or Azure value at all, so nothing below this is reached for one.
+# Its inputs are GCP_PROJECT and a Databricks profile; `gcloud auth login` as the operator is its
+# Google identity, and no Google key exists. It resumes as the AWS path does, from what its
+# manifest last saved.
+if [[ "${DATABRICKS_HOST:-}" == *.gcp.databricks.com* ]]; then
+  [[ "$MODE" == "apply" ]] ||
+    die "the GCP edition installs with --apply (preflight-only runs are the AWS path's)"
+  # "Nothing to do with the other two" is a refusal, not a promise: an AWS or Azure value in the
+  # env file is named and refused. One the launching shell exported is simply not handed on.
+  if [[ -f "$ENV_FILE" ]]; then
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+      if [[ "$_line" =~ ^[[:space:]]*(export[[:space:]]+)?((AWS|AZURE|ARM)_[A-Z_]+)=(.*)$ ]] &&
+        [[ -n "${BASH_REMATCH[4]//[\"\' ]/}" ]]; then
+        die "a GCP installation takes no AWS or Azure setting: remove ${BASH_REMATCH[2]} from $ENV_FILE_ABS"
+      fi
+    done <"$ENV_FILE"
+  fi
+  for _name in $(compgen -v AWS_) $(compgen -v AZURE_) $(compgen -v ARM_); do unset "$_name"; done
+  [[ -x .venv/bin/python ]] || uv sync --frozen
+  export DATABRICKS_HOST DATABRICKS_PROFILE DATABRICKS_WAREHOUSE_ID DATABRICKS_APP_NAME \
+    GCP_PROJECT GCP_ZONE GCP_POLICY_LABELS GCP_LEASE_DATE_LABEL \
+    ANTI_DEMO_OWNER ANTI_DEMO_OPERATOR_IP
+  say "GCP workspace: installing the GCP edition (./antidemo gcp-setup)"
+  exec ./antidemo gcp-setup
 fi
 
 # Name any sibling `.env.bootstrap*` this run is NOT reading, so a change to the
@@ -1013,7 +1055,9 @@ no_input_die() {
        Give it one of these three ways, then re-run the same command:
 
          1. Put it in $ENV_FILE beside this script (start from
-            docs/bootstrap.env.example). That is the supported route.
+            docs/bootstrap.env.example for AWS, docs/bootstrap.azure.env.example
+            for Azure or docs/bootstrap.gcp.env.example for Google Cloud).
+            That is the supported route.
          2. Export it: $name=... ./bootstrap.sh ...
          3. Run this in a terminal you can type into.
 

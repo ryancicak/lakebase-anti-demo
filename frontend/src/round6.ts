@@ -17,12 +17,16 @@ export function isRoundSix(session: { round: { id: string } } | null | undefined
  */
 export const ROUND_SIX_CONDITION = 'Lakebase: built-in change feed · AWS: DMS + Glue (cold start)'
 
-/** The condition in the matchup's words: Azure's lane is one Data Factory data flow. */
+/**
+ * The condition in the matchup's words: Azure's lane is one Data Factory data flow; GCP's is a
+ * Datastream stream and a Spark batch.
+ */
 export function roundSixCondition(competitorId: CompetitorId): string {
   return byCompetitor(competitorId, {
     aurora: ROUND_SIX_CONDITION,
     rds: ROUND_SIX_CONDITION,
     azure: 'Lakebase: built-in change feed · Azure: Data Factory (cold start)',
+    alloydb: 'Lakebase: built-in change feed · GCP: Datastream + Spark (cold start)',
   })
 }
 
@@ -46,6 +50,7 @@ export function roundSixStackLabel(
     aurora: `AWS DMS + Glue from ${name}`,
     rds: `AWS DMS + Glue from ${name}`,
     azure: `Azure Data Factory from ${name}`,
+    alloydb: `Datastream + Spark from ${name}`,
   })
 }
 

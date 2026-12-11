@@ -331,13 +331,13 @@ def test_any_other_failure_raises_at_once(monkeypatch, pauses) -> None:
 
 
 def test_a_network_that_stays_gone_raises_after_the_last_pause(monkeypatch, pauses) -> None:
-    attempts = len(lifecycle.TERRAFORM_NETWORK_RETRY_SECONDS) + 1
+    attempts = len(lifecycle.NETWORK_RETRY_SECONDS) + 1
     terraform = _Terraform(monkeypatch, apply_failures=[LOST] * attempts)
 
     with pytest.raises(lifecycle.NetworkFailure):
         lifecycle._plan_and_apply(MANIFEST)
 
-    assert pauses == list(lifecycle.TERRAFORM_NETWORK_RETRY_SECONDS)
+    assert pauses == list(lifecycle.NETWORK_RETRY_SECONDS)
     assert sum(pauses) == 750.0
     assert len(terraform.calls) == 2 * attempts
 

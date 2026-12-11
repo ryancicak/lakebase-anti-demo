@@ -242,6 +242,11 @@ AMBIENT_NAME_PREFIXES = (
     # manifest, and azurerm reads `ARM_*` from whatever shell runs Terraform.
     "AZURE_",
     "ARM_",
+    # The GCP edition's: `apply_manifest_environment` exports `GCP_*` for a GCP manifest, and
+    # the google provider and `gcloud` read `GOOGLE_*` and `CLOUDSDK_*` from the shell.
+    "GCP_",
+    "GOOGLE_",
+    "CLOUDSDK_",
 )
 
 # The four the convention misses, because they predate it. `ROUND4_CATALOG` and

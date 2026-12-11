@@ -4704,7 +4704,8 @@ describe('backstage setup', () => {
     await waitFor(() => expect(audioMocks.stopOriginalRoundTheme).toHaveBeenCalledTimes(1))
     const starredRedo = screen.getByRole('button', { name: /re-do round/i })
     expect(starredRedo).toHaveTextContent('★ SHOW · RE-DO ROUND')
-    expect(screen.getByText(/same db region · same data · same client · same transaction · same verification/i)).toBeInTheDocument()
+    // The finished screen prints no fair-start contract under its verdict.
+    expect(screen.queryByText(/same db region · same data · same client · same transaction · same verification/i)).not.toBeInTheDocument()
     // The strip is a roster, not a briefing: header, portraits, name and role.
     // The sentences it used to print are asserted below, on the overlay that
     // still carries them.
@@ -5538,7 +5539,8 @@ describe('backstage setup', () => {
     // Before the bell the verifier is still opening its connections, and nothing is timed.
     expect(lakebaseLane).toHaveTextContent('0.00s')
     expect(awsLane).toHaveTextContent("Opening the verifier's connection before the bell")
-    expect(screen.getByText(/Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read/)).toBeInTheDocument()
+    // No fair-start strip while the bout runs, and none under the verdict once it finishes.
+    expect(screen.queryByText(/Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read/)).not.toBeInTheDocument()
 
     const source = FakeEventSource.instances.at(-1)!
     source.emit({
@@ -5570,6 +5572,7 @@ describe('backstage setup', () => {
     expect(document.querySelector('.remembered')).toHaveTextContent(
       'LAKEBASE WINS · MARGIN 46.3s',
     )
+    expect(screen.queryByText(/Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read/)).not.toBeInTheDocument()
     // No re-do: a second change could not start both integrations cold.
     expect(screen.queryByRole('button', { name: /re-do|change score/i })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /explain to the room/i })).toBeInTheDocument()
@@ -5869,7 +5872,8 @@ describe('backstage setup', () => {
     // Only AWS cold starts: Lakebase's feed is built in and always on.
     expect(lakebaseLane).not.toHaveTextContent(/cold start/i)
     expect(awsLane).toHaveTextContent("Reading the source's baseline before the bell")
-    expect(screen.getByText(/Lakebase: built-in change feed · AWS: DMS \+ Glue \(cold start\) · One checkout on both sources · Each clock stops at its own first exact Delta read/)).toBeInTheDocument()
+    // No fair-start strip while the bout runs, and none under the verdict once it finishes.
+    expect(screen.queryByText(/Lakebase: built-in change feed · AWS: DMS \+ Glue \(cold start\) · One checkout on both sources · Each clock stops at its own first exact Delta read/)).not.toBeInTheDocument()
 
     const source = FakeEventSource.instances.at(-1)!
     source.emit({
@@ -5904,6 +5908,7 @@ describe('backstage setup', () => {
     await waitFor(() => expect(screen.getByLabelText('Aurora Serverless v2 result')).toHaveTextContent('74.10s'))
     expect(screen.getByLabelText('Lakebase result')).toHaveTextContent('11.52s')
     expect(document.querySelector('.remembered')).toHaveTextContent('LAKEBASE WINS · MARGIN 62.6s')
+    expect(screen.queryByText(/Lakebase: built-in change feed · AWS: DMS \+ Glue \(cold start\) · One checkout on both sources · Each clock stops at its own first exact Delta read/)).not.toBeInTheDocument()
     // No re-do: the bout's AWS pipeline is running afterward, so it could not start cold.
     expect(screen.queryByRole('button', { name: /re-do/i })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /explain to the room/i })).toBeInTheDocument()
@@ -7989,9 +7994,12 @@ describe('backstage setup', () => {
 
     const source = FakeEventSource.instances.at(-1)!
     source.emit({ sequence: 9, event: 'run_finished', occurred_at: startedAt, payload: { state: 'verified', session: verified } })
-    expect(await screen.findByText(/same exact row · one deletion barrier · eligibility \+ recovery \+ verified read timed/i)).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /instant replay/i }))
+    const replay = await screen.findByRole('button', { name: /instant replay/i })
+    // The finished screen prints no fair-start contract; Instant Replay's Fair start row does.
+    expect(screen.queryByText(/same exact row · one deletion barrier · eligibility \+ recovery \+ verified read timed/i)).not.toBeInTheDocument()
+    await user.click(replay)
     expect(await screen.findByText(/bell released one deletion barrier/i)).toBeInTheDocument()
+    expect(screen.getByText(/same exact row · one deletion barrier · eligibility \+ recovery \+ verified read timed/i)).toBeInTheDocument()
     expect(screen.getByText(/timer includes exact deletion, recovery eligibility, restore readiness, tls, and verified reads/i)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /back to the ring/i }))
     expect(screen.queryByRole('button', { name: /re-do round/i })).not.toBeInTheDocument()
@@ -8364,5 +8372,60 @@ describe('a Round 1 reset the server gave up on', () => {
     expect(isolated.container.querySelector('.between-status')).toHaveTextContent(
       'Cleanup stopped · One or more isolated environments could not be removed · Retry cleanup',
     )
+  })
+})
+
+describe('a Round 1 return to idle after a towel cut off the connection', () => {
+  afterEach(cleanup)
+
+  it('names the evidence that confirmed Lakebase idle, beside the server’s own words', () => {
+    // A towel that cut off Lakebase's connection after the bell: IDLE proves rest only
+    // once it has held without a break for the settle time, and the server says so.
+    const startedAt = '2026-08-17T00:00:00Z'
+    const status = 'IDLE confirmed: it held for 60 s without a break after the towel cut off the connection'
+    const towelled: DemoSession = {
+      ...session('towelled'),
+      cooldown: {
+        mode: 'return_to_idle',
+        state: 'ready',
+        started_at: startedAt,
+        failure: null,
+        lanes: {
+          lakebase: {
+            id: 'lakebase', name: 'Lakebase', state: 'confirmed_zero',
+            started_at: startedAt, confirmed_at: '2026-08-17T00:01:02Z', elapsed_ms: 62_000,
+            status, observed_state: 'IDLE', observation_count: 13,
+            confirmation_basis: 'cutoff_towel_settled_idle', checked_at: '2026-08-17T00:01:02Z',
+          },
+          competitor: {
+            id: 'competitor', name: 'Aurora Serverless v2', state: 'confirmed_zero',
+            started_at: startedAt, confirmed_at: '2026-08-17T00:06:00Z', elapsed_ms: 360_000,
+            status: 'Control plane confirmed zero', confirmation_basis: 'provider_transition',
+            checked_at: '2026-08-17T00:06:10Z',
+          },
+        },
+      },
+    }
+    render(
+      <BetweenRounds
+        session={towelled}
+        competitor="Aurora Serverless v2"
+        onRingAgain={() => {}}
+        onRetryCleanup={() => {}}
+        onNextRound={() => {}}
+        onScorecard={() => {}}
+        commentaryOpen
+        onToggleCommentary={() => {}}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /more details/i }))
+    const details = screen.getByRole('dialog', { name: /how the clocks stop/i })
+    expect(details).toHaveTextContent(`Now · ${status}`)
+    expect(details).toHaveTextContent(
+      'Evidence class · observed upper bound; IDLE held without a break after a towel cut off the connection',
+    )
+    // An unmapped basis read "not recorded", which a recorded one is not.
+    expect(details).not.toHaveTextContent(/not recorded/i)
   })
 })

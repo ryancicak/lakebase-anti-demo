@@ -69,9 +69,9 @@ def _bout_rows(engine: _LiveOrdersEngine) -> list[list[str]]:
     ]
 
 
-def _round_six() -> SessionCreate:
+def _round_six(competitor: CompetitorId = CompetitorId.AURORA_SERVERLESS_V2) -> SessionCreate:
     return SessionCreate(
-        competitor=CompetitorId.AURORA_SERVERLESS_V2,
+        competitor=competitor,
         primary_persona="data_analyst",
         corners=[Corner.PERFORMANCE],
         round_id=RoundId.ANALYZE_LIVE_ORDERS,
@@ -95,8 +95,13 @@ async def _settled(engine: _LiveOrdersEngine) -> None:
     raise AssertionError("settlement never ran")
 
 
-async def _drive(manager: RunManager, engine: _LiveOrdersEngine, state: SessionState):
-    created = await manager.create(_round_six())
+async def _drive(
+    manager: RunManager,
+    engine: _LiveOrdersEngine,
+    state: SessionState,
+    competitor: CompetitorId = CompetitorId.AURORA_SERVERLESS_V2,
+):
+    created = await manager.create(_round_six(competitor))
     await manager.start_arm(created.id)
     await _reach(manager, created.id, SessionState.ARMED)
     await manager.start_run(created.id)
@@ -138,6 +143,30 @@ async def test_lakebase_alone_settles_its_own_rows_too() -> None:
     verified = await manager.get(created.id)
     assert verified.remembered_result is not None
     assert verified.remembered_result.endswith(" · AWS LANE NOT INSTALLED")
+    await _settled(engine)
+
+    assert _bout_rows(engine) == [[]]
+    await manager.close()
+
+
+@pytest.mark.parametrize(
+    ("cloud", "competitor", "word"),
+    [
+        pytest.param("gcp", CompetitorId.ALLOYDB_POSTGRES, "GCP", id="gcp"),
+        pytest.param("azure", CompetitorId.AZURE_POSTGRES, "AZURE", id="azure"),
+    ],
+)
+async def test_lakebase_alone_on_another_cloud_names_that_clouds_lane_and_settles(
+    cloud: str, competitor: CompetitorId, word: str,
+) -> None:
+    # The line said AWS on every cloud until 2026-11-10.
+    engine = _LiveOrdersEngine(FakeLane(LAKEBASE_LANE, "Lakebase"))
+    manager = RunManager(cloud=cloud, live_orders_factory=lambda _competitor: engine)
+
+    created = await _drive(manager, engine, SessionState.VERIFIED, competitor)
+    verified = await manager.get(created.id)
+    assert verified.remembered_result is not None
+    assert verified.remembered_result.endswith(f" · {word} LANE NOT INSTALLED")
     await _settled(engine)
 
     assert _bout_rows(engine) == [[]]

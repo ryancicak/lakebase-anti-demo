@@ -180,6 +180,54 @@ interactive state. The mechanism is OAuth M2M: `bootstrap.sh` writes a
 which is what both the Databricks CLI and the Python SDK read. That profile name
 is then passed to every `antidemo` command.
 
+## An Azure or Google Cloud workspace
+
+Everything else on this page is the AWS edition. `bootstrap.sh` reads
+`DATABRICKS_HOST` first, and an Azure or Google Cloud host is handed to that
+edition's own installer before any AWS step runs:
+
+| The host | Its template | Its installer | Its guide |
+|---|---|---|---|
+| `*.azuredatabricks.net` | `docs/bootstrap.azure.env.example` | `./antidemo azure-setup` | [docs/AZURE.md](AZURE.md) |
+| `*.gcp.databricks.com` | `docs/bootstrap.gcp.env.example` | `./antidemo gcp-setup` | [docs/GCP.md](GCP.md) |
+
+### What it does with a Google Cloud env file
+
+- **The tool check asks for `gcloud` instead of `aws`**: `uv`, `node`, `npm`,
+  `databricks`, `gcloud`, `terraform`, `python3` and `jq`, and not `aws`, `az`
+  or `psql`. Terraform must be 1.12 or newer, which `infra/gcp` requires.
+- **It installs with `--apply` only.** A run without it stops, because the
+  validate-only mode is the AWS path's; the Google Cloud installer runs its own
+  preflight. `--deploy-app` and `--yes` change nothing on this path: that
+  installer always deploys the App and asks no question. `--deploy-only` is
+  refused too; a ready installation upgrades with the same
+  `./bootstrap.sh --apply --deploy-app --yes`.
+- **It takes no other cloud's setting.** An `AWS_*`, `AZURE_*` or `ARM_*` line
+  with a value in the env file is named and refused before anything runs. One the
+  launching shell exported is not handed on.
+- **Then it hands over.** If `.venv` is missing it runs `uv sync --frozen`, then
+  exports these keys, and no others, to `./antidemo gcp-setup`:
+
+| Variable | Required | What it is |
+|---|---|---|
+| `DATABRICKS_HOST` | yes | the workspace URL, `https://<workspace-id>.<n>.gcp.databricks.com`; the host chooses the edition |
+| `DATABRICKS_PROFILE` | yes | a Databricks CLI profile for that workspace, made with `databricks auth login`; its identity is the installer's |
+| `DATABRICKS_WAREHOUSE_ID` | yes | a SQL warehouse in that workspace; Rounds 4 and 6 read through it |
+| `GCP_PROJECT` | yes | an existing Google Cloud project, which the installation never creates or deletes |
+| `GCP_ZONE` | no | the zone of both Round 5 runners, in the workspace's region; unset, the region's zone `b` |
+| `GCP_POLICY_LABELS` | no | `name=value` pairs, comma-separated, written on every labeled resource |
+| `GCP_LEASE_DATE_LABEL` | no | a label that carries the lease's date (YYYY-MM-DD), moved with the lease and never backwards |
+| `ANTI_DEMO_OWNER` | no | the owner recorded on every labeled resource; unset, the Databricks user |
+| `ANTI_DEMO_OPERATOR_IP` | no | your public IPv4, authorized on every AlloyDB instance; unset, detected |
+| `DATABRICKS_APP_NAME` | no | the App's name in the workspace; unset, `lakebase-anti-demo` |
+
+There is no Google key. The installer's Google identity is your
+`gcloud auth login`, and Terraform's is your
+`gcloud auth application-default login`, as the same person. The region is the
+workspace's Lakebase region, never an input. What the Google Cloud edition
+needs, what it builds and costs, and how to remove it are in
+[docs/GCP.md](GCP.md).
+
 ## What it derives, so you do not have to know about it
 
 | Derived | How |

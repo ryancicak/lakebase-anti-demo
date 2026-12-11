@@ -33,6 +33,7 @@ import psycopg
 from botocore.exceptions import ClientError
 from psycopg import sql
 
+from . import gcp_synced_table
 from .aws_auth import (
     AwsAuthMode,
     select_setup_auth,
@@ -51,6 +52,7 @@ from .capacity import (
     rds_lane_is_scored,
 )
 from .connection_fanin import RUNNER_INSTANCE_TYPE as ROUND5_RUNNER_INSTANCE_TYPE
+from .gcp_manifest import GcpManifest
 from .home_cloud import AWS as AWS_HOME
 from .home_cloud import HomeCloud, by_cloud, home_cloud_for_host, installation_cloud
 from .manifest import (
@@ -95,6 +97,7 @@ from .reconcile import (
     reconcile_live,
 )
 from .targets import (
+    AlloyDbCredentialProvider,
     AuroraCredentialProvider,
     AzurePostgresCredentialProvider,
     ConnectionMaterial,
@@ -270,8 +273,9 @@ def _coordination_lakebase_binding(manifest: DemoManifest) -> _LakebaseBinding:
 def _installation_region(manifest: DemoManifest) -> str:
     """The installation's one region, which its Lakebase endpoints are held to.
 
-    The AWS region on AWS, and the Azure region on Azure (`westus2`, as Lakebase's Azure hosts
-    spell it). Lakebase's own steps are the same on both clouds, and read only this.
+    The AWS region on AWS, the Azure region on Azure (`westus2`, as Lakebase's Azure hosts spell
+    it), and Google's on GCP (`us-west1`). Lakebase's own steps are the same on every cloud, and
+    read only this.
     """
 
 
@@ -280,7 +284,10 @@ def _installation_region(manifest: DemoManifest) -> str:
         return manifest.aws.region
 
     return by_cloud(
-        installation_cloud(manifest), aws=aws_region, azure=lambda: manifest.azure.region
+        installation_cloud(manifest),
+        aws=aws_region,
+        azure=lambda: manifest.azure.region,
+        gcp=lambda: manifest.gcp.region,
     )()
 
 
@@ -800,11 +807,14 @@ def _validate_serverless_egress_cidrs(
     """
 
     normalised = tuple(str(ipaddress.ip_network(value, strict=True)) for value in values)
-    if home is AWS_HOME:
-        AwsManifest.require_narrow_serverless_egress(normalised)
-    else:
-        # Azure's floor is a /23, the width its feed publishes (design decision 1).
-        AzureManifest.require_published_azure_egress(normalised)
+    # Each cloud's floor is its manifest section's rule: a /24 on AWS and GCP, and a /23 on Azure,
+    # the width its feed publishes (Azure design decision 1).
+    by_cloud(
+        home.name,
+        aws=AwsManifest.require_narrow_serverless_egress,
+        azure=AzureManifest.require_published_azure_egress,
+        gcp=GcpManifest.require_published_gcp_egress,
+    )(normalised)
     return normalised
 
 
@@ -980,6 +990,19 @@ def deployed_aws_posture(*, manifest: DemoManifest | None = None) -> DeployedAws
                 round6_aws_sealed=azure.round6 is not None,
             )
 
+        def gcp_posture() -> DeployedAwsPosture:
+            # The GCP edition's, in the Azure edition's shape: its clusters' authorized networks
+            # admit the sealed egress, its Round 4 and Round 6 lanes are its Spark batch and
+            # stream, and the App reaches Google through its own UC service credential.
+            gcp = loaded.gcp
+            return DeployedAwsPosture(
+                egress_prefix_count=len(gcp.databricks_egress_cidrs or ()),
+                egress_published_at=gcp.databricks_egress_published_at,
+                runtime_role_sealed=getattr(loaded, "round5_gcp", None) is not None,
+                round4_aws_sealed=gcp.round4 is not None,
+                round6_aws_sealed=gcp.round6 is not None,
+            )
+
         def aws_posture() -> DeployedAwsPosture:
             aws = loaded.aws
             return DeployedAwsPosture(
@@ -990,7 +1013,9 @@ def deployed_aws_posture(*, manifest: DemoManifest | None = None) -> DeployedAws
                 round6_aws_sealed=getattr(loaded, "round6_aws", None) is not None,
             )
 
-        posture = by_cloud(installation_cloud(loaded), aws=aws_posture, azure=azure_posture)()
+        posture = by_cloud(
+            installation_cloud(loaded), aws=aws_posture, azure=azure_posture, gcp=gcp_posture
+        )()
         ttl = OPERATOR_INGRESS_TTL_SECONDS
     except Exception:
         posture = DeployedAwsPosture()
@@ -1115,7 +1140,10 @@ def _observe_operator_ingress(
         return None, OPERATOR_INGRESS_FAILURE_TTL_SECONDS
     # The operator's /32 is sealed in the installation's own cloud's section.
     section = by_cloud(
-        installation_cloud(loaded), aws=lambda: loaded.aws, azure=lambda: loaded.azure
+        installation_cloud(loaded),
+        aws=lambda: loaded.aws,
+        azure=lambda: loaded.azure,
+        gcp=lambda: loaded.gcp,
     )()
     sealed = (getattr(section, "operator_cidr", "") or "").strip()
     if not sealed:
@@ -1200,6 +1228,20 @@ async def operator_ingress_drift_async(
     is riding on.
     """
     return await asyncio.to_thread(operator_ingress_drift, manifest=manifest)
+
+
+def last_operator_ingress_drift() -> OperatorIngressDrift | None:
+    """The last operator-ingress verdict this process reached, whatever its age. Never probes,
+    never blocks.
+
+    For a caller that cannot wait for a refresh: `/readyz` answers with this when the probe it
+    started has not answered in time (`server.readiness_reads`). It is the cached verdict alone.
+    `operator_ingress_drift` goes on to report the sealed egress snapshot's age when this is None,
+    which can read the manifest, and a caller that would not wait for the read is not handed a
+    finding the read did not make. None before the first probe has answered, and None claims no
+    drift, which is what a probe that could not tell answers too.
+    """
+    return _OPERATOR_INGRESS_VERDICT[1]
 
 
 def _operator_cidr_check(manifest: DemoManifest) -> Check:
@@ -1295,8 +1337,18 @@ def _observe_installation_presence(
             None,
             INSTALLATION_PRESENCE_FAILURE_TTL_SECONDS,
         )
-    if getattr(resolved, "azure", None) is not None:
-        return _observe_azure_presence(resolved)
+    # Each edition sweeps its own cloud; only AWS's is the reconciliation below. The GCP edition's
+    # first deployed App fell through to it, and AWS's session builder read `manifest.aws`, which
+    # is None there: "AttributeError: 'NoneType' object has no attribute 'auth_mode'" under an AWS
+    # banner (2026-11-10).
+    other_cloud = by_cloud(
+        installation_cloud(resolved),
+        aws=None,
+        azure=_observe_azure_presence,
+        gcp=_observe_gcp_presence,
+    )
+    if other_cloud is not None:
+        return other_cloud(resolved)
     try:
         report = reconcile_live(resolved, _aws_session)
     except Exception as exc:
@@ -1349,8 +1401,51 @@ def _observe_azure_presence(
     return presence, None, INSTALLATION_PRESENCE_TTL_SECONDS
 
 
+def _observe_gcp_presence(
+    manifest: DemoManifest,
+) -> tuple[InstallationPresence, ReconciliationReport | None, float]:
+    """The GCP edition's sweep: is each sealed resident still in the project.
+
+    The Azure sweep's shape over Google's reads, through the App's own identity (its Unity Catalog
+    service credential; `gcloud` on the operator's laptop) and never a write. The residents are the
+    manifest's (`gcp_inventory.sealed_residents`), and the PSA reserved range once Compute's own
+    list confirms it; the absent ones are those neither the inventory nor a direct read past a
+    lagging search index can find (`gcp_inventory.absent_residents`). A read that fails is
+    `unverified`, never `missing`, on the same reasoning as the AWS and Azure sweeps', and it
+    names what failed, as the AWS sweep's does.
+    """
+
+    from .gcp_inventory import SealedResident, absent_residents, sealed_residents
+    from .gcp_runtime import app_gcp_client
+
+    residents: tuple[SealedResident, ...] = ()
+    try:
+        residents = sealed_residents(manifest)
+        api = app_gcp_client(manifest)
+        absent = absent_residents(api, manifest)
+        # The PSA reserved range counts once Compute's own list shows it. The manifest seals its
+        # range, not its name, so it is never absent: a refused list only leaves it out.
+        residents = sealed_residents(manifest, api)
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        return (
+            InstallationPresence(
+                PRESENCE_UNVERIFIED,
+                sealed=len(residents),
+                reason=f"the project could not be read ({failure})",
+                cloud="gcp",
+            ),
+            None,
+            INSTALLATION_PRESENCE_FAILURE_TTL_SECONDS,
+        )
+    state = PRESENCE_MISSING if absent else PRESENCE_PRESENT
+    presence = InstallationPresence(state, sealed=len(residents), absent=len(absent), cloud="gcp")
+    return presence, None, INSTALLATION_PRESENCE_TTL_SECONDS
+
+
 def installation_presence(*, manifest: DemoManifest | None = None) -> InstallationPresence:
-    """Whether the sealed AWS residents are still in the account.
+    """Whether the sealed residents are still in the installation's AWS account, Azure resource
+    group or Google Cloud project.
 
     Safe to call from anywhere, including a request path: at most one sweep per
     `INSTALLATION_PRESENCE_TTL_SECONDS`, and it cannot raise. Reads only --
@@ -1389,6 +1484,20 @@ def cached_installation_report() -> ReconciliationReport | None:
     renders as not-read rather than as agreement.
     """
     return _INSTALLATION_PRESENCE[2]
+
+
+def last_installation_presence() -> InstallationPresence | None:
+    """The last verdict the sweep produced in this process, whatever its age, or None. Never
+    probes, never blocks.
+
+    The same refusal to refresh as `cached_installation_report`, for a caller that cannot wait for
+    a sweep: `/readyz` answers with this when the sweep it started has not answered in time
+    (`server.readiness_reads`). An expired verdict is still the last thing this process knew, and
+    a sweep in flight replaces it only when it lands. None before the first sweep has answered
+    (or after a reset), which `/readyz` already renders as never checked -- nobody has looked --
+    and which does not degrade it.
+    """
+    return _INSTALLATION_PRESENCE[1]
 
 
 def installation_presence_check(manifest: DemoManifest | None = None) -> Check:
@@ -1839,9 +1948,11 @@ def _terraform_apply(manifest: DemoManifest, plan_path: Path) -> None:
     )
 
 
-#: The pauses before a Terraform step is asked again when the network is all that failed it:
-#: twelve and a half minutes in all, for a laptop whose DNS or Wi-Fi drops for a few minutes.
-TERRAFORM_NETWORK_RETRY_SECONDS = (30.0, 60.0, 120.0, 240.0, 300.0)
+#: The pauses before a step is asked again when the network is all that failed it: twelve and a
+#: half minutes in all, for a laptop whose DNS or Wi-Fi drops for a few minutes. A Terraform step
+#: waits them out (`_asking_again_on_network_failure`), and so does a Databricks read
+#: (`_asking_a_read_again`).
+NETWORK_RETRY_SECONDS = (30.0, 60.0, 120.0, 240.0, 300.0)
 
 
 def _asking_again_on_network_failure[T](step: Callable[[], T]) -> T:
@@ -1852,7 +1963,7 @@ def _asking_again_on_network_failure[T](step: Callable[[], T]) -> T:
     raises at once, and so does the network's after the last pause.
     """
 
-    pauses = iter(TERRAFORM_NETWORK_RETRY_SECONDS)
+    pauses = iter(NETWORK_RETRY_SECONDS)
     while True:
         try:
             return step()
@@ -2949,6 +3060,62 @@ def _databricks_json(profile: str, *arguments: str, timeout: float = 600) -> dic
     )
 
 
+class _DatabricksReadStalled(RuntimeError):
+    """A Databricks read whose command did not finish within its own `subprocess.run` timeout."""
+
+
+def _databricks_read_may_be_asked_again(failure: RuntimeError) -> bool:
+    """Whether asking a failed Databricks read again can cure it: a lost network, a command that
+    stalled, or a failure the control plane calls transient. A refusal, a bad request or a
+    missing credential cannot."""
+
+    return isinstance(failure, NetworkFailure | _DatabricksReadStalled) or (
+        _sql_statement_error_is_transient(str(failure))
+    )
+
+
+def _databricks_workspace_gone(profile: str) -> bool:
+    """Whether the workspace `profile` names is gone, on the platform's own word
+    (`databricks_workspace_liveness`). A check that cannot say so, or fails, is not a verdict."""
+
+    try:
+        state, _ = databricks_workspace_liveness(_databricks_profile_host(profile))
+    except Exception:  # not known gone, so the read may still be asked again
+        return False
+    return state == WORKSPACE_GONE
+
+
+def _asking_a_read_again[T](profile: str, read: Callable[[], T]) -> T:
+    """Make a Databricks read, and again after each pause of `NETWORK_RETRY_SECONDS`, a Terraform
+    step's, for as long as it fails for a reason asking again can cure: up to six attempts. Any
+    other failure raises at once, and the last attempt's raises as it was.
+
+    On 2026-12-03 a fresh install stopped half an hour in when this laptop lost name lookups for
+    six minutes. The first thing that cost was one read of a Lakebase role, which timed out after
+    the Databricks CLI's 60 s of inactivity, and the installer asked nothing again but a Terraform
+    step. Reads only: a write that timed out may have been applied, so it is never repeated here.
+
+    A read against a workspace that is gone raises at once, as before, because asking again cannot
+    bring it back: so a reaped installation's reads report as fast as they always did, while a
+    read through a dropped network still waits.
+    """
+
+    for pause in NETWORK_RETRY_SECONDS:
+        try:
+            return read()
+        except RuntimeError as failure:
+            if not _databricks_read_may_be_asked_again(failure) or _databricks_workspace_gone(
+                profile
+            ):
+                raise
+            print(
+                f"WAIT  {pause:.0f}s for the network, then the Databricks read again: {failure}",
+                flush=True,
+            )
+            time.sleep(pause)
+    return read()
+
+
 def _databricks_api(
     profile: str,
     method: str,
@@ -2961,19 +3128,32 @@ def _databricks_api(
     if body is not None:
         arguments.extend(["--json", json.dumps(body)])
     arguments.extend(["-p", profile, "-o", "json"])
-    return _run_json(arguments, timeout=timeout)
+    if method.lower() != "get":
+        # A write that failed may still have been applied, so it is never asked again.
+        return _run_json(arguments, timeout=timeout)
+    return _asking_a_read_again(profile, lambda: _run_json(arguments, timeout=timeout))
 
 
 def _databricks_api_optional(profile: str, path: str) -> dict[str, Any] | None:
-    result = subprocess.run(
-        ["databricks", "api", "get", path, "-p", profile, "-o", "json"],
-        cwd=PROJECT_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    if result.returncode != 0:
+    def read() -> subprocess.CompletedProcess[str] | None:
+        try:
+            result = subprocess.run(
+                ["databricks", "api", "get", path, "-p", profile, "-o", "json"],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            # Not chained: the command's own error carries its captured output, unredacted.
+            raise _DatabricksReadStalled(
+                _redact_databricks_secrets(
+                    f"A Databricks API lookup of {path} did not answer within 120s"
+                )
+            ) from None
+        if result.returncode == 0:
+            return result
         detail = f"{result.stderr}\n{result.stdout}".lower()
         if any(
             marker in detail
@@ -2987,6 +3167,10 @@ def _databricks_api_optional(profile: str, path: str) -> dict[str, Any] | None:
         ):
             return None
         raise _safe_failure(result)
+
+    result = _asking_a_read_again(profile, read)
+    if result is None:
+        return None
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
@@ -3371,10 +3555,65 @@ def _round4_get_synced_table(
 def _round4_get_database_synced_table(
     manifest: DemoManifest, names: dict[str, str]
 ) -> dict[str, Any] | None:
+    """Round 4's synced table in the legacy `/database` shape the validators read.
+
+    AWS and Azure read the legacy API itself. A GCP workspace has retired it ("The Lakebase
+    Database API is deprecated. Use the Postgres APIs instead", the first live install,
+    2026-11-09), so there the view is built from the Postgres read and the project's and branch's
+    UIDs (`gcp_synced_table.legacy_view`); the validators stay the same on every cloud.
+    """
+
+    read = by_cloud(
+        installation_cloud(manifest),
+        aws=_round4_get_legacy_database_synced_table,
+        azure=_round4_get_legacy_database_synced_table,
+        gcp=_round4_get_gcp_database_view,
+    )
+    return read(manifest, names)
+
+
+def _round4_get_legacy_database_synced_table(
+    manifest: DemoManifest, names: dict[str, str]
+) -> dict[str, Any] | None:
     synced_table_id = quote(names["synced_table_id"], safe="")
     return _databricks_api_optional(
         manifest.databricks.profile,
         f"/api/2.0/database/synced_tables/{synced_table_id}",
+    )
+
+
+#: The Lakebase project and branch UIDs a GCP installation's Round 4 view carries, by profile, run
+#: and branch. A sealed installation's UIDs never change, and the view is read in polling loops.
+_ROUND4_GCP_UIDS: dict[tuple[str, str, str], tuple[str, str]] = {}
+
+
+def _round4_gcp_uids(manifest: DemoManifest, names: dict[str, str]) -> tuple[str, str]:
+    key = (manifest.databricks.profile, str(manifest.run_id), names["branch"])
+    cached = _ROUND4_GCP_UIDS.get(key)
+    if cached is not None:
+        return cached
+    project = _get_lakebase_project_or_none(
+        manifest, project_id=names["project"].removeprefix("projects/")
+    )
+    branch = _round4_get_branch(manifest, names)
+    if project is None or branch is None:
+        raise RuntimeError("Round 4 Lakebase project or production branch does not exist")
+    uids = (str(project.get("uid") or ""), str(branch.get("uid") or ""))
+    if not all(uids):
+        raise RuntimeError("Round 4 Lakebase project or branch returned no UID")
+    _ROUND4_GCP_UIDS[key] = uids
+    return uids
+
+
+def _round4_get_gcp_database_view(
+    manifest: DemoManifest, names: dict[str, str]
+) -> dict[str, Any] | None:
+    postgres = _round4_get_synced_table(manifest, names)
+    if postgres is None:
+        return None
+    project_uid, branch_uid = _round4_gcp_uids(manifest, names)
+    return gcp_synced_table.legacy_view(
+        postgres, names, project_uid=project_uid, branch_uid=branch_uid
     )
 
 
@@ -4367,7 +4606,11 @@ def _configure_lakebase(
     project_id: str | None = None,
     endpoint_name: str | None = None,
     max_cu: float = LAKEBASE_MAX_CU,
+    min_cu: float = LAKEBASE_MIN_CU,
 ) -> None:
+    # `min_cu` is Lakebase's own floor for every caller but one: the GCP edition fixes Round 5's
+    # endpoint at its ceiling (`capacity.GCP_ROUND5_LAKEBASE_MIN_CU`). Every other caller names no
+    # floor and sends what it always sent.
     profile = manifest.databricks.profile
     project_id = project_id or manifest.databricks.project_id
     endpoint = endpoint_name or manifest.databricks.endpoint_name
@@ -4382,7 +4625,7 @@ def _configure_lakebase(
             json.dumps(
                 {
                     "spec": {
-                        "autoscaling_limit_min_cu": LAKEBASE_MIN_CU,
+                        "autoscaling_limit_min_cu": min_cu,
                         "autoscaling_limit_max_cu": max_cu,
                     }
                 }
@@ -7244,6 +7487,55 @@ def _sql_string(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+#: The reader features Round 4's source must not carry on AWS. Round 4's AWS Glue writers read the
+#: table's own files with Glue's open-source Delta Lake 3.3.0, which refuses a table with
+#: catalog-managed commits (`DELTA_UNSUPPORTED_FEATURES_FOR_READ`), and this metastore makes every
+#: new MANAGED table that way. The other reader features a new table carries (`v2Checkpoint`,
+#: `vacuumProtocolCheck`, `deletionVectors`) are ones Glue reads, so they're left alone, unlike on
+#: Azure and GCP. Dropped before anything syncs from the table
+#: (`_make_round4_source_readable_by_glue`); it stays MANAGED, and writes don't add it back.
+GLUE_UNREADABLE_FEATURES = ("catalogManaged",)
+
+
+def _make_round4_source_readable_by_glue(
+    profile: str, warehouse_id: str, table: str
+) -> tuple[str, ...]:
+    """Drop each reader feature AWS Glue's Delta reader can't read from Round 4's source, Azure's
+    `azure_lanes_setup.make_source_readable` for the AWS lane's reader.
+
+    Returns the features it dropped; none, once the table is readable, and then it has cost one
+    read and changed nothing. A feature still there after its drop is refused: Round 4's Glue
+    proof could only fail on it.
+    """
+
+    quoted = ".".join(f"`{part}`" for part in table.split("."))
+
+    def carried() -> tuple[str, ...]:
+        rows = _sql_rows(_sql_statement(profile, warehouse_id, f"SHOW TBLPROPERTIES {quoted}"))
+        present = {str(row.get("key") or "") for row in rows}
+        return tuple(
+            feature
+            for feature in GLUE_UNREADABLE_FEATURES
+            if f"delta.feature.{feature}" in present
+        )
+
+    dropped = carried()
+    for feature in dropped:
+        print(
+            f"ALTER Round 4's source: drop {feature}, which AWS Glue's Delta reader can't read",
+            flush=True,
+        )
+        _sql_statement(profile, warehouse_id, f"ALTER TABLE {quoted} DROP FEATURE {feature}")
+    left = carried() if dropped else ()
+    if left:
+        raise RuntimeError(
+            f"Round 4's source {table} still carries the Delta reader feature(s) "
+            f"{', '.join(left)} after ALTER TABLE ... DROP FEATURE, and AWS Glue's Delta reader "
+            "can't read a table that does, so setup stops here rather than at Round 4's Glue proof"
+        )
+    return dropped
+
+
 def _prepare_round4_source_artifacts(
     manifest: DemoManifest, names: dict[str, str], warehouse_id: str
 ) -> None:
@@ -7279,6 +7571,16 @@ TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')
         f"`{names['catalog']}`.`{names['source_schema']}`.`{ROUND4_SOURCE_TABLE}` "
         "SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')",
     )
+    # Before anything syncs from the table and before its baseline MERGE, as on Azure. The Azure
+    # and GCP editions made their source readable by their own lanes before Round 4's setup
+    # (`azure_lifecycle.prepare_round4_source`, `gcp_lifecycle.prepare_round4_source`), so this
+    # is the AWS edition's alone.
+    if by_cloud(installation_cloud(manifest), aws=True, azure=False, gcp=False):
+        _make_round4_source_readable_by_glue(
+            profile,
+            warehouse_id,
+            f"{names['catalog']}.{names['source_schema']}.{ROUND4_SOURCE_TABLE}",
+        )
 
 
 def _repair_round4_baseline(
@@ -7336,7 +7638,15 @@ def _ensure_round4_source_repair_job(
     quoted_table = ".".join(f"`{part.replace('`', '``')}`" for part in table.split("."))
 
     def aws_source_table() -> tuple[str, str]:
-        return "'delta.enableChangeDataFeed' = 'true'", ""
+        # Rebuilt as the installer first made it (`_prepare_round4_source_artifacts`), a table
+        # Round 4's AWS Glue writers can read.
+        return "'delta.enableChangeDataFeed' = 'true'", (
+            "    present = {row.key for row in "
+            'spark.sql(f"SHOW TBLPROPERTIES {TABLE}").collect()}\n'
+            f"    for feature in {GLUE_UNREADABLE_FEATURES!r}:\n"
+            '        if f"delta.feature.{feature}" in present:\n'
+            '            spark.sql(f"ALTER TABLE {TABLE} DROP FEATURE {feature}")\n'
+        )
 
     def azure_source_table() -> tuple[str, str]:
         from .azure_runtime import ADF_UNREADABLE_FEATURES, ROUND4_SOURCE_PROPERTIES
@@ -7350,8 +7660,58 @@ def _ensure_round4_source_repair_job(
             '            spark.sql(f"ALTER TABLE {TABLE} DROP FEATURE {feature}")\n'
         )
 
+    def gcp_source_table() -> tuple[str, str]:
+        from .gcp_lifecycle import OPEN_DELTA_UNREADABLE_FEATURES, ROUND4_SOURCE_PROPERTIES
+
+        # Rebuilt as the installer first made it (`gcp_lifecycle.prepare_round4_source`), a table
+        # the Spark lane's open-source Delta 3.3.2 reader can read: run 7 of the first install
+        # (2026-11-10) lost its proof batch to a source that carried `catalogManaged`.
+        return ROUND4_SOURCE_PROPERTIES, (
+            "    present = {row.key for row in "
+            'spark.sql(f"SHOW TBLPROPERTIES {TABLE}").collect()}\n'
+            f"    for feature in {OPEN_DELTA_UNREADABLE_FEATURES!r}:\n"
+            '        if f"delta.feature.{feature}" in present:\n'
+            '            spark.sql(f"ALTER TABLE {TABLE} DROP FEATURE {feature}")\n'
+        )
+
+    def gcp_source_location() -> str:
+        # The path Unity Catalog holds for the EXTERNAL source, which is the path the lane reads.
+        # The installer's own path (`gcp_lifecycle.round4_source_location`) needs the bucket's
+        # prefixes, which only Terraform's outputs carry, so a source that is gone, or stands
+        # anywhere but the installation's bucket, is refused rather than given a path. Plain path
+        # characters only, because the path is written into the notebook's SQL.
+        item = _round4_get_uc_object(manifest, "tables", table)
+        if item is None:
+            raise RuntimeError(
+                f"Round 4's source {table} does not exist, so its repair job has no location "
+                "to rebuild it at"
+            )
+        location = str(item.get("storage_location") or "")
+        if item.get("table_type") != "EXTERNAL" or not re.fullmatch(
+            rf"gs://{re.escape(manifest.gcp.bucket)}/[A-Za-z0-9._/-]+", location
+        ):
+            raise RuntimeError(
+                f"Round 4's source {table} is not an EXTERNAL table in the installation's bucket "
+                f"({item.get('table_type') or 'no type'} at {location or 'no location'}), so its "
+                "repair job has no location to rebuild it at"
+            )
+        return f"LOCATION {_sql_string(location)} "
+
     properties, readable = by_cloud(
-        installation_cloud(manifest), aws=aws_source_table, azure=azure_source_table
+        installation_cloud(manifest),
+        aws=aws_source_table,
+        azure=azure_source_table,
+        gcp=gcp_source_table,
+    )()
+    # MANAGED on AWS and Azure, in the catalog's own storage; EXTERNAL on GCP, rebuilt where it
+    # stands. The installer makes GCP's with CREATE TABLE IF NOT EXISTS, but the notebook replaces
+    # on every cloud: it rebuilds a table whose catalog entry is still there (it has just
+    # described it), which IF NOT EXISTS would leave as it is.
+    table_type, location = by_cloud(
+        installation_cloud(manifest),
+        aws=lambda: ("MANAGED", ""),
+        azure=lambda: ("MANAGED", ""),
+        gcp=lambda: ("EXTERNAL", gcp_source_location()),
     )()
     source = f'''# Databricks notebook source
 # Fixed, no-parameter Round 4 source repair. Do not add widgets or runtime inputs.
@@ -7376,7 +7736,7 @@ if (
     actual_columns != EXPECTED_COLUMNS
     or fields.get("Owner") != EXPECTED_OWNER
     or fields.get("Provider", "").lower() != "delta"
-    or fields.get("Type") != "MANAGED"
+    or fields.get("Type") != "{table_type}"
 ):
     raise RuntimeError(f"Refusing Round 4 repair: exact metadata contract changed for {{TABLE}}")
 source_missing = False
@@ -7394,7 +7754,7 @@ if source_missing:
     spark.sql(f"""CREATE OR REPLACE TABLE {{TABLE}} (
       entity_id STRING NOT NULL, score DOUBLE NOT NULL, model_version STRING NOT NULL,
       proof_nonce STRING NOT NULL, updated_at TIMESTAMP NOT NULL
-    ) USING DELTA TBLPROPERTIES ({properties})""")
+    ) USING DELTA {location}TBLPROPERTIES ({properties})""")
 {readable}    spark.sql(f"""INSERT INTO {{TABLE}} VALUES
     ('customer-0001', 0.25D, 'risk-v0', 'round4-baseline', current_timestamp())""")
     spark.sql(f"GRANT SELECT, MODIFY ON TABLE {{TABLE}} TO `{app_client_id}`")
@@ -7640,6 +8000,24 @@ _ROUND4_PARK_MIN_HEALTHY_SECONDS = 90.0
 _ROUND4_POST_PARK_SETTLE_SECONDS = 120.0
 #: How many times setup starts again and re-parks a pipeline whose park left the table offline.
 _ROUND4_PARK_REPAIRS = 1
+#: At setup's closing check, how long the parked synced table must read clear of
+#: SYNCED_TABLE_OFFLINE_FAILED, unbroken, before the checks run again.
+#:
+#: One clear read was not enough. On 2026-12-08 a fresh install's closing check read the parked
+#: table as OFFLINE_FAILED about 45 minutes after its park; the wait's first read was clear, and
+#: the next pass read OFFLINE_FAILED again, so the install stopped. Three minutes later, and at
+#: every read since, both views read SYNCED_TABLE_ONLINE_PIPELINE_FAILED, the shape every settled
+#: park leaves, with no update or error in the pipeline's log after the park. On 2026-12-03 the
+#: service had said it for under five minutes too.
+_ROUND4_CLOSING_STEADY_SECONDS = 120.0
+#: How long setup's closing check gives the table to read clear for that long.
+_ROUND4_CLOSING_CLEAR_SECONDS = 600.0
+#: The longest gap between two reads that still counts as watching the table. A read that
+#: stalls, or is asked again after a dropped connection, saw nothing in between, so after a gap
+#: longer than this the unbroken count starts again.
+_ROUND4_STEADY_READ_GAP_SECONDS = 30.0
+#: How many more closing passes setup runs while their only failure is that read.
+_ROUND4_CLOSING_LOOKS = 2
 #: The newest-update states in which the pipeline is still bringing the synced table online.
 _ROUND4_UNSETTLED_UPDATE_STATES = frozenset(
     {
@@ -7692,15 +8070,39 @@ def _round4_synced_table_reads_offline_failed(
     }
 
 
-def _round4_offline_failed_clears(manifest: DemoManifest, names: dict[str, str]) -> bool:
-    """Whether the synced table leaves SYNCED_TABLE_OFFLINE_FAILED within the post-park bound."""
+def _round4_offline_failed_clears(
+    manifest: DemoManifest,
+    names: dict[str, str],
+    *,
+    steady_seconds: float = 0.0,
+    bound_seconds: float = _ROUND4_POST_PARK_SETTLE_SECONDS,
+) -> bool:
+    """Whether the synced table leaves SYNCED_TABLE_OFFLINE_FAILED within ``bound_seconds``.
 
-    deadline = time.monotonic() + _ROUND4_POST_PARK_SETTLE_SECONDS
-    while _round4_synced_table_reads_offline_failed(manifest, names):
-        if time.monotonic() >= deadline:
+    With ``steady_seconds`` it must also stay clear of it that long, unbroken: a read of
+    OFFLINE_FAILED starts the count again, and so does a read more than
+    `_ROUND4_STEADY_READ_GAP_SECONDS` after the one before it, because nothing watched the table
+    in between. Without, the first clear read is enough.
+    """
+
+    deadline = time.monotonic() + bound_seconds
+    clear_since: float | None = None
+    last_read: float | None = None
+    while True:
+        now = time.monotonic()
+        offline = _round4_synced_table_reads_offline_failed(manifest, names)
+        unwatched = last_read is not None and now - last_read > _ROUND4_STEADY_READ_GAP_SECONDS
+        last_read = now
+        if offline:
+            clear_since = None
+        else:
+            if clear_since is None or unwatched:
+                clear_since = now
+            if now - clear_since >= steady_seconds:
+                return True
+        if now >= deadline:
             return False
         time.sleep(3)
-    return True
 
 
 def _round4_pipeline_parked(manifest: DemoManifest, pipeline_id: str) -> bool:
@@ -7770,6 +8172,8 @@ def _park_round4_pipeline(
     *,
     settle_names: dict[str, str] | None = None,
     repairs_left: int = _ROUND4_PARK_REPAIRS,
+    steady_seconds: float = 0.0,
+    clear_bound_seconds: float = _ROUND4_POST_PARK_SETTLE_SECONDS,
 ) -> None:
     """Stop Round 4's pipeline and wait until it is parked. A parked one costs one read.
 
@@ -7787,6 +8191,10 @@ def _park_round4_pipeline(
     left within `_ROUND4_POST_PARK_SETTLE_SECONDS`, setup starts the pipeline again, lets it
     settle and parks it once more, at most `_ROUND4_PARK_REPAIRS` times. A table still offline
     after that is left as it is, for the closing check to refuse as before.
+
+    Setup's closing check asks for more (``steady_seconds`` and ``clear_bound_seconds``, the
+    same on the re-park): the table must stay clear of the state that long, unbroken, because
+    there the service has said it, taken it back and said it again within minutes.
     """
 
     from .model_score_live import pipeline_signals_are_healthy
@@ -7841,15 +8249,27 @@ def _park_round4_pipeline(
             )
         time.sleep(3)
 
-    if settle_names is None or _round4_offline_failed_clears(manifest, settle_names):
+    if settle_names is None or _round4_offline_failed_clears(
+        manifest,
+        settle_names,
+        steady_seconds=steady_seconds,
+        bound_seconds=clear_bound_seconds,
+    ):
         return
     if repairs_left <= 0:
-        print(
-            "WAIT  Round 4's synced table still reads SYNCED_TABLE_OFFLINE_FAILED "
-            f"{_ROUND4_POST_PARK_SETTLE_SECONDS:.0f}s after its park; leaving it to the "
-            "closing check",
-            flush=True,
-        )
+        if steady_seconds > 0:
+            print(
+                "WAIT  Round 4's synced table did not read clear of SYNCED_TABLE_OFFLINE_FAILED "
+                f"for {steady_seconds:.0f}s unbroken within {clear_bound_seconds:.0f}s of its "
+                "park; leaving it to the closing check",
+                flush=True,
+            )
+        else:
+            print(
+                "WAIT  Round 4's synced table still reads SYNCED_TABLE_OFFLINE_FAILED "
+                f"{clear_bound_seconds:.0f}s after its park; leaving it to the closing check",
+                flush=True,
+            )
         return
     print(
         "REPAIR Round 4's synced table read SYNCED_TABLE_OFFLINE_FAILED after its park; "
@@ -7868,7 +8288,12 @@ def _park_round4_pipeline(
         _park_round4_pipeline(manifest, pipeline_id)
         return
     _park_round4_pipeline(
-        manifest, pipeline_id, settle_names=settle_names, repairs_left=repairs_left - 1
+        manifest,
+        pipeline_id,
+        settle_names=settle_names,
+        repairs_left=repairs_left - 1,
+        steady_seconds=steady_seconds,
+        clear_bound_seconds=clear_bound_seconds,
     )
 
 
@@ -8567,7 +8992,11 @@ def _validate_lakebase_app_role(payload: dict[str, Any], branch: str, app_client
     if not status:
         raise RuntimeError("Lakebase application role returned no authoritative status")
     for role in (status, payload.get("spec")):
-        if role is None:
+        # An absent spec and an empty one say the same thing: nothing was stated there. Lakebase
+        # on Google Cloud answers a role read with `"spec": {}` beside the full status (seen
+        # 2026-11-11; the day before it sent none), and that stopped a re-run of the installer
+        # as "incompatible". The status, required above and checked first, is the authority.
+        if not role:
             continue
         if (
             role.get("identity_type") != "SERVICE_PRINCIPAL"
@@ -9964,9 +10393,9 @@ def _ensure_round4(manifest: DemoManifest, *, timeout: float) -> DemoManifest:
 
 def _commit_round4_reseal(manifest: DemoManifest, resealed_round4: Round4Resources) -> None:
     # Exhaustive by cloud: an edition whose manifest version never moves takes the short path.
-    if by_cloud(installation_cloud(manifest), aws=False, azure=True):
-        # Version 8 is the Azure edition's for life, and its Round 5 and Round 6 seals hold
-        # nothing of Round 4's, so a new Round 4 seal leaves them as they are.
+    if by_cloud(installation_cloud(manifest), aws=False, azure=True, gcp=True):
+        # Version 8 is the Azure edition's for life and 9 the GCP edition's, and their Round 5 and
+        # Round 6 seals hold nothing of Round 4's, so a new Round 4 seal leaves them as they are.
         manifest.round4 = resealed_round4
         return
     preserve_round6 = manifest.round6_ready and manifest.round4 == resealed_round4
@@ -10928,8 +11357,11 @@ def ensure_coordination(manifest: DemoManifest) -> DemoManifest:
                     VersionStages=["AWSCURRENT"],
                 )
         azure_round5 = getattr(manifest, "round5_azure", None)
-        azure_edition = by_cloud(installation_cloud(manifest), aws=False, azure=True)
-        if azure_round5 is not None and azure_edition:
+        gcp_round5 = getattr(manifest, "round5_gcp", None)
+        # The other editions publish the same lane-scoped logins to their own secret stores:
+        # Azure's to Key Vault, GCP's to Secret Manager (server/gcp_round5_setup.py).
+        other_edition = by_cloud(installation_cloud(manifest), aws=None, azure="azure", gcp="gcp")
+        if azure_round5 is not None and other_edition == "azure":
             # The Azure edition's resident logins: the same roles, their DSNs in Key Vault.
             from .azure_identity import az_cli_token_source
             from .azure_key_vault import KEY_VAULT_SCOPE, KeyVault
@@ -10938,6 +11370,11 @@ def ensure_coordination(manifest: DemoManifest) -> DemoManifest:
             vault = KeyVault(azure_round5.key_vault_uri,
                              az_cli_token_source(manifest.azure.tenant_id, scope=KEY_VAULT_SCOPE))
             await publish_resident_logins(manifest, store, host, vault)
+        elif gcp_round5 is not None and other_edition == "gcp":
+            from .gcp_round5_setup import operator_gcp_client
+            from .gcp_round5_setup import publish_resident_logins as publish_gcp_logins
+
+            await publish_gcp_logins(manifest, store, host, operator_gcp_client(manifest))
         await store.close()
 
         ledger = LakebaseCostLedgerStore(
@@ -11531,12 +11968,14 @@ def _write_round6_clean_receipt(manifest: DemoManifest) -> None:
 
 async def wait_for_scale_zero(manifest: DemoManifest, timeout_seconds: float) -> None:
     apply_manifest_environment(manifest)
-    # Round 1's competitor at zero: Aurora on AWS. The Azure edition stands no Round 1 server, so
-    # its lane is the engine's structural refusal, which asks Azure nothing (design 6.1).
+    # Round 1's competitor at zero: Aurora on AWS. The Azure and GCP editions stand no Round 1
+    # server, so each lane is the engine's structural refusal, which asks its cloud nothing
+    # (design 6.1).
     competitor = by_cloud(
         installation_cloud(manifest),
         aws=AuroraCredentialProvider,
         azure=AzurePostgresCredentialProvider,
+        gcp=AlloyDbCredentialProvider,
     )()
     targets = (LakebaseCredentialProvider(), competitor)
     loop = asyncio.get_running_loop()
@@ -14032,8 +14471,9 @@ def _prepare_and_reseal_round6(manifest: DemoManifest, *, timeout: float) -> Dem
         ),
     )
     manifest.round6 = sealed
-    # The Azure edition's manifest version is 8 for life; only AWS's moves with its seals.
-    if by_cloud(installation_cloud(manifest), aws=True, azure=False):
+    # The Azure edition's manifest version is 8 for life and the GCP edition's 9; only AWS's
+    # moves with its seals.
+    if by_cloud(installation_cloud(manifest), aws=True, azure=False, gcp=False):
         manifest.manifest_version = (
             7
             if manifest.installation_id is not None
@@ -14345,6 +14785,63 @@ def _setup_once(
     # schema its own tables sit in.
     manifest = _prepare_and_reseal_round6_aws(manifest, timeout=timeout_seconds)
     _keep_lease_current(manifest)
+    failures, reasons = _setup_closing_checks(timeout_seconds)
+    looks_left = _ROUND4_CLOSING_LOOKS
+    while (
+        failures
+        and looks_left > 0
+        and manifest.round4 is not None
+        and all(
+            name == "round4_managed_sync" and "SYNCED_TABLE_OFFLINE_FAILED" in detail
+            for name, detail in reasons
+        )
+        and _round4_pipeline_reads_parked(manifest, manifest.round4.pipeline_id)
+    ):
+        # One read of SYNCED_TABLE_OFFLINE_FAILED is not a broken table. On 2026-12-03 a fresh
+        # install's closing check read Round 4's settled, parked synced table as OFFLINE_FAILED,
+        # 43 minutes after its park. Minutes later both views read it online again and the same
+        # check passed, with no update or error in the pipeline's log between. So a closing check
+        # that fails on that alone gives the table what its park gets (`_park_round4_pipeline`:
+        # a wait for the state to clear, and only then one start, settle and re-park) and checks
+        # again, but only behind a pipeline that reads parked, because setup must never settle
+        # and park a pipeline something else may be using. On 2026-12-08 the wait's first read
+        # was clear and the next pass read OFFLINE_FAILED again, so here the table must read
+        # clear for `_ROUND4_CLOSING_STEADY_SECONDS` unbroken, and a pass that fails on that
+        # alone again gets another look, `_ROUND4_CLOSING_LOOKS` in all. Any other failure, and
+        # anything the last pass fails, stops setup as before.
+        looks_left -= 1
+        print(
+            "WAIT  Round 4's synced table read SYNCED_TABLE_OFFLINE_FAILED at the closing "
+            "check, with its pipeline parked; waiting until it reads clear of that for "
+            f"{_ROUND4_CLOSING_STEADY_SECONDS:.0f}s unbroken (up to "
+            f"{_ROUND4_CLOSING_CLEAR_SECONDS:.0f}s, and failing that one start, settle and "
+            "re-park), then checking once more",
+            flush=True,
+        )
+        _park_round4_pipeline(
+            manifest,
+            manifest.round4.pipeline_id,
+            settle_names=_round4_names(manifest),
+            repairs_left=_ROUND4_PARK_REPAIRS,
+            steady_seconds=_ROUND4_CLOSING_STEADY_SECONDS,
+            clear_bound_seconds=_ROUND4_CLOSING_CLEAR_SECONDS,
+        )
+        failures, reasons = _setup_closing_checks(timeout_seconds)
+    if failures:
+        detail = "\n".join(f"  {name}: {reason}" for name, reason in reasons)
+        raise RuntimeError("Setup checks failed: " + ", ".join(failures) + "\n" + detail)
+    return manifest
+
+
+def _setup_closing_checks(
+    timeout_seconds: float,
+) -> tuple[list[str], dict[tuple[str, str], None]]:
+    """Setup's closing checks: `doctor` against both competitors, and what failed and why.
+
+    Returns each failed check as ``competitor:check``, and each distinct reason once, as the
+    ``(check, detail)`` it failed with.
+    """
+
     failures: list[str] = []
     # Why, and not only which: a real install stopped on "Setup checks failed:
     # aurora:resource_reconciliation, rds:resource_reconciliation" and nothing
@@ -14360,10 +14857,20 @@ def _setup_once(
             if not check.ok and not check.advisory:
                 failures.append(f"{competitor}:{check.name}")
                 reasons[(check.name, check.detail)] = None
-    if failures:
-        detail = "\n".join(f"  {name}: {reason}" for name, reason in reasons)
-        raise RuntimeError("Setup checks failed: " + ", ".join(failures) + "\n" + detail)
-    return manifest
+    return failures, reasons
+
+
+def _round4_pipeline_reads_parked(manifest: DemoManifest, pipeline_id: str) -> bool:
+    """`_round4_pipeline_parked`, with a pipeline that cannot be read answered as not parked.
+
+    Setup's closing check asks it, and a read that fails leaves the check's own failure as the
+    one the operator sees.
+    """
+
+    try:
+        return _round4_pipeline_parked(manifest, pipeline_id)
+    except Exception:  # unreadable is not parked
+        return False
 
 
 def _inspect_round4_for_cleanup(

@@ -8,6 +8,7 @@ Identifiers are placeholders; nothing here reaches Azure or Databricks.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import boto3
@@ -18,13 +19,16 @@ from test_azure_round5_engine import seal as round5_seal
 from test_manifest import _round5_round4_resources
 from test_manifest_v8 import azure_manifest
 
-from server import lifecycle
+from server import azure_runtime, lifecycle
+from server.azure_identity import ARM_SCOPE, SERVICE_BUS_SCOPE
 from server.azure_recovery import AzurePostgresRecoveryAdapter
 from server.azure_runtime import (
     ADMIN_PASSWORD_ENV,
     AzureRuntimeError,
+    _app_mode,
     admin_password,
     app_arm_client,
+    app_service_bus_token_source,
 )
 from server.azure_safe_change import AzurePostgresSafeChangeAdapter
 from server.capacity import build_capacity_disclosure
@@ -297,6 +301,101 @@ def test_the_admin_password_is_the_apps_binding_and_never_a_default() -> None:
     assert admin_password({ADMIN_PASSWORD_ENV: "bound"})() == "bound"
     with pytest.raises(AzureRuntimeError, match="not bound"):
         admin_password({"ANTI_DEMO_ENV": "databricks-app"})()
+
+
+#: The App's name as the operator's env file gives it, which `bootstrap.sh` exports to the
+#: installer. The Apps platform sets the same variable in the deployed App.
+NAMED = {"DATABRICKS_APP_NAME": "lakebase-anti-demo"}
+#: What `app.azure.yaml` sets in the deployed App, and nothing on the operator's machine sets.
+APP_YAML = {"ANTI_DEMO_ENV": "databricks-app"}
+
+
+@pytest.mark.parametrize("environment, deployed", [
+    ({}, False),
+    (NAMED, False),
+    (APP_YAML, True),
+    ({**APP_YAML, **NAMED}, True),
+], ids=["laptop", "laptop-naming-the-app", "app-yaml-alone", "deployed-app"])
+def test_only_the_azure_app_yaml_makes_a_process_the_app(
+    environment: dict[str, str], deployed: bool
+) -> None:
+    # An install whose env file named its App took itself for the App (2026-11-12).
+    assert _app_mode(environment) is deployed
+
+
+class ServiceCredentials:
+    """The App's Unity Catalog service credential, and every token asked of it, by scope."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, list[str]]] = []
+
+    def generate_temporary_service_credential(self, name: str, *, azure_options: Any) -> Any:
+        self.asked.append((name, list(azure_options.resources)))
+        return SimpleNamespace(azure_aad=SimpleNamespace(aad_token="app-token"))
+
+
+def with_app_credential() -> Any:
+    from server.azure_manifest import AzureUnityCatalogSeal
+
+    uc = AzureUnityCatalogSeal(
+        storage_credential="anti_demo_test_uc", external_locations={},
+        catalog="anti_demo_test", app_service_credential="anti_demo_test_app")
+    return azure_manifest(azure=azure_section(unity_catalog=uc.model_dump()))
+
+
+@pytest.fixture
+def identities(monkeypatch, tmp_path) -> tuple[list[tuple[str, str]], Any]:
+    """Both identities a process may hold, each recording its use: the operator's (the
+    generation's password file, and `az login`) and the App's (its service credential)."""
+
+    password = tmp_path / ".anti-demo-azure" / "admin-password"
+    password.parent.mkdir()
+    password.write_text("generation-password\n", encoding="utf-8")
+    monkeypatch.setattr(azure_runtime, "ADMIN_PASSWORD_FILE", password)
+    az_login: list[tuple[str, str]] = []
+
+    def az_cli_token_source(tenant_id: str, *, scope: str = ARM_SCOPE) -> Any:
+        az_login.append((tenant_id, scope))
+        return lambda: "operator-token"
+
+    monkeypatch.setattr(azure_runtime, "az_cli_token_source", az_cli_token_source)
+    return az_login, SimpleNamespace(credentials=ServiceCredentials())
+
+
+def test_a_laptop_that_names_the_app_keeps_the_generations_password_and_az_login(
+    identities,
+) -> None:
+    # The live failure (2026-11-12): with DATABRICKS_APP_NAME from its env file, the installer
+    # ignored this file, asked for the App's binding, and stopped at Round 4's writer role.
+    az_login, workspace = identities
+    manifest = with_app_credential()
+    assert admin_password(NAMED)() == "generation-password"
+    arm = app_arm_client(manifest, environment=NAMED, workspace=workspace)
+    assert arm._bearer() == "operator-token"
+    bus = app_service_bus_token_source(manifest, environment=NAMED, workspace=workspace)
+    assert bus() == "operator-token"
+    tenant = manifest.azure.tenant_id
+    assert az_login == [(tenant, ARM_SCOPE), (tenant, SERVICE_BUS_SCOPE)]
+    assert workspace.credentials.asked == []
+
+
+def test_the_deployed_app_still_asks_for_its_binding_and_its_service_credential(
+    identities,
+) -> None:
+    az_login, workspace = identities
+    manifest = with_app_credential()
+    deployed = {**APP_YAML, **NAMED}
+    # The operator's file is right there, and the App never reads it.
+    with pytest.raises(AzureRuntimeError, match="not bound"):
+        admin_password(deployed)()
+    assert admin_password({**deployed, ADMIN_PASSWORD_ENV: "bound"})() == "bound"
+    arm = app_arm_client(manifest, environment=deployed, workspace=workspace)
+    assert arm._bearer() == "app-token"
+    bus = app_service_bus_token_source(manifest, environment=deployed, workspace=workspace)
+    assert bus() == "app-token"
+    assert workspace.credentials.asked == [
+        ("anti_demo_test_app", [ARM_SCOPE]), ("anti_demo_test_app", [SERVICE_BUS_SCOPE])]
+    assert az_login == []
 
 
 def test_the_ingress_check_reads_the_azure_operator(monkeypatch) -> None:

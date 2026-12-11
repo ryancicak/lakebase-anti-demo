@@ -49,6 +49,14 @@ def test_every_step_has_a_script():
         "azure_leftovers.py",
         "backup.py",
         "chaos.py",
+        # The GCP edition's `backup` step: a bout armed and rung inside an on-demand AlloyDB backup.
+        "gcp_backup.py",
+        # The GCP edition's ALL GONE, checked again after its uninstall.
+        "gcp_gone.py",
+        # The GCP edition's `lease` step: the App keeps its resources' lease alive.
+        "gcp_lease_check.py",
+        # The GCP edition's `leaks` step: its copies, Spark batches, stream and Round 5 pool.
+        "gcp_leftovers.py",
         "gone.py",
         "lease_check.py",
         "leftovers.py",

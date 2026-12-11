@@ -304,14 +304,14 @@ like a person talking rather than like a measurement boundary:
   through each of the three priorities.
 
 Each record carries a `competitor` scope. `*` is the line every bout reads, and a
-variant for `aurora`, `rds`, or `azure` exists only where the shared line names
-the other side's stack (RDS Proxy, AWS Glue and DMS, a replication slot) and the
-other edition's stack is a different thing. Every key has its `*` line; a variant
-without one is a load error. Role and lens lines are written about the round's
-stakes and never this bout's verdict, so a stopped or failed bout reads them
-without inheriting a result; only the result line changes with the outcome. The
-frontend loads the three files once into typed lookups, pins their hashes, and
-uses one round-specific evidence classifier to choose the outcome. Source
-presentation materials are not linked because they are not publication-safe;
-the methodology and approved public copy are fully represented here and in the
-repository.
+variant for `aurora`, `rds`, `azure`, or `alloydb` exists only where the shared
+line names the other side's stack (RDS Proxy, AWS Glue and DMS, a replication
+slot) and the other edition's stack is a different thing. Every key has its `*`
+line; a variant without one is a load error. Role and lens lines are written
+about the round's stakes and never this bout's verdict, so a stopped or failed
+bout reads them without inheriting a result; only the result line changes with
+the outcome. The frontend loads the three files once into typed lookups, pins
+their hashes, and uses one round-specific evidence classifier to choose the
+outcome. Source presentation materials are not linked because they are not
+publication-safe; the methodology and approved public copy are fully represented
+here and in the repository.

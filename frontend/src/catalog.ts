@@ -8,7 +8,7 @@ import type {
   RoundId,
 } from './api/types'
 import { personaPortraits } from './assets'
-import { byCompetitor, scalesToZero } from './competitor-kind'
+import { byCompetitor, competitorCloud, scalesToZero, type CompetitorCloud } from './competitor-kind'
 import { ROUND_FIVE_BELL_PROTOCOL, ROUND_FIVE_DISPLAY_TITLE, ROUND_FIVE_MAX_RETRIES } from './round5'
 
 export interface LocalRecommendation {
@@ -148,7 +148,7 @@ const connectionSpikeRound: RoundDefinition = {
   ],
   comparison_kind: 'measured',
   non_claims: [
-    'Lakebase dispatches its first retained pooled client immediately at the bell. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.',
+    'Lakebase dispatches its first retained pooled client at the bell. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock, because its compute suspends a minute after its last query. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.',
     'The selected AWS path performs 3 journaled timed mutations: CreateDBProxy first, exact target-group configuration, and exact target registration. Least-privilege Proxy network fixtures stand warm but the Proxy does not.',
     'The IAM service role, runner permission, and dedicated proxy credential secret or secrets are sealed install-time prerequisites outside the setup clock. RDS Proxy is the AWS managed pooling option selected for this reference path, not a universal Aurora or RDS requirement. Direct connections, an existing RDS Proxy, PgBouncer, and application pooling were not compared.',
     `Each independent lane opens exactly 10,000 authenticated retained clients, holds them for 30 seconds, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 sampled queries must succeed with no sample retries. 9,999 fails. Each lane owns a distinct physical c7i.2xlarge runner.`,
@@ -206,17 +206,36 @@ export const FALLBACK_CATALOG: CatalogResponse = {
   ],
 }
 
+/**
+ * Whether the bundled Round 5 scorecard and non-claims describe a round raced against a
+ * competitor in this cloud. They are the AWS edition's words: its new RDS Proxy, the 3 timed
+ * Proxy mutations and CreateDBProxy. Azure's and Google Cloud's catalogs carry their own
+ * (server/catalog.py's Round 5 for each cloud: Azure's built-in PgBouncer, AlloyDB's managed
+ * connection pool), and the bundle's in their place gave an Azure or an AlloyDB Round 5, picked
+ * for Cost or Simplicity alone, AWS's Proxy line as its metric.
+ */
+const BUNDLED_ROUND_FIVE_WORDS_FIT: Record<CompetitorCloud, boolean> = { AWS: true, Azure: false, GCP: false }
+
+/**
+ * The server's Round 5 under the bundled title, which is every edition's. The bundled scorecard
+ * and non-claims replace the server's only where every competitor the round lists is AWS's, so
+ * an AWS Round 5 reads as it always has, and so does one that lists no competitor at all.
+ */
+function withBundledRoundFive(round: RoundDefinition): RoundDefinition {
+  const titled = { ...round, title: connectionSpikeRound.title }
+  if (!round.competitors.every((id) => BUNDLED_ROUND_FIVE_WORDS_FIT[competitorCloud(id)])) return titled
+  return {
+    ...titled,
+    scorecard_by_corner: connectionSpikeRound.scorecard_by_corner,
+    non_claims: connectionSpikeRound.non_claims,
+  }
+}
+
+/** The server's catalog with the bundled persona portraits, and its Round 5 as `withBundledRoundFive` gives it. */
 export function withBundledPortraits(catalog: CatalogResponse): CatalogResponse {
   return {
     ...catalog,
-    rounds: catalog.rounds.map((round) => round.id === connectionSpikeRound.id
-      ? {
-          ...round,
-          title: connectionSpikeRound.title,
-          scorecard_by_corner: connectionSpikeRound.scorecard_by_corner,
-          non_claims: connectionSpikeRound.non_claims,
-        }
-      : round),
+    rounds: catalog.rounds.map((round) => round.id === connectionSpikeRound.id ? withBundledRoundFive(round) : round),
     personas: catalog.personas.map((persona) => ({
       ...persona,
       portrait: personaPortraits[persona.id] ?? persona.portrait,
@@ -275,7 +294,7 @@ export function stopCondition(
   fanIn = false,
 ): string {
   if (roundId === 'wake_idle_app' && competitor !== undefined && !scalesToZero(competitor)) {
-    const name = byCompetitor(competitor, { aurora: 'Aurora', rds: 'RDS', azure: 'Azure PostgreSQL' })
+    const name = byCompetitor(competitor, { aurora: 'Aurora', rds: 'RDS', azure: 'Azure PostgreSQL', alloydb: 'AlloyDB' })
     return `Lakebase stops after commit + read-back; ${name} eligibility is checked before the bell and not timed.`
   }
   if (roundId === 'wake_idle_app') {
@@ -291,17 +310,43 @@ export function stopCondition(
     return 'The bell cold starts both integrations and commits one Delta change. Each lane’s clock stops at its first application read of the exact row, polled every 250 ms on both lanes.'
   }
   if (roundId === 'survive_connection_spike') {
+    // Each edition's pooled path in its own words (server/catalog.py's Round 5 for each cloud):
+    // AWS provisions an RDS Proxy; Azure switches on its server's built-in PgBouncer and raises
+    // its client limit, 2 timed server-parameter changes; AlloyDB switches on its managed
+    // connection pool and raises its client limit in one instance update. A stop condition asked
+    // for no competitor keeps AWS's words.
     if (fanIn) {
       // Setup dominates the AWS lane and that is the finding, not a handicap:
       // an RDS Proxy is a decision you have to make and provision before you
       // need it, and Lakebase's pool is simply already there. The lanes are not
-      // expected to reach 10,000 at the same moment.
-      return `Lakebase verifies its included pool; the selected AWS path must first provision an RDS Proxy, which is most of its clock. Each lane then holds exactly 10,000 authenticated client connections from a shared start, keeps them for a 30-second hold, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 verification samples must succeed with no sample retries. 9,999 fails.`
+      // expected to reach 10,000 held clients at the same moment.
+      const aws = 'Lakebase verifies its included pool; the selected AWS path must first provision an RDS Proxy, which is most of its clock.'
+      const setup = competitor === undefined ? aws : byCompetitor(competitor, {
+        aurora: aws,
+        rds: aws,
+        azure: 'Lakebase verifies its included pool; the Azure path must first switch on its built-in PgBouncer and raise its client limit in 2 timed server-parameter changes.',
+        alloydb: 'Lakebase verifies its included pool; the AlloyDB path must first switch on its managed connection pool and raise its client limit, which is most of its clock.',
+      })
+      return `${setup} Each lane then holds exactly 10,000 authenticated client connections from a shared start, keeps them for a 30-second hold, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 verification samples must succeed with no sample retries. 9,999 fails.`
     }
-    return 'Each pooled-path setup clock stops at an exact application transaction from the database-only declared start. Lakebase verifies its included pool; the selected AWS managed pooling path provisions a new RDS Proxy. The 128-attempt, maximum-64-concurrent check and separate 64-client witness must then pass.'
+    const aws = 'Lakebase verifies its included pool; the selected AWS managed pooling path provisions a new RDS Proxy.'
+    const setup = competitor === undefined ? aws : byCompetitor(competitor, {
+      aurora: aws,
+      rds: aws,
+      azure: 'Lakebase verifies its included pool; the Azure path switches on its built-in PgBouncer and raises its client limit in 2 timed server-parameter changes.',
+      alloydb: 'Lakebase verifies its included pool; the AlloyDB path switches on its managed connection pool.',
+    })
+    return `Each pooled-path setup clock stops at an exact application transaction from the database-only declared start. ${setup} The 128-attempt, maximum-64-concurrent check and separate 64-client witness must then pass.`
   }
   if (roundId === 'analyze_live_orders_without_slowing_checkout') {
-    return 'The bell commits the same checkout on both sources and cold starts AWS DMS and Glue. Each lane’s clock stops at its first read of the exact order, once, in its own Delta history, polled every second on both lanes. A separate checkout must commit on each source.'
+    const aws = 'The bell commits the same checkout on both sources and cold starts AWS DMS and Glue. Each lane’s clock stops at its first read of the exact order, once, in its own Delta history, polled every second on both lanes. A separate checkout must commit on each source.'
+    if (competitor === undefined) return aws
+    return byCompetitor(competitor, {
+      aurora: aws,
+      rds: aws,
+      azure: 'The bell commits the same checkout on both sources and cold starts Azure’s Data Factory data flow. Each lane’s clock stops at its first read of the exact order, once, in its own Delta history, polled every second on both lanes. A separate checkout must commit on each source.',
+      alloydb: 'The bell commits the same checkout on both sources and cold starts the Datastream stream and its Spark batch. Each lane’s clock stops at its first read of the exact order, once, in its own Delta history, polled every second on both lanes. A separate checkout must commit on each source.',
+    })
   }
   return 'This planned round is non-executable; it has no verifier or timing boundary.'
 }

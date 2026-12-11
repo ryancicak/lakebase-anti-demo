@@ -10,6 +10,9 @@ totals](#why-this-page-quotes-no-totals).
 - **How the rates were checked against provider sources:**
   [PRICING_DISCOVERY.md](../PRICING_DISCOVERY.md), an archived audit dated
   2026-08-20.
+- **What a Google Cloud installation costs:** [What it costs in
+  docs/GCP.md](GCP.md#what-it-costs), from the rates in [The Google Cloud
+  edition's rates](#the-google-cloud-editions-rates) below.
 
 ## The two halves are not the same kind of number
 
@@ -225,6 +228,47 @@ rather than faked. The table above needs none of those, because a count and a
 public rate identify nobody. The receipt code `EECDD4D6` is the bout's session ID
 truncated to its first four bytes and uppercased, which does not reverse to the
 full identifier.
+
+## The Google Cloud edition's rates
+
+The Google Cloud edition's cost receipt is `_gcp_cost_receipt` in
+`server/pricing.py`, not `server/cost_model.py`. It prices AlloyDB, the round's
+copies, the movers and Round 5's runners at Google's on-demand list rates for
+`us-central1`, the same in `us-west1`, read on 2026-11-09 (the runners' and their
+boot disks' on 2026-11-11), and labels the receipt `us-west1`. Like the AWS half,
+it is rate-card arithmetic that has never been reconciled against an invoice.
+
+| Component | Rate | How sure the receipt is |
+| --- | --- | --- |
+| AlloyDB vCPU | `$0.06608`/vCPU-hour | high: read from Google's pricing page |
+| AlloyDB memory | `$0.0112`/GiB-hour | high: read from Google's pricing page |
+| AlloyDB primary, 2 vCPU / 16 GiB basic | `$0.31136`/instance-hour, from the two rates above | high |
+| AlloyDB storage | `$0.30`/GiB-month, at 10 GiB a cluster | medium, until checked against a bill |
+| Serverless for Apache Spark | `$0.060`/DCU-hour | medium, until checked against a bill |
+| Datastream | `$2.00`/GiB of change data processed | medium, until checked against a bill |
+| Cloud NAT | `$0.0014`/VM-hour, for the two runners | medium |
+| Cloud NAT's static IPv4 address | `$0.005`/address-hour, for each of its four addresses | medium |
+| Round 5's two `c3-highcpu-8` runners | `$0.340208`/instance-hour | high: read from Google's [Compute Engine pricing page](https://cloud.google.com/products/compute/pricing/general-purpose) |
+| Their boot disks, 20 GiB of `pd-balanced` each | `$0.10`/GiB-month | high: read from Google's [disk pricing page](https://cloud.google.com/compute/disks-image-pricing) |
+| Lakebase on Databricks on Google Cloud | none: the workspace's own `system.billing.list_prices`, not read | pending: no other cloud's rate is borrowed |
+
+How the receipt uses them:
+
+- Round 1 stands no AlloyDB cluster, so its receipt has no AlloyDB line.
+- Rounds 2 to 6 carry the round's primary and its storage as required carrying
+  cost; Rounds 2 and 3 add the bout's temporary copy at the primary's hourly
+  rate.
+- Rounds 4 and 6 add the Spark batch, and Round 6 adds Datastream. The receipt
+  names their rates; a bout's quantities are pending.
+- Round 5 adds the runners, their boot disks, the Cloud NAT and its four addresses as
+  installation overhead, never part of a bout's estimate. The runners' line
+  carries their hourly rate with its hours pending, as the AWS and Azure
+  receipts' runner lines do; the boot disks' line prices their configured 40 GiB
+  in full.
+
+The per-day table in [docs/GCP.md](GCP.md#what-it-costs) is this arithmetic:
+hourly rates multiplied by 24, and monthly ones prorated over a 730-hour month,
+as for the AWS half.
 
 ## Why this page quotes no totals
 

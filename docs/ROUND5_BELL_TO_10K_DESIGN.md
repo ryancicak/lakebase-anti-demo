@@ -49,7 +49,9 @@ the Proxy is absent; it must never pre-create the Proxy.**
 “Immediately” means that no intentional application barrier, preflight, credential mint, topology
 reread, cost write, progress publication, or logging write lies between an eligibility edge and task
 scheduling. Provider, network, SSM, TLS, authentication, and socket-ramp latency still occur and stay
-visible in the bell-relative clock.
+visible in the bell-relative clock. One step is deliberate: a Lakebase lane released 30 seconds or
+more after its runner was staged first has Lakebase answer one query, because its compute may have
+suspended since the arm (Timed lane pipelines, below). That wait is inside its bell-relative clock.
 
 ## Normal lifecycle
 
@@ -337,11 +339,17 @@ Under one runner-local timeline, the command:
 
 1. atomically owns or rejoins `job_id` in the runner's durable job registry;
 2. performs only O(1) boot-id, receipt-expiry, FD/memory safety, digest, and trust checks;
-3. opens client 1 through the included pooled endpoint, authenticates, executes the readiness
+3. when it is released 30 seconds or more after its workers reported ready, makes sure Lakebase
+   answers first: one new connection on the observer's direct path, one `SELECT current_user`, the
+   connection closed before any client opens. A Lakebase compute suspends 60 seconds after its last
+   query, and the runner's last one before the bell was its observers' preflight at the arm. The wait
+   is after `T0` and at most 120 seconds (`lakebase_database_wake_timeout` past it); a lane released
+   sooner skips this step;
+4. opens client 1 through the included pooled endpoint, authenticates, executes the readiness
    transaction, and retains that connection;
-4. opens clients 2 through 10,000;
-5. proves exactly 10,000 authenticated and simultaneously held clients;
-6. holds for at least 30 seconds, completes 64/64 sparse samples and direct-observer multiplexing,
+5. opens clients 2 through 10,000;
+6. proves exactly 10,000 authenticated and simultaneously held clients;
+7. holds for at least 30 seconds, completes 64/64 sparse samples and direct-observer multiplexing,
    telemetry, identity, and settlement gates.
 
 It must not repeat the selector/CPU capacity benchmark, discover the host, assume an AWS role, perform

@@ -68,6 +68,26 @@ AZURE_SERVER_D2DS_V5 = ("Flexible Server D2ds_v5", 8.0, 859)
 #: the shape the harness's model sizes as c7i.2xlarge. westus2 zone 1 refused D8ls_v6 with
 #: ZonalAllocationFailed twice on 2026-10-20, and created this v7 at once.
 AZURE_ROUND5_RUNNER_SIZE = "Standard_D8ls_v7"
+ALLOYDB_PRODUCT_LABEL = "AlloyDB"
+#: The GCP edition's primary for each round (infra/gcp): AlloyDB's smallest production shape, a
+#: basic (zonal) 2 vCPU / 16 GiB primary, every round (GCP design decision 5). `max_connections`
+#: is AlloyDB's documented default for a 16 GiB instance.
+ALLOYDB_PRIMARY_2_VCPU = ("2 vCPU / 16 GiB basic primary", 16.0, 1000)
+#: Round 5's runner VM on GCP, one per lane (infra/gcp's default): 8 vCPU and 16 GiB, the shape the
+#: harness's model sizes as c7i.2xlarge. us-west1-a had none on 2026-11-09 and us-west1-b did.
+GCP_ROUND5_RUNNER_SIZE = "c3-highcpu-8"
+#: Round 5's Lakebase endpoint on GCP holds one size while it is awake: the installer sets its floor
+#: to its ceiling (`gcp_round5_setup.fix_lakebase_size`), where every other round's endpoint, and
+#: AWS's and Azure's Round 5 endpoint, scale up from `LAKEBASE_MIN_CU`. So the compute does not
+#: resize under the ramp to 10,000. The pooled endpoint answered logins with XX000 (an internal
+#: error) inside a wake (three of 900, bout 2, FINDINGS 54) and mid-ramp as the compute scaled
+#: from 0.5 toward 2 CU (one of about 8,400, bout 8, FINDINGS 69), and the sealed harness counted
+#: one such login as terminal. The pin was made for the second, and it is not the whole answer:
+#: an endpoint awake and fixed at 2 CU answered one login XX000 as well (FINDINGS 79), so the GCP
+#: runner now retries such a login (`runner/gcp_runner.retry_internal_error_logins`). Only the
+#: size while awake changes: the endpoint still suspends `LAKEBASE_SUSPEND_SECONDS` after its
+#: last query.
+GCP_ROUND5_LAKEBASE_MIN_CU = LAKEBASE_MAX_CU
 
 # Engine versions applied by infra/aws/aurora.tf and infra/aws/rds.tf. Lakebase
 # reports a major version only, so the two sides can be proved equal on the
@@ -395,12 +415,16 @@ class ObservedCapacity:
 def _lakebase_lane(
     round_id: RoundId,
     observed: ObservedCapacity | None,
+    *,
+    configured_min_cu: float = LAKEBASE_MIN_CU,
 ) -> tuple[CapacityLaneDisclosure, float, float]:
+    # `configured_min_cu` is the floor the installer set, shown when no control plane reported one:
+    # Lakebase's own everywhere but GCP's Round 5 (`_gcp_round5_lakebase_lane`).
     min_cu = observed.lakebase_min_cu if observed else None
     max_cu = observed.lakebase_max_cu if observed else None
     basis: str = "observed"
     if min_cu is None or max_cu is None:
-        min_cu, max_cu = LAKEBASE_MIN_CU, LAKEBASE_MAX_CU
+        min_cu, max_cu = configured_min_cu, LAKEBASE_MAX_CU
         basis = "configured"
     idle_policy = (
         "Suspension disabled so the change feed stays live"
@@ -573,6 +597,111 @@ def _azure_capacity_disclosure(
     )
 
 
+def _alloydb_lane(round_id: RoundId) -> tuple[CapacityLaneDisclosure, float]:
+    """The round's AlloyDB primary, as Terraform sized it. Round 1 stands none up (design 6.1)."""
+
+    del round_id  # one shape for every round that stands a cluster
+    size, memory, max_connections = ALLOYDB_PRIMARY_2_VCPU
+    lane = CapacityLaneDisclosure(
+        lane_id="competitor",
+        product=ALLOYDB_PRODUCT_LABEL,
+        configured=size,
+        memory=f"{_number(memory)} GiB",
+        engine_version="PostgreSQL 17 (major only)",  # infra/gcp's alloydb_database_version
+        idle_policy="No automatic idle pause exists for AlloyDB; its activation policy is an "
+                    "operator's command",
+        basis="configured",
+        max_connections=max_connections,
+    )
+    return lane, memory
+
+
+def _gcp_round5_lakebase_lane(
+    observed: ObservedCapacity | None,
+) -> tuple[CapacityLaneDisclosure, float, float]:
+    """Round 5's Lakebase lane on GCP, whose endpoint the installer fixes at its ceiling.
+
+    Configured, its floor is `GCP_ROUND5_LAKEBASE_MIN_CU`, and a floor that is the ceiling reads as
+    one size, "2 CU, fixed", where AWS's and Azure's lanes read their range. A reading of any other
+    range (an installation the installer has not run on since the size was fixed) reads as read.
+    """
+
+    lane, min_cu, max_cu = _lakebase_lane(
+        RoundId.SURVIVE_CONNECTION_SPIKE, observed, configured_min_cu=GCP_ROUND5_LAKEBASE_MIN_CU
+    )
+    if min_cu != max_cu:
+        return lane, min_cu, max_cu
+    fixed = lane.model_copy(
+        update={
+            "configured": f"{_number(max_cu)} CU, fixed",
+            "memory": f"~{_number(lakebase_memory_gb(max_cu))} GB",
+        }
+    )
+    return fixed, min_cu, max_cu
+
+
+def _gcp_capacity_disclosure(
+    round_id: RoundId, observed: ObservedCapacity | None
+) -> CapacityDisclosure:
+    """The GCP edition's disclosure: the round's AlloyDB primary against Lakebase's ceiling, with
+    Round 5's Lakebase lane at its one fixed size (`_gcp_round5_lakebase_lane`)."""
+
+    lakebase, _min_cu, max_cu = (
+        _gcp_round5_lakebase_lane(observed)
+        if round_id is RoundId.SURVIVE_CONNECTION_SPIKE
+        else _lakebase_lane(round_id, observed)
+    )
+    if not round_has_aws_lane(round_id):
+        mover = (
+            "a Serverless for Apache Spark batch writes into"
+            if round_id is RoundId.PUT_MODEL_SCORE_IN_APP
+            else "a Datastream stream and a Spark batch read from"
+        )
+        return CapacityDisclosure(
+            lanes=[lakebase],
+            matched=True,
+            summary=f"{lakebase.product} {lakebase.configured} ({lakebase.memory})",
+            note=(
+                f"Round {4 if round_id is RoundId.PUT_MODEL_SCORE_IN_APP else 6} times data "
+                f"movement, not database capacity: {mover} this round's own AlloyDB for "
+                "PostgreSQL cluster. No compute comparison is made here and no capacity margin "
+                "is claimed."
+            ),
+        )
+    if round_id is RoundId.WAKE_IDLE_APP:
+        return CapacityDisclosure(
+            lanes=[lakebase],
+            matched=True,
+            summary=f"{lakebase.product} {lakebase.configured} ({lakebase.memory})",
+            note=(
+                "Round 1 times Lakebase alone: AlloyDB for PostgreSQL has no automatic "
+                "scale-to-zero, so its lane is checked before the bell and no cluster stands for "
+                "it. No compute comparison is made and no capacity margin is claimed."
+            ),
+        )
+    competitor, memory = _alloydb_lane(round_id)
+    matched = memory == lakebase_memory_gb(max_cu)
+    note = (
+        f"Both ceilings are hand-set to the same memory: Lakebase {_number(max_cu)} CU against "
+        f"AlloyDB's {competitor.configured}, {competitor.memory} each."
+        if matched
+        else (
+            f"AlloyDB's lane has {_number(memory / lakebase_memory_gb(max_cu))}x Lakebase's "
+            f"memory: AlloyDB's smallest production primary, {competitor.configured}, has "
+            f"{competitor.memory}. The difference favors AlloyDB."
+        )
+    )
+    return CapacityDisclosure(
+        lanes=[lakebase, competitor],
+        matched=matched,
+        summary=(
+            f"{lakebase.product} {lakebase.configured} ({lakebase.memory}) · "
+            f"{competitor.product} {competitor.configured} ({competitor.memory})"
+        ),
+        note=note,
+    )
+
+
 def build_capacity_disclosure(
     round_id: RoundId,
     competitor_id: CompetitorId,
@@ -588,8 +717,14 @@ def build_capacity_disclosure(
     told, and Round 6's AWS lane does not race yet.
     """
 
-    if by_cloud(competitor_cloud(competitor_id), aws=False, azure=True):
-        return _azure_capacity_disclosure(round_id, observed)
+    other = by_cloud(
+        competitor_cloud(competitor_id),
+        aws=None,
+        azure=_azure_capacity_disclosure,
+        gcp=_gcp_capacity_disclosure,
+    )
+    if other is not None:
+        return other(round_id, observed)
     lakebase, lakebase_min_cu, lakebase_max_cu = _lakebase_lane(round_id, observed)
     if not round_has_aws_lane(round_id):
         note = (

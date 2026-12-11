@@ -35,6 +35,7 @@ from .aws_auth import (
 )
 from .bout_limit import BOUT_TIME_LIMIT_SECONDS
 from .home_cloud import LAKEBASE_HOST_PATTERN
+from .lakebase_connect import connect_through_wake
 from .manifest import DemoManifest, load_manifest
 from .models import CompetitorId
 from .safe_change import (
@@ -47,8 +48,8 @@ from .safe_change import (
     SafeChangePlan,
     SafeChangeProvider,
     SafeChangeSqlConnection,
-    UnsafeCleanupError,
     deterministic_artifact_id,
+    ownership_refusal,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -483,6 +484,20 @@ class PsycopgSafeChangeConnection(SafeChangeSqlConnection):
     async def close(self) -> None:
         await self._connection.close()
 
+    @property
+    def closed(self) -> bool:
+        """psycopg's word for a connection that is closed, by `close` or under it.
+        `safe_change.connection_cut` reads it when an error names no SQLSTATE."""
+
+        return getattr(self._connection, "closed", False) is True
+
+    @property
+    def broken(self) -> bool:
+        """psycopg's word for a connection closed under it, by the server or the network, and
+        not by `close`."""
+
+        return getattr(self._connection, "broken", False) is True
+
 
 PsycopgConnector = Callable[..., Awaitable[Any]]
 Sleeper = Callable[[float], Awaitable[None]]
@@ -497,8 +512,10 @@ async def _fresh_tls_connection(
 ) -> PsycopgSafeChangeConnection:
     """One fresh TLS connection, or a refusal that names a SQLSTATE and no DSN.
 
-    Both adapters connect through here -- Lakebase with no retry wrapper of its
-    own -- so this is the one place that has to hold the line described on
+    Every adapter connects through here, each in its own retry -- the competitors'
+    `_connect_target` and its Azure and Google Cloud counterparts, and
+    `lakebase_connect.connect_through_wake` for Lakebase -- so this is the one
+    place that has to hold the line described on
     `DataPlaneConnectionRefusedError`. Callers that need to tell a transport
     fault from a credential fault read ``.sqlstate`` off the wrapper rather than
     re-inspecting a psycopg exception.
@@ -737,6 +754,9 @@ class LakebaseSafeChangeConfig:
 class LakebaseSafeChangeAdapter(SafeChangeAdapter):
     provider = SafeChangeProvider.LAKEBASE
     name = "Lakebase"
+    #: The round whose connects this adapter makes, as their WARNING names it. Round 3's
+    #: adapter is built the same way, and `recovery_live.LakebaseRecoveryAdapter` says so.
+    round_number = 2
 
     def __init__(
         self,
@@ -1129,16 +1149,30 @@ class LakebaseSafeChangeAdapter(SafeChangeAdapter):
                 f"Lakebase endpoint is in {actual_region}, expected {self.config.expected_region}"
             )
         credentials = await self._credentials(endpoint_name)
-        return await _fresh_tls_connection(
-            DatabaseTarget(
-                host=host,
-                port=5432,
-                database=self.config.database,
-                credentials=credentials,
+        target = DatabaseTarget(
+            host=host,
+            port=5432,
+            database=self.config.database,
+            credentials=credentials,
+        )
+        # Made again while the compute is still starting, as `_connect_target` makes the
+        # competitors' connects; the reads above are made once. Every connect made on a lane's
+        # clock is inside the lane's bound from the bell, which ends this wait as it ends any.
+        return await connect_through_wake(
+            lambda: _fresh_tls_connection(
+                target,
+                connector=self._connector,
+                connect_timeout_seconds=self.config.connect_timeout_seconds,
+                label=self.name,
             ),
-            connector=self._connector,
-            connect_timeout_seconds=self.config.connect_timeout_seconds,
-            label=self.name,
+            round_number=self.round_number,
+            clock=self._clock,
+            sleep=self._sleep,
+            refusals=(DataPlaneConnectionRefusedError,),
+            # What the competitors' connects raise at their bound.
+            unreachable=lambda: SafeChangeControlPlaneError(
+                f"{self.name} data-plane endpoint did not become reachable"
+            ),
         )
 
     async def connect_source(self, plan: SafeChangePlan) -> SafeChangeSqlConnection:
@@ -1178,7 +1212,10 @@ class LakebaseSafeChangeAdapter(SafeChangeAdapter):
             or artifact.metadata.get("source_branch") != self._source_branch
             or artifact.metadata.get("ownership_endpoint") != expected_endpoint
         ):
-            raise UnsafeCleanupError(f"Lakebase artifact ownership mismatch for {plan.artifact_id}")
+            raise ownership_refusal(
+                f"Lakebase artifact ownership mismatch for {plan.artifact_id}",
+                artifact.state,
+            )
 
     async def delete_isolated(
         self,
@@ -1934,8 +1971,9 @@ class _AwsSafeChangeAdapter:
             or artifact.aws_region != plan.scope.aws_region
             or artifact.metadata.get("children_owned") is not True
         ):
-            raise UnsafeCleanupError(
-                f"{self.name} artifact ownership mismatch for {plan.artifact_id}"
+            raise ownership_refusal(
+                f"{self.name} artifact ownership mismatch for {plan.artifact_id}",
+                artifact.state,
             )
 
 
@@ -2818,6 +2856,21 @@ def build_safe_change_engine(
     """
 
     owned = manifest or load_manifest()
+    if getattr(owned, "gcp", None) is not None:
+        # The GCP edition's lanes, on Google's APIs: nothing below is reached, and no boto3 client
+        # made. The adapter is the installer track's (Phase 2 wave 2); the builder says so by name.
+        from .gcp_runtime import build_gcp_safe_change_engine
+
+        return build_gcp_safe_change_engine(
+            owned,
+            cleanup_only=cleanup_only,
+            round_number=round_number,
+            environment=environment,
+            databricks_runner=databricks_runner,
+            connector=connector,
+            sleep=sleep,
+            clock=clock,
+        )
     if getattr(owned, "azure", None) is not None:
         # The Azure edition's lanes, on ARM: nothing below is reached, and no boto3 client made.
         from .azure_runtime import build_azure_safe_change_engine

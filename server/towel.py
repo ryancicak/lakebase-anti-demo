@@ -405,7 +405,7 @@ def adjudicate_towel(
         and lanes["competitor"].state == LaneState.NOT_SUPPORTED
     )
     if lakebase_verified_with_unsupported_aws:
-        cloud = by_cloud(competitor_cloud(str(competitor)), aws="AWS", azure="Azure")
+        cloud = by_cloud(competitor_cloud(str(competitor)), aws="AWS", azure="Azure", gcp="GCP")
         detail = (
             normal_comparison.detail
             if normal_comparison is not None

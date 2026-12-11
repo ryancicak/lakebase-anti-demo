@@ -249,11 +249,12 @@ _SECRET_ARN = re.compile(
 )
 _TERMINAL = {"Success", "Cancelled", "Failed", "TimedOut"}
 _COMPETITOR_IDS = {"rds_postgres", "aurora_serverless_v2"}
-#: A lane target is the one Round 5 type both editions build. The Azure edition's competitor rides
-#: AWS's resident engine with its own setup and adapter (server/azure_round5_setup.py,
-#: azure_round5_adapter.py), and the runner holds its credential as "rds" (`_fanin_request`'s
-#: else). AWS's setup config and manifest builders keep AWS's two.
-_TARGET_COMPETITOR_IDS = _COMPETITOR_IDS | {"azure_postgres"}
+#: A lane target is the one Round 5 type every edition builds. The Azure and GCP editions'
+#: competitors ride AWS's resident engine with their own setup and adapter
+#: (server/azure_round5_setup.py and azure_round5_adapter.py; server/gcp_round5_pool.py and
+#: gcp_round5.py), and the runner holds its credential as "rds" (`_fanin_request`'s else). AWS's
+#: setup config and manifest builders keep AWS's two.
+_TARGET_COMPETITOR_IDS = _COMPETITOR_IDS | {"azure_postgres", "alloydb_postgres"}
 
 
 def _proxy_target_set_matches(

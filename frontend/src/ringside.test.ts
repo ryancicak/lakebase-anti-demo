@@ -734,7 +734,7 @@ describe('the three files behind Explain to the room', () => {
   })
 
   it('keeps every competitor variant attached to a shared line and scoped to a known kind', () => {
-    const scopes = ['*', 'aurora', 'rds', 'azure']
+    const scopes = ['*', 'aurora', 'rds', 'azure', 'alloydb']
     const keyed = [
       ...RESULT_LINE_RECORDS.map((record) => ({ scope: record.competitor, key: `result/${record.round_id}/${record.outcome_id}` })),
       ...ROLE_LINE_RECORDS.map((record) => ({ scope: record.competitor, key: `role/${record.round_id}/${record.persona_id}` })),

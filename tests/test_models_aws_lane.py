@@ -20,6 +20,8 @@ def test_the_two_aws_competitors_map_as_before() -> None:
 def test_any_other_competitor_is_a_named_refusal_not_rds() -> None:
     with pytest.raises(ValueError, match="has no AWS lane"):
         aws_lane("azure_postgres")
+    with pytest.raises(ValueError, match="has no AWS lane"):
+        aws_lane(CompetitorId.ALLOYDB_POSTGRES)
 
 
 def test_round_fives_warm_variant_is_the_aws_lane_and_refuses_any_other() -> None:

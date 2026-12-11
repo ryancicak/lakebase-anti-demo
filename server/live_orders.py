@@ -14,11 +14,27 @@ from uuid import uuid4
 
 import psycopg
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import DeadlineExceeded, InternalError, TemporarilyUnavailable
 
+from .lakebase_connect import connect_through_wake
 from .manifest import DemoManifest
 from .model_score_live import SqlParameter, WorkspaceStatementRunner
 
 LOGGER = logging.getLogger(__name__)
+
+#: How each of ``inspect_feed``'s two reads rides out a transient platform answer: three
+#: attempts in all, pausing 1 s before the second and 2 s before the third. Lakebase's control
+#: plane has answered a Round 6 Prepare's change feed status read with an HTTP 500 that said to
+#: try again later (seen 2026-12-03), and the Databricks SDK does not retry a 500. Both reads are
+#: pure GETs, so asking again changes nothing. Prepare is not timed, and during a bout the race
+#: reads the feed only on its failure watch, off every lane's clock. The two reads pause
+#: concurrently, so a ride-out adds at most 3 s of pauses to one inspection;
+#: ``LiveOrdersEngine`` also bounds each inspection at 60 s with ``_bounded``.
+CDF_READ_PAUSE_SECONDS = (1.0, 2.0)
+CDF_READ_ATTEMPTS = len(CDF_READ_PAUSE_SECONDS) + 1
+#: The SDK's classes for HTTP 500, 503 and 504, matched exactly. Every other answer, their
+#: subclasses included (``Unknown`` and ``DataLoss`` are kinds of ``InternalError``), is final.
+_TRANSIENT_CDF_READ_ERRORS = (InternalError, TemporarilyUnavailable, DeadlineExceeded)
 
 
 class LiveOrdersError(RuntimeError):
@@ -542,6 +558,8 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
         *,
         workspace: Any | None = None,
         connector: Callable[..., Awaitable[Any]] = psycopg.AsyncConnection.connect,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self._workspace = workspace or (
@@ -549,14 +567,21 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
         )
         self._statements = WorkspaceStatementRunner(self._workspace, config.warehouse_id)
         self._connector = connector
+        self._sleep = sleep
+        # Times how long a checkout connect waits for a compute that is still starting.
+        self._clock = clock
 
     async def inspect_feed(self) -> NativeCdfStatus:
         cdf_config, cdf_status = await asyncio.gather(
-            asyncio.to_thread(
-                self._workspace.postgres.get_cdf_config, self.config.cdf_config_name
+            self._read_feed(
+                "get_cdf_config",
+                self._workspace.postgres.get_cdf_config,
+                self.config.cdf_config_name,
             ),
-            asyncio.to_thread(
-                self._workspace.postgres.get_cdf_status, self.config.cdf_status_name
+            self._read_feed(
+                "get_cdf_status",
+                self._workspace.postgres.get_cdf_status,
+                self.config.cdf_status_name,
             ),
         )
         config = _mapping(cdf_config)
@@ -585,6 +610,33 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
             source_table=self.config.source_table,
             history_table=self.config.destination_table_full_name,
         )
+
+    async def _read_feed(self, read: str, call: Callable[[str], Any], name: str) -> Any:
+        """One of ``inspect_feed``'s reads, asked again after a transient platform answer.
+
+        Anything else, cancellation included, passes straight through. The last transient
+        failure is raised as it came, so whatever reports it reads exactly as before.
+        """
+
+        attempt = 1
+        while True:
+            try:
+                return await asyncio.to_thread(call, name)
+            except _TRANSIENT_CDF_READ_ERRORS as error:
+                if type(error) not in _TRANSIENT_CDF_READ_ERRORS or attempt >= CDF_READ_ATTEMPTS:
+                    raise
+                LOGGER.warning(
+                    "round6_cdf_read_retried read=%s attempt=%d of %d error=%s: %s",
+                    read,
+                    attempt,
+                    CDF_READ_ATTEMPTS,
+                    type(error).__name__,
+                    " ".join(str(error).split()),
+                )
+            # After the handler has closed, so nothing raised from here on, a cancellation in
+            # the pause included, is chained to the failure just ridden out.
+            await self._sleep(CDF_READ_PAUSE_SECONDS[attempt - 1])
+            attempt += 1
 
     async def read_checkout(self, order_id: str) -> LiveOrder | None:
         connection = await self._connect()
@@ -701,6 +753,12 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
         )
 
     async def _connect(self) -> Any:
+        """A new checkout connection, made again while the compute is still starting
+        (`server/lakebase_connect.py`); the endpoint, the credential and the principal are read
+        once. On the clock only three operations connect, each once: the bell's checkout commit,
+        and the guardrail's commit and read, which the race caps at
+        `round6_race.COMMIT_TIMEOUT_SECONDS`."""
+
         endpoint, credential, current_user = await asyncio.gather(
             asyncio.to_thread(self._workspace.postgres.get_endpoint, self.config.endpoint_name),
             asyncio.to_thread(
@@ -727,15 +785,20 @@ class LiveOrdersLiveAdapter(LiveOrdersAdapter):
         user = self.config.database_user or returned_user
         if not host or not token or not user:
             raise LiveOrdersVerificationError("Lakebase checkout connection is unavailable")
-        return await self._connector(
-            host=host,
-            port=5432,
-            dbname=self.config.postgres_database,
-            user=user,
-            password=token,
-            sslmode="require",
-            application_name="lakebase-anti-demo-round-6",
-            connect_timeout=30,
+        return await connect_through_wake(
+            lambda: self._connector(
+                host=host,
+                port=5432,
+                dbname=self.config.postgres_database,
+                user=user,
+                password=token,
+                sslmode="require",
+                application_name="lakebase-anti-demo-round-6",
+                connect_timeout=30,
+            ),
+            round_number=6,
+            clock=self._clock,
+            sleep=self._sleep,
         )
 
 

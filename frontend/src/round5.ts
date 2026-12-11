@@ -16,6 +16,8 @@ import { roundFivePersonaMeaning } from './ringside-cues/corpus'
 export const ROUND_FIVE_ID = 'survive_connection_spike' as const
 /** The Azure edition's Round 5 builds nothing per bout: its cleanup switches PgBouncer back off. */
 export const ROUND_FIVE_AZURE_CLEANUP_COPY = 'Round 5 is switching the last bout\'s PgBouncer back off and will reopen automatically once Azure confirms it. Other rounds remain available.'
+/** The GCP edition's Round 5 builds nothing per bout either: its cleanup switches AlloyDB's managed pool back off. */
+export const ROUND_FIVE_ALLOYDB_CLEANUP_COPY = 'Round 5 is switching the last bout\'s AlloyDB managed connection pool back off and will reopen automatically once Google Cloud confirms it. Other rounds remain available.'
 export const ROUND_FIVE_DISPLAY_TITLE = 'Ready a pooled application path'
 export const ROUND_FIVE_DISPLAY_TITLE_UPPER = 'READY A POOLED APPLICATION PATH'
 export const ROUND_FIVE_TARGET_CLIENTS = 128
@@ -435,11 +437,26 @@ const ROUND_FIVE_AZURE_SETUP_TEXT: Record<string, string> = {
   create_db_proxy_window: 'PgBouncer\u2019s switch was requested more than 100 ms after the bell (slow, already charged to this lane\u2019s clock)',
 }
 
+/**
+ * The GCP edition's words for the same codes: its timed mutation is the one instance update that
+ * switches on AlloyDB's managed connection pool and raises its client limit.
+ */
+const ROUND_FIVE_ALLOYDB_SETUP_TEXT: Record<string, string> = {
+  create_db_proxy_pre_bell: 'the managed pool’s switch was requested before the bell (pre-bell or wrong clock domain)',
+  create_db_proxy_missing: 'the managed pool’s switch request boundary was never observed (no timed GCP mutation)',
+  create_db_proxy_window: 'the managed pool’s switch was requested more than 100 ms after the bell (slow, already charged to this lane’s clock)',
+}
+
 function setupCodeText(session: DemoSession, code: string, texts: Record<string, string>): string {
   const id = session.competitor?.id
   const edition = id === undefined
     ? undefined
-    : byCompetitor(id, { aurora: undefined, rds: undefined, azure: ROUND_FIVE_AZURE_SETUP_TEXT[code] })
+    : byCompetitor(id, {
+      aurora: undefined,
+      rds: undefined,
+      azure: ROUND_FIVE_AZURE_SETUP_TEXT[code],
+      alloydb: ROUND_FIVE_ALLOYDB_SETUP_TEXT[code],
+    })
   return edition ?? texts[code] ?? code
 }
 
@@ -872,6 +889,13 @@ const ROUND_FIVE_PHASE_LABELS_BY_KIND: Record<CompetitorKind, Record<RoundFiveRu
     ...ROUND_FIVE_PHASE_LABELS,
     provisioning_proxy: 'SWITCHING ON PGBOUNCER',
     verifying_proxy: 'CHECKING PGBOUNCER',
+  },
+  // The GCP edition's two setup phases: one instance update switches on AlloyDB's managed pool
+  // (and raises its client limit in the same call), then the pooled port is checked from the runner.
+  alloydb: {
+    ...ROUND_FIVE_PHASE_LABELS,
+    provisioning_proxy: 'SWITCHING ON THE MANAGED POOL',
+    verifying_proxy: 'CHECKING THE MANAGED POOL',
   },
 }
 

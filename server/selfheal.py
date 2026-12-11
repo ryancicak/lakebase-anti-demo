@@ -59,6 +59,7 @@ from .generation_lock import (
     read_holder,
     transitional_status_recovery,
 )
+from .home_cloud import by_cloud
 from .lifecycle import (
     INSTALLATION_PRESENCE_TTL_SECONDS,
     installation_presence_async,
@@ -72,6 +73,7 @@ from .reconcile import (
     PRESENCE_NEVER_CHECKED,
     PRESENCE_UNVERIFIED,
     InstallationPresence,
+    installation_repair_command,
 )
 
 logger = logging.getLogger(__name__)
@@ -237,22 +239,28 @@ def deployed_state_directory() -> str:
     return f"{directory}/"
 
 
-def deployed_refusal() -> str:
+def deployed_refusal(cloud: str = "aws") -> str:
     """Why nothing deployed can re-create anything, with no path it cannot see.
 
     A function rather than a constant because the directory it names is resolved
     from the environment on every read. One name, so the API's two refusals and
     ``build_offer`` cannot drift apart -- that disagreement is this project's
     most-repeated defect.
+
+    In the installation's own cloud's words: the cloud CLI its installer needs and
+    the edition's own installer. The GCP edition's deployed App told its operator it
+    lacked the aws binary and to run './antidemo setup' (2026-11-10). The AWS
+    sentence is the one it always was.
     """
+    cli = by_cloud(cloud, aws="aws", azure="az", gcp="gcloud")
     return (
         "RECOVERY CANNOT RUN HERE. This is the deployed Databricks App, and its "
         "inability to re-create anything is physical rather than a policy: it "
         "has no Terraform state (the state file is a local file under "
-        f"{deployed_state_directory()}), no terraform, aws or databricks "
+        f"{deployed_state_directory()}), no terraform, {cli} or databricks "
         "binaries, and no manifest path at all -- the manifest arrives as a "
         "secret environment variable -- so it cannot even take the mutation "
-        f"lock that guards a mutation. Run '{INSTALLATION_REPAIR_COMMAND}' from "
+        f"lock that guards a mutation. Run '{installation_repair_command(cloud)}' from "
         "a checkout on the operator's machine. This screen will notice when it "
         "finishes."
     )
@@ -1243,7 +1251,7 @@ def build_offer(
         )
 
     if deployed():
-        return refuse(CODE_DEPLOYED, deployed_refusal())
+        return refuse(CODE_DEPLOYED, deployed_refusal(presence.cloud))
     # The three states that are not a verified absence, refused before anything
     # else is even consulted. `unverified` first because it is the one a real
     # sweep produces, and the one whose refusal has to be read.
@@ -1263,7 +1271,7 @@ def build_offer(
     try:
         paths = recovery_paths()
     except (RuntimeError, OSError, ValueError):
-        return refuse(CODE_DEPLOYED, deployed_refusal())
+        return refuse(CODE_DEPLOYED, deployed_refusal(presence.cloud))
     running = latest_attempt(paths=paths)
     if running is not None and running.phase in {PHASE_SPAWNED, PHASE_RUNNING}:
         return refuse(CODE_ATTEMPT_RUNNING, REFUSAL_ATTEMPT_RUNNING)

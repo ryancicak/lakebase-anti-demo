@@ -8,7 +8,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 #: The cloud an installation lives in, for life (Azure design, section 1). Sealed in the manifest.
-InstallationCloud = Literal["aws", "azure"]
+#: Every choice the server makes by cloud is a keyword per member here (`home_cloud.by_cloud`).
+InstallationCloud = Literal["aws", "azure", "gcp"]
 
 
 class CompetitorId(StrEnum):
@@ -17,6 +18,9 @@ class CompetitorId(StrEnum):
     #: The Azure edition's one competitor (design section 12), offered only on an Azure
     #: installation, as Aurora and RDS are only on an AWS one.
     AZURE_POSTGRES = "azure_postgres"
+    #: The GCP edition's one competitor (GCP design section 12): AlloyDB for PostgreSQL, offered
+    #: only on a GCP installation.
+    ALLOYDB_POSTGRES = "alloydb_postgres"
 
 
 def competitor_cloud(competitor: str) -> InstallationCloud:
@@ -24,6 +28,8 @@ def competitor_cloud(competitor: str) -> InstallationCloud:
 
     if competitor == CompetitorId.AZURE_POSTGRES:
         return "azure"
+    if competitor == CompetitorId.ALLOYDB_POSTGRES:
+        return "gcp"
     if competitor in (CompetitorId.AURORA_SERVERLESS_V2, CompetitorId.RDS_POSTGRES):
         return "aws"
     raise ValueError(f"unknown competitor {competitor!r}")

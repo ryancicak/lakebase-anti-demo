@@ -102,6 +102,13 @@ describe('Round 4 policy and state selection', () => {
     )
   })
 
+  it('names the GCP lane’s mover, a Serverless Spark batch, and says it cold starts like the others', () => {
+    const alloydb = { competitor: { id: 'alloydb_postgres' as const, name: 'AlloyDB for PostgreSQL', short_name: 'AlloyDB', edition: 'ALLOYDB FOR POSTGRESQL EDITION' } }
+    expect(roundFourStackLabel(alloydb, 'competitor')).toBe('Serverless Spark → AlloyDB')
+    expect(roundFourLaneLabel(alloydb, 'competitor')).toBe('Serverless Spark → AlloyDB (cold start)')
+    expect(roundFourLaneLabel(alloydb, 'lakebase')).toBe('Lakebase synced table (cold start)')
+  })
+
   it('reads the committed row from lane evidence and never invents a value', () => {
     expect(modelScoreEvidence(proofLane('v1'))).toEqual({
       primaryKey: 'customer-42',

@@ -705,6 +705,85 @@ class TestDisclosure:
         assert "not vendor defaults" in disclosure.note
 
 
+ALLOYDB = CompetitorId.ALLOYDB_POSTGRES
+AZURE = CompetitorId.AZURE_POSTGRES
+
+#: Lakebase's lane as every AWS and Azure round, and every other GCP round, discloses it.
+LAKEBASE_RANGE_LANE = {
+    "lane_id": "lakebase",
+    "product": "Lakebase",
+    "configured": "0.5–2 CU",
+    "memory": "~1–4 GB",
+    "engine_version": "PostgreSQL 17 (major only)",
+    "idle_policy": f"Scale to zero after {LAKEBASE_SUSPEND_SECONDS}s (vendor minimum)",
+    "basis": "configured",
+    "max_connections": 443,
+}
+
+
+class TestGoogleRoundFiveLakebaseIsOneSize:
+    """GCP's installer fixes Round 5's Lakebase endpoint at its ceiling (FINDINGS 69 and 79 of the
+    GCP edition), so its compute does not resize under the ramp. The card says "2 CU, fixed" there,
+    and nowhere else."""
+
+    def test_google_round_five_reads_one_fixed_size_and_still_scales_to_zero(self) -> None:
+        disclosure = build_capacity_disclosure(RoundId.SURVIVE_CONNECTION_SPIKE, ALLOYDB)
+        lakebase, alloydb = disclosure.lanes
+        assert lakebase.model_dump() == {
+            **LAKEBASE_RANGE_LANE, "configured": "2 CU, fixed", "memory": "~4 GB"}
+        assert capacity.GCP_ROUND5_LAKEBASE_MIN_CU == LAKEBASE_MAX_CU == 2.0
+        assert disclosure.summary == (
+            "Lakebase 2 CU, fixed (~4 GB) · AlloyDB 2 vCPU / 16 GiB basic primary (16 GiB)")
+        # Its ceiling is the one it had, so the memory comparison under it is unchanged.
+        assert alloydb.configured == "2 vCPU / 16 GiB basic primary" and not disclosure.matched
+        assert disclosure.note.startswith("AlloyDB's lane has 4x Lakebase's memory")
+
+    @pytest.mark.parametrize(
+        ("round_id", "competitor"),
+        [
+            (round_id, competitor)
+            for round_id in RoundId
+            for competitor in (AURORA, RDS, AZURE, ALLOYDB)
+            # Google's Round 5 is the one fixed size, above.
+            if (round_id, competitor) != (RoundId.SURVIVE_CONNECTION_SPIKE, ALLOYDB)
+        ],
+        ids=lambda item: item.value,
+    )
+    def test_every_other_lakebase_lane_keeps_lakebases_range_byte_for_byte(
+        self, round_id: RoundId, competitor: CompetitorId
+    ) -> None:
+        disclosure = build_capacity_disclosure(round_id, competitor)
+        assert disclosure.lanes[0].model_dump() == LAKEBASE_RANGE_LANE
+        assert disclosure.summary.startswith("Lakebase 0.5–2 CU (~1–4 GB)")
+
+    def test_google_round_five_shows_its_endpoint_as_read(self) -> None:
+        def lane(observed: ObservedCapacity) -> tuple[str, str, str]:
+            read = build_capacity_disclosure(
+                RoundId.SURVIVE_CONNECTION_SPIKE, ALLOYDB, observed=observed
+            ).lanes[0]
+            return read.configured, read.memory, read.basis
+
+        assert lane(ObservedCapacity(lakebase_min_cu=2.0, lakebase_max_cu=2.0)) == (
+            "2 CU, fixed", "~4 GB", "observed")
+        # An installation the installer has not run on since still reads Lakebase's range, and
+        # the card says so rather than the size it was meant to have.
+        assert lane(ObservedCapacity(lakebase_min_cu=0.5, lakebase_max_cu=2.0)) == (
+            "0.5–2 CU", "~1–4 GB", "observed")
+        assert lane(ObservedCapacity(lakebase_max_cu=2.0)) == ("2 CU, fixed", "~4 GB", "configured")
+
+    @pytest.mark.parametrize("competitor", [AURORA, RDS, AZURE])
+    def test_aws_and_azure_round_five_read_a_pinned_endpoint_as_its_range(
+        self, competitor: CompetitorId
+    ) -> None:
+        # The fixed wording is Google's alone: elsewhere a reading of 2 to 2 stays "2–2 CU".
+        lakebase = build_capacity_disclosure(
+            RoundId.SURVIVE_CONNECTION_SPIKE,
+            competitor,
+            observed=ObservedCapacity(lakebase_min_cu=2.0, lakebase_max_cu=2.0),
+        ).lanes[0]
+        assert (lakebase.configured, lakebase.memory) == ("2–2 CU", "~4–4 GB")
+
+
 class TestTheNoteMayNotOutClaimTheVerdict:
     """The paragraph under the lanes asserted a match the verdict had refused.
 

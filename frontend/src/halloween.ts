@@ -80,6 +80,7 @@ export const HALLOWEEN = {
   aurora: '#3b7bea',
   rds: '#2aa3b8',
   azure: '#0078d4',
+  alloydb: '#1a73e8',
 } as const
 
 const SPRITE_PALETTE: Readonly<Record<string, string>> = {

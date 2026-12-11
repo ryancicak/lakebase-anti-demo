@@ -871,6 +871,52 @@ def test_cleanup_accepts_the_aws_lanes_history_tables_beside_the_destination(mon
     assert f"branch:{sealed.branch_name}:False:True" in calls
 
 
+@pytest.mark.parametrize("lane", ["azure_runtime", "gcp_lanes_setup"])
+def test_cleanup_accepts_the_azure_and_gcp_lanes_history_beside_the_destination(
+    tmp_path, monkeypatch, no_source_schema_delete, lane
+) -> None:
+    """Each edition's lane registers its one history in this schema, named by its own rule.
+
+    The GCP edition's AlloyDB lane went unnamed here, so every uninstall of a GCP installation
+    whose lane sealed would have refused on it, and --force-round6 does not relax this check.
+    Each name is the lane's own function's, so the two cannot part.
+    """
+
+    import importlib
+
+    manifest = round6_manifest(tmp_path)
+    sealed = manifest.round6
+    history = importlib.import_module(f"server.{lane}").history_table_full_name(manifest)
+    destination = {
+        "full_name": sealed.destination_table_full_name,
+        "table_id": sealed.destination_table_id,
+    }
+    lane_history = {"full_name": history, "table_id": "t-lane"}
+    monkeypatch.setattr(
+        "server.round6_lifecycle._check_round6", lambda *args, **kwargs: (True, "ok", ())
+    )
+
+    def workspace(*tables: dict[str, str]):
+        return forceable_workspace(
+            sealed, round6_names(manifest), aug19_drifted_endpoint(sealed), calls, tables=tables
+        )
+
+    calls: list[str] = []
+    cleanup_round6(manifest, dry_run=False, workspace=workspace(destination, lane_history))
+
+    assert f"uc-schema:{sealed.destination_catalog}.{sealed.destination_schema}:True" in calls
+
+    # By that exact name alone: a stranger's table beside it still refuses, before any delete.
+    calls.clear()
+    stranger = {"full_name": f"{history}_copy", "table_id": "t-stranger"}
+    with pytest.raises(RuntimeError, match="unexpected tables"):
+        cleanup_round6(
+            manifest, dry_run=False, workspace=workspace(destination, lane_history, stranger)
+        )
+
+    assert calls == []
+
+
 def test_cleanup_refuses_unexpected_tables_before_destroying_anything(monkeypatch) -> None:
     """A refusal that arrives after the first delete strands the environment.
 
@@ -1042,6 +1088,74 @@ def test_the_drift_refusal_now_teaches_the_operator_the_escape_hatch(tmp_path) -
     hatch = [line for line in report if "--force-round6" in line]
     assert len(hatch) == 1
     assert f"uv run antidemo cleanup --yes --force-round6 {manifest.run_id}" in hatch[0]
+
+
+def round6_sealed(build):
+    """An Azure or a GCP installation (`build` its manifest fixture) with Round 6 sealed, as
+    `test_manifest_v9` seals one."""
+
+    from test_manifest import _round5_round4_resources, _v7_round6
+
+    base = build()
+    lakebase4 = base.round_lakebase(4)
+    round4 = _round5_round4_resources().model_copy(
+        update={
+            "project_uid": lakebase4.project_uid,
+            "branch_uid": lakebase4.branch_uid,
+            "branch": lakebase4.branch_name,
+            "endpoint_name": lakebase4.endpoint_name,
+        }
+    )
+    return build(round4=round4, round6=_v7_round6(base.round_lakebase(6)))
+
+
+class Untouched:
+    """A workspace nothing may read: every answer below is given at the seal gate."""
+
+    def __getattr__(self, name: str):
+        raise AssertionError(f"workspace.{name} was read past the seal gate")
+
+
+def test_the_way_out_is_named_in_the_installations_own_editions_command(monkeypatch) -> None:
+    """On GCP the command that takes --force-round6 is `gcp-cleanup`, and both names say so.
+
+    AWS's words are pinned byte for byte above. Azure's stay AWS's, as they always were, although
+    `azure-cleanup` takes no such flag.
+    """
+
+    from test_manifest_v8 import azure_manifest
+    from test_manifest_v9 import gcp_manifest
+
+    # The first live GCP uninstall's: the history's bucket was gone under the seal's last read.
+    unverified = "Statement Execution failed: BAD_REQUEST · SQLSTATE 42P01"
+    monkeypatch.setattr(
+        "server.round6_lifecycle._check_round6", lambda *args, **kwargs: (False, unverified, ())
+    )
+    for manifest, again, command in (
+        (
+            round6_sealed(gcp_manifest),
+            "as ./antidemo gcp-cleanup --yes --force-round6",
+            "./antidemo gcp-cleanup --yes --force-round6",
+        ),
+        (
+            round6_sealed(azure_manifest),
+            "with --force-round6",
+            "uv run antidemo cleanup --yes --force-round6",
+        ),
+    ):
+        with pytest.raises(RuntimeError) as refusal:
+            cleanup_round6(manifest, dry_run=False, workspace=Untouched())
+        report = cleanup_round6(manifest, dry_run=True, workspace=Untouched())
+
+        assert str(refusal.value) == (
+            f"Cleanup refused: {unverified}. If an earlier cleanup already removed part of "
+            f"Round 6, run it again {again} {manifest.run_id}: that prints everything it will "
+            "destroy first, and every ownership check still applies."
+        )
+        assert report[-1] == (
+            "DRIFT   If this drift is real and the environment is to be reaped anyway: "
+            f"{command} {manifest.run_id}"
+        )
 
 
 def test_an_absent_flag_leaves_the_seal_check_exactly_as_it_was(tmp_path) -> None:

@@ -37,6 +37,7 @@ from server.coordination import (
     LakebaseBoutLeaseStore,
     LeaseHeldError,
     LeaseLostError,
+    ReusedConnections,
     build_lease_store,
     diagnose_held_lease,
     environment_fault_subject,
@@ -905,6 +906,451 @@ async def test_the_lakebase_release_never_confirms_a_lapsed_row() -> None:
 
     assert await store.release(lease) is False
     assert len(cursor.statements) == 1
+
+
+class _Seconds:
+    """An injected monotonic clock that only moves when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _HeldCursor:
+    def __init__(self, connection: _HeldConnection) -> None:
+        self.connection = connection
+
+    async def __aenter__(self) -> _HeldCursor:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    async def execute(self, sql: str, params: tuple = ()) -> None:
+        self.connection.statements.append(" ".join(sql.split()))
+        if self.connection.failure is not None:
+            raise self.connection.failure
+
+    async def fetchone(self) -> tuple | None:
+        return None
+
+
+class _HeldConnection:
+    """What `ReusedConnections` reads of a psycopg connection, and what a store's run asks."""
+
+    def __init__(self, number: int) -> None:
+        self.number = number
+        self.closed = False
+        self.broken = False
+        self.info = SimpleNamespace(transaction_status=psycopg.pq.TransactionStatus.IDLE)
+        #: Raised by every statement: a connection that went stale while it was held.
+        self.failure: BaseException | None = None
+        self.statements: list[str] = []
+        self.commits = 0
+
+    async def __aenter__(self) -> _HeldConnection:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        # psycopg's `async with connection:` ends by closing it.
+        self.closed = True
+
+    def cursor(self) -> _HeldCursor:
+        return _HeldCursor(self)
+
+    async def commit(self) -> None:
+        self.commits += 1
+        self.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _lakebase_store_sharing(
+    reuse: ReusedConnections | None,
+) -> tuple[LakebaseBoutLeaseStore, list[_HeldConnection]]:
+    opened: list[_HeldConnection] = []
+
+    def connect(**_kwargs: object):
+        connection = _HeldConnection(len(opened) + 1)
+        opened.append(connection)
+        return _ready(connection)
+
+    store = LakebaseBoutLeaseStore(
+        endpoint_name="coordination-endpoint",
+        database="anti_demo",
+        host="coordination.example",
+        user="service-principal",
+        connector=connect,
+        workspace_client=SimpleNamespace(
+            postgres=SimpleNamespace(
+                generate_database_credential=lambda _name: SimpleNamespace(
+                    token="coordination-token"
+                )
+            )
+        ),
+        reuse=reuse,
+    )
+    return store, opened
+
+
+async def _closes_settle() -> None:
+    """Let the closes `ReusedConnections` starts in tasks of their own run."""
+    await asyncio.sleep(0)
+
+
+async def test_without_held_connections_every_call_opens_its_own_and_closes_it() -> None:
+    """AWS and Azure: no reuse object, so every operation connects once and closes after."""
+
+    store, opened = _lakebase_store_sharing(None)
+
+    assert await store.current() is None
+    assert await store.current() is None
+
+    assert [connection.number for connection in opened] == [1, 2]
+    assert all(connection.closed for connection in opened)
+    assert all(len(connection.statements) == 1 for connection in opened)
+
+
+async def test_calls_one_after_another_share_one_held_connection() -> None:
+    """Google Cloud stalls on opening a connection, never on using an open one (FINDINGS 65)."""
+
+    reuse = ReusedConnections(clock=_Seconds())
+    store, opened = _lakebase_store_sharing(reuse)
+
+    for _ in range(3):
+        assert await store.current() is None
+
+    (connection,) = opened
+    assert len(connection.statements) == 3
+    assert not connection.closed
+    await reuse.close()
+    assert reuse.closed and connection.closed
+
+
+async def test_every_ring_store_shares_the_held_connections_and_none_closes_them() -> None:
+    reuse = ReusedConnections(clock=_Seconds())
+    store, opened = _lakebase_store_sharing(reuse)
+    scoped = store.for_ring_key(round_ring_key("installation-example", "wake_idle_app"))
+
+    assert await store.current() is None
+    assert await scoped.current() is None
+    await scoped.close()
+    await store.close()
+
+    # One connection served both rings, and closing the ring stores left it to its owner.
+    (connection,) = opened
+    assert len(connection.statements) == 2
+    assert not connection.closed
+    await reuse.close()
+    assert connection.closed
+
+
+async def test_a_call_never_waits_on_another_and_only_size_are_kept() -> None:
+    reuse = ReusedConnections(size=2, clock=_Seconds())
+    store, opened = _lakebase_store_sharing(reuse)
+    release = asyncio.Event()
+    in_flight: list[int] = []
+    all_in = asyncio.Event()
+
+    async def hold(cursor) -> int:
+        await cursor.execute("SELECT 1")
+        in_flight.append(cursor.connection.number)
+        if len(in_flight) == 3:
+            all_in.set()
+        await release.wait()
+        return cursor.connection.number
+
+    async def three_at_once() -> list[int]:
+        in_flight.clear()
+        all_in.clear()
+        release.clear()
+        calls = [asyncio.create_task(store._run(hold)) for _ in range(3)]
+        # Each call reaches its statement while the others still hold theirs: nobody waited.
+        await asyncio.wait_for(all_in.wait(), timeout=1)
+        release.set()
+        return await asyncio.gather(*calls)
+
+    assert sorted(await three_at_once()) == [1, 2, 3]
+    await _closes_settle()
+    # Two kept for the next calls; the third given back was closed.
+    assert sum(connection.closed for connection in opened) == 1
+
+    second = await three_at_once()
+    await _closes_settle()
+    # The two kept were lent again and only the third call opened one.
+    assert len(opened) == 4
+    assert 4 in second and sum(number in second for number in (1, 2, 3)) == 2
+    await reuse.close()
+
+
+async def test_a_call_that_raises_closes_its_connection_and_the_next_opens_another() -> None:
+    reuse = ReusedConnections(clock=_Seconds())
+    store, opened = _lakebase_store_sharing(reuse)
+    lost = LeaseLostError("RING LEASE LOST DURING ACTIVE WORK")
+
+    async def refused(cursor) -> None:
+        await cursor.execute("SELECT 1")
+        raise lost
+
+    with pytest.raises(LeaseLostError) as raised:
+        await store._run(refused)
+    await _closes_settle()
+
+    # The very exception the operation raised, not retried, and its connection never lent on.
+    assert raised.value is lost
+    (first,) = opened
+    assert first.closed
+    assert await store.current() is None
+    assert [connection.number for connection in opened] == [1, 2]
+    assert not opened[1].closed
+    await reuse.close()
+
+
+@pytest.mark.parametrize("socket_dies", [False, True], ids=["cancelled", "socket-dies-on-cancel"])
+async def test_a_cancelled_call_closes_its_connection_and_stays_cancelled(
+    socket_dies: bool,
+) -> None:
+    """Cancelled, psycopg waits on the same socket again, so nobody can say what it holds.
+
+    Either way it ends -- CancelledError, or OperationalError once the kernel gives that socket
+    up -- the call is cancelled, never sent again, and its connection is never lent on.
+    """
+
+    reuse = ReusedConnections(clock=_Seconds())
+    store, opened = _lakebase_store_sharing(reuse)
+    entered = asyncio.Event()
+
+    async def hangs(cursor) -> None:
+        await cursor.execute("SELECT 1")
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if socket_dies:
+                raise psycopg.OperationalError(
+                    "consuming input failed: server closed the connection unexpectedly"
+                ) from None
+            raise
+
+    call = asyncio.create_task(store._run(hangs))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    call.cancel()
+    await asyncio.wait({call}, timeout=5)
+    await _closes_settle()
+
+    assert call.cancelled()
+    (first,) = opened
+    assert first.closed
+    assert len(first.statements) == 1
+    assert await store.current() is None
+    assert [connection.number for connection in opened] == [1, 2]
+    await reuse.close()
+
+
+@pytest.mark.parametrize(
+    "left",
+    [psycopg.pq.TransactionStatus.INTRANS, psycopg.pq.TransactionStatus.INERROR],
+    ids=["in-transaction", "in-failed-transaction"],
+)
+async def test_a_connection_left_inside_a_transaction_is_committed_and_closed(
+    left: psycopg.pq.TransactionStatus,
+) -> None:
+    """Never lent on with a transaction's locks still held; committed as `async with` commits."""
+
+    reuse = ReusedConnections(clock=_Seconds())
+    store, opened = _lakebase_store_sharing(reuse)
+
+    async def leaves_it_open(cursor) -> str:
+        await cursor.execute("BEGIN")
+        cursor.connection.info.transaction_status = left
+        return "returned"
+
+    assert await store._run(leaves_it_open) == "returned"
+    await _closes_settle()
+
+    (first,) = opened
+    assert first.commits == 1
+    assert first.closed
+    assert await store.current() is None
+    assert [connection.number for connection in opened] == [1, 2]
+    await reuse.close()
+
+
+async def test_a_stale_held_connection_is_retried_once_on_a_fresh_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retry opens a connection of its own, even when another held one is free.
+
+    Both held connections have gone stale the same way here, as every one does when the
+    endpoint restarts: lent the other, the retry would have failed too.
+    """
+
+    reuse = ReusedConnections(clock=_Seconds())
+    store, opened = _lakebase_store_sharing(reuse)
+
+    async def nested(cursor) -> None:
+        await cursor.execute("SELECT 1")
+        # The outer call still holds its connection, so this one opens a second.
+        assert await store.current() is None
+
+    await store._run(nested)
+    first, second = opened
+    for connection in (first, second):
+        connection.failure = psycopg.OperationalError("server closed the connection unexpectedly")
+    pauses: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def pause(delay: float, *args: object, **kwargs: object) -> None:
+        pauses.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", pause)
+
+    assert await store.current() is None
+    monkeypatch.setattr(asyncio, "sleep", real_sleep)
+    await _closes_settle()
+
+    # The last connection given back was lent first, failed, and was closed; the retry
+    # paused as before and opened a third rather than taking the other held one.
+    assert pauses == [0.25]
+    assert len(opened) == 3
+    assert first.closed and len(first.statements) == 2
+    assert not second.closed and len(second.statements) == 1
+    assert not opened[2].closed and len(opened[2].statements) == 1
+    await reuse.close()
+
+
+async def test_a_held_connection_past_its_age_is_replaced() -> None:
+    clock = _Seconds()
+    reuse = ReusedConnections(max_age_seconds=1500.0, clock=clock)
+    store, opened = _lakebase_store_sharing(reuse)
+
+    assert await store.current() is None
+    clock.now = 1499.0
+    assert await store.current() is None
+    assert len(opened) == 1
+
+    clock.now = 1500.0
+    assert await store.current() is None
+    await _closes_settle()
+
+    first, replacement = opened
+    assert first.closed and len(first.statements) == 2
+    assert not replacement.closed
+    await reuse.close()
+
+
+async def test_a_connection_that_ages_out_during_its_call_is_closed_when_given_back() -> None:
+    clock = _Seconds()
+    reuse = ReusedConnections(max_age_seconds=1500.0, clock=clock)
+    store, opened = _lakebase_store_sharing(reuse)
+
+    async def long_call(cursor) -> None:
+        await cursor.execute("SELECT 1")
+        clock.now = 1500.0
+
+    await store._run(long_call)
+    await _closes_settle()
+
+    (first,) = opened
+    assert first.closed
+    await reuse.close()
+
+
+async def test_a_held_connection_aging_out_unlent_is_closed_at_the_next_lend() -> None:
+    """The most recent is lent first, so an older one under it is closed rather than left open."""
+
+    clock = _Seconds()
+    reuse = ReusedConnections(max_age_seconds=1500.0, clock=clock)
+    older, younger = _HeldConnection(1), _HeldConnection(2)
+
+    async def hold(connection: _HeldConnection, lent: asyncio.Event, back: asyncio.Event):
+        async with reuse.lend(lambda: _ready(connection)) as borrowed:
+            assert borrowed is connection
+            lent.set()
+            await back.wait()
+
+    signals = {connection: (asyncio.Event(), asyncio.Event()) for connection in (older, younger)}
+    first = asyncio.create_task(hold(older, *signals[older]))
+    await asyncio.wait_for(signals[older][0].wait(), timeout=1)
+    clock.now = 1000.0
+    second = asyncio.create_task(hold(younger, *signals[younger]))
+    await asyncio.wait_for(signals[younger][0].wait(), timeout=1)
+    # The older one is given back first, so it ends up under the younger one.
+    signals[older][1].set()
+    await first
+    signals[younger][1].set()
+    await second
+
+    clock.now = 1600.0
+    async with reuse.lend(lambda: _ready(_HeldConnection(3))) as borrowed:
+        assert borrowed is younger
+    await _closes_settle()
+
+    assert older.closed
+    assert not younger.closed
+    await reuse.close()
+
+
+async def test_after_close_nothing_is_held_and_every_call_opens_and_closes_its_own() -> None:
+    reuse = ReusedConnections(clock=_Seconds())
+    store, opened = _lakebase_store_sharing(reuse)
+    assert await store.current() is None
+
+    await reuse.close()
+    assert reuse.closed
+    assert opened[0].closed
+
+    assert await store.current() is None
+    assert await store.current() is None
+    await _closes_settle()
+    # Each call opened a connection of its own and closed it after: nothing is held now.
+    assert [connection.number for connection in opened] == [1, 2, 3]
+    assert all(connection.closed for connection in opened)
+    # A second close changes nothing.
+    await reuse.close()
+    assert reuse.closed
+
+
+async def test_a_close_that_fails_or_hangs_never_reaches_the_caller() -> None:
+    """A dropped connection's close never raises into its caller, and nobody cuts it short."""
+
+    class _RefusesToClose(_HeldConnection):
+        async def close(self) -> None:
+            raise psycopg.OperationalError("the socket was already gone")
+
+    finish = asyncio.Event()
+
+    class _SlowToClose(_HeldConnection):
+        async def close(self) -> None:
+            await finish.wait()
+            self.closed = True
+
+    # A zero bound: `close()` waits no time at all for a close still under way.
+    reuse = ReusedConnections(close_timeout_seconds=0.0, clock=_Seconds())
+    failure = ValueError("the operation's own failure")
+    refuses, slow = _RefusesToClose(1), _SlowToClose(2)
+
+    for connection in (refuses, slow):
+        with pytest.raises(ValueError) as raised:
+            async with reuse.lend(lambda connection=connection: _ready(connection)):
+                raise failure
+        assert raised.value is failure
+
+    await reuse.close()
+    assert not slow.closed
+    finish.set()
+    await _closes_settle()
+    await _closes_settle()
+    assert slow.closed
+
+
+def test_reused_connections_must_be_able_to_hold_one() -> None:
+    with pytest.raises(ValueError, match="at least one connection"):
+        ReusedConnections(size=0)
 
 
 def test_no_lease_store_exposes_a_force_or_steal_path() -> None:

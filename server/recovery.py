@@ -21,6 +21,7 @@ from .safe_change import (
     SafeChangeResetResult,
     SafeChangeSqlConnection,
     abandon_on_cancel,
+    check_source,
     connect_saying_waits,
     reset_lane_causes,
 )
@@ -454,15 +455,22 @@ class RecoveryEngine:
         async def say(status: str) -> None:
             await self._emit(on_progress, plan, RecoveryPhase.PREPARING_INCIDENT, status)
 
-        source = await connect_saying_waits(
-            adapter.connect_source(plan), say, plan.provider, self._clock_ns)
-        try:
+        # Whether this arm inserted the row, on any try: a COMMIT that landed before its
+        # connection was cut leaves the row for the next try to find.
+        inserted = False
+
+        async def commit_and_age(source: SafeChangeSqlConnection) -> Mapping[str, object]:
+            # Safe to make again from the start on a new connection. It inserts only a missing
+            # row, and a cut INSERT or COMMIT either never landed, so the next try inserts the
+            # row, or landed, so the next try finds exactly the contract's row and accepts it.
+            # Aging again from a later clock only ages the committed row further.
+            nonlocal inserted
             row = await source.fetch_one(
                 self.contract.select_sql,
                 (self.contract.order_id,),
             )
-            inserted = row is None
-            if inserted:
+            if row is None:
+                inserted = True
                 await source.execute(self.contract.insert_sql, self.contract.parameters)
                 await source.commit()
             elif tuple(row) != self.contract.row:
@@ -485,13 +493,6 @@ class RecoveryEngine:
                 raise RecoveryNotArmedError(
                     "The exact incident row changed while the recovery boundary aged"
                 )
-            # This lane's own line ends here, while the other may still be waiting.
-            await self._emit(
-                on_progress,
-                plan,
-                RecoveryPhase.PREPARING_INCIDENT,
-                f"{LANE_READY_PREFIX} · Exact incident row committed and aged",
-            )
             return {
                 "artifact_absent": True,
                 "exact_incident_committed": True,
@@ -499,8 +500,25 @@ class RecoveryEngine:
                 "provider_clock_initial": initial_clock.isoformat(),
                 "provider_clock_aged_through": current_clock.isoformat(),
             }
-        finally:
-            await self._close(source)
+
+        evidence = await check_source(
+            lambda: connect_saying_waits(
+                adapter.connect_source(plan), say, plan.provider, self._clock_ns),
+            commit_and_age,
+            say=say,
+            provider=plan.provider,
+            round_number=3,
+            lane=plan.lane_id,
+            stage="arm",
+        )
+        # This lane's own line ends here, while the other may still be waiting.
+        await self._emit(
+            on_progress,
+            plan,
+            RecoveryPhase.PREPARING_INCIDENT,
+            f"{LANE_READY_PREFIX} · Exact incident row committed and aged",
+        )
+        return evidence
 
     async def _provider_clock(
         self,
@@ -525,7 +543,7 @@ class RecoveryEngine:
     ) -> RecoveryRunResult | RecoveryStoppedResult:
         plans = self._validate_arm(arm)
         checks = await asyncio.gather(
-            *(self._revalidate(arm.lanes[plan.lane_id]) for plan in plans),
+            *(self._revalidate(arm.lanes[plan.lane_id], on_progress) for plan in plans),
             return_exceptions=True,
         )
         errors = [str(item) for item in checks if isinstance(item, BaseException)]
@@ -648,12 +666,17 @@ class RecoveryEngine:
     async def _revalidate(
         self,
         armed: RecoveryLaneArm,
+        on_progress: ProgressCallback | None = None,
     ) -> SafeChangeSqlConnection:
-        adapter = self._adapter(armed.plan)
-        if await adapter.inspect_recovery(armed.plan) is not None:
+        plan = armed.plan
+        adapter = self._adapter(plan)
+        if await adapter.inspect_recovery(plan) is not None:
             raise RecoveryNotArmedError("Owned recovery environment appeared after arming")
-        source = await adapter.connect_source(armed.plan)
-        try:
+
+        async def say(status: str) -> None:
+            await self._emit(on_progress, plan, RecoveryPhase.PREPARING_INCIDENT, status)
+
+        async def unchanged(source: SafeChangeSqlConnection) -> SafeChangeSqlConnection:
             row = await source.fetch_one(
                 self.contract.select_sql,
                 (self.contract.order_id,),
@@ -662,10 +685,19 @@ class RecoveryEngine:
                 raise RecoveryNotArmedError(
                     "Exact incident row changed before the bell"
                 )
-        except Exception:
-            await self._close(source)
-            raise
-        return source
+            return source
+
+        # Left open: the connection that proved the row is the one that makes the timed DELETE.
+        return await check_source(
+            lambda: adapter.connect_source(plan),
+            unchanged,
+            say=say,
+            provider=plan.provider,
+            round_number=3,
+            lane=plan.lane_id,
+            stage="bell",
+            keep_open=True,
+        )
 
     async def _run_lane(
         self,
