@@ -26,7 +26,9 @@ order Phase 0 (2026-11-09) learned it (GCP design 6.4, 6.6 and 8.3 step 7):
 * **Each lane runs once, cold, before it is sealed,** and the seal names only what that run used.
   A lane whose run didn't land is left unsealed, and its round races Lakebase alone, saying so.
 * **Idempotent and resumable:** every step asks before it creates (a profile, a stream, a role, a
-  publication, a slot, an object), so a run that stopped resumes at the step that stopped it.
+  publication, a slot, an object), so a run that stopped resumes at the step that stopped it. The
+  replication role's password is made once and kept in the generation, so a resumed run gives the
+  role the password the source profile it finds was made with.
 
 The coordinator (`gcp_lifecycle.GcpSetup._rounds`) calls `lanes_terraform_vars` before its second
 apply, so the r4 and r6 clusters exist and the r6 instance admits Datastream's addresses, and then
@@ -45,6 +47,7 @@ import time
 import urllib.request
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from psycopg import sql
@@ -68,6 +71,7 @@ from .gcp_datastream import (
 )
 from .gcp_lifecycle import (
     GcpSetupError,
+    _private,
     alloydb_material,
     gcp_client,
     seal_clusters,
@@ -112,6 +116,10 @@ ROUND6_REPLICATION_ROLE = "round6_replication"
 ROUND6_PUBLICATION = "anti_demo_round6"
 ROUND6_SLOT = "anti_demo_round6"
 ROUND6_HISTORY_TABLE = "live_orders_alloydb_history"
+#: The replication role's password, kept in the generation beside the admin's: Datastream keeps
+#: the password a source profile was made with, and a run that finds the profile reuses it as it
+#: is (`ensure_connection_profile`), so every run gives the role this same one.
+ROUND6_REPLICATION_PASSWORD_FILE = "round6-replication-password"
 #: Where the stream writes: joined to the destination profile's root, the bucket's `datastream`
 #: prefix. The history lives where `gcp_spark.history_location` says, which the App recomputes.
 STREAM_PATH = "/round6"
@@ -213,6 +221,15 @@ def new_role_password() -> str:
         candidate = "".join(secrets.choice(alphabet) for _ in range(32))
         if all(any(char in group for char in candidate) for group in _PASSWORD_CLASSES):
             return candidate
+
+
+def kept_role_password(path: Path) -> str:
+    """A role password made once and kept at `path`, readable by this user alone, as the admin
+    password is (`gcp_lifecycle._private`); every later run reads the same one."""
+
+    if not path.exists():
+        _private(path, new_role_password())
+    return path.read_text(encoding="utf-8").strip()
 
 
 def sha256_of(data: bytes) -> str:
@@ -562,12 +579,18 @@ def ensure_stream(
 def ensure_round6_lane(
     api: GcpClient, manifest: DemoManifest, outputs: Mapping[str, Any], *,
     warehouse_id: str, password: str, echo: Callable[[str], None],
+    replication_password: str | None = None,
     certificate: Callable[[str, int], str] = server_certificate,
     verifies: Callable[[str, int, str], bool] = certificate_verifies,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> GcpDatastreamLaneSeal:
     """Round 6's AlloyDB lane, proven by one start, one file and one merge that land the baseline
-    order in the Delta history Unity Catalog reads; the stream is left paused."""
+    order in the Delta history Unity Catalog reads; the stream is left paused.
+
+    `replication_password` is the replication role's, the same on every run (`install_lanes`
+    keeps it in the generation): the role is given it each time and the source profile is made
+    with it once, so a run that finds the profile finds it holding the role's password. Without
+    one, a new password is made, which only a run that makes the source profile may use."""
 
     gcp = _gcp(manifest)
     if manifest.round6 is None:
@@ -577,7 +600,8 @@ def ensure_round6_lane(
         raise GcpLaneSetupError("the r6 instance has no public address for Datastream to reach")
     prefixes = _output(outputs, "bucket_prefixes")
     database = manifest.databricks.database
-    replication_password = new_role_password()
+    if replication_password is None:
+        replication_password = new_role_password()
     table = sql.Identifier(ROUND6_SCHEMA, ROUND6_TABLE)
     role = sql.Identifier(ROUND6_REPLICATION_ROLE)
 
@@ -752,8 +776,11 @@ def install_lanes(
         save_manifest(manifest, setup.generation.manifest)
         echo("SEALED Round 4's AlloyDB lane")
     if _gcp(manifest).round6 is None:
+        replication_password = kept_role_password(
+            setup.generation.root / ROUND6_REPLICATION_PASSWORD_FILE)
         seal6 = ensure_round6_lane(api, manifest, outputs, warehouse_id=warehouse_id,
-                                   password=password, echo=echo)
+                                   password=password, replication_password=replication_password,
+                                   echo=echo)
         manifest.gcp = _gcp(manifest).model_copy(update={"round6": seal6})
         DemoManifest.model_validate(manifest.model_dump())
         save_manifest(manifest, setup.generation.manifest)
@@ -781,6 +808,7 @@ __all__ = [
     "LANE_ROUNDS",
     "ROUND6_HISTORY_TABLE",
     "ROUND6_PUBLICATION",
+    "ROUND6_REPLICATION_PASSWORD_FILE",
     "ROUND6_REPLICATION_ROLE",
     "ROUND6_SCHEMA",
     "ROUND6_SLOT",
@@ -797,6 +825,7 @@ __all__ = [
     "fetch_jdbc_jar",
     "history_table_full_name",
     "install_lanes",
+    "kept_role_password",
     "lanes_summary",
     "lanes_terraform_vars",
     "new_role_password",

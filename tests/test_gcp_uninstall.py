@@ -1166,8 +1166,9 @@ def test_an_install_stopped_in_its_first_apply_is_destroyed_from_its_generation_
                kind="CONTINUOUS"),
         backup("contin-bkp-theirs", "someone-elses", "2026-01-01T03:00:00Z", kind="CONTINUOUS"),
     ]})
+    # The last list is ALL GONE's: the run's backups read again by the rule they were deleted by.
     api, transport, _ = client([("GET", "/backups?", listing), ("GET", "/backups?", listing),
-                                *_deleted("contin-bkp-r2")])
+                                *_deleted("contin-bkp-r2"), _no_backups()])
     run, calls = _terraform([None])
     scopes = _unsealed_fakes(
         monkeypatch, api, workspace, order,
@@ -1225,7 +1226,8 @@ def test_with_no_state_only_the_credentials_are_removed_and_one_already_gone_is_
     generation = _stopped(tmp_path, variables=False)
     order: list[str] = []
     workspace = StoppedWorkspace(order, *standing)
-    api, transport, _ = client([_no_backups(), _no_backups()])
+    # Two lists to find and delete the backups, and ALL GONE's to prove none is left.
+    api, transport, _ = client([_no_backups(), _no_backups(), _no_backups()])
 
     def no_terraform(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("no state: Terraform has nothing to destroy")
@@ -1263,7 +1265,7 @@ def test_a_destroy_that_fails_stops_the_removal_and_keeps_the_generation_for_a_r
     assert not list(tmp_path.glob(".anti-demo-gcp.removed-*"))
 
     # Run again once Google lets the destroy through: it picks up where it stopped.
-    api, _, _ = client([_no_backups(), _no_backups()])
+    api, _, _ = client([_no_backups(), _no_backups(), _no_backups()])
     _unsealed_fakes(monkeypatch, api, workspace, order)
     GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
     assert list(tmp_path.glob(".anti-demo-gcp.removed-*"))

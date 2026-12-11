@@ -307,6 +307,19 @@ def _returned(switch: asyncio.Future[Any]) -> bool:
     return switch.done() and not switch.cancelled() and switch.exception() is None
 
 
+async def _switch_answered(switch: asyncio.Future[Any]) -> bool:
+    """Whether the switch's PATCH has returned, accepted or refused, once it has been let return
+    for `SWITCH_RETURN_BOUND_SECONDS` at most. A refusal is looked at, so it is not logged later as
+    unseen."""
+
+    await asyncio.wait({switch}, timeout=SWITCH_RETURN_BOUND_SECONDS)
+    if not switch.done():
+        return False
+    if not switch.cancelled():
+        switch.exception()
+    return True
+
+
 class AlloyDbPool:
     """The r5 instance's managed pool: switched on at the bell, proved off between bouts."""
 
@@ -1111,7 +1124,8 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         adapters = {
             TIMED_KIND: _SetupResourceAdapter(
                 lambda spec: self._switch_on(resources, spec, scope=scope),
-                lambda spec, provider_id: self._inspect_pool(spec, provider_id),
+                lambda spec, provider_id: self._inspect_pool(spec, provider_id,
+                                                             bout_id=scope.bout_id),
                 lambda observed: self._reset_pool(
                     observed, bout_id=scope.bout_id, assert_authority=assert_mutation_authority),
             ),
@@ -1142,8 +1156,8 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         resources.proxy_arn = self.config.competitor_resource_id
         return self._observed(spec)
 
-    async def _inspect_pool(self, spec: ResourceSpec,
-                            provider_id: str | None) -> ResourceObservation | None:
+    async def _inspect_pool(self, spec: ResourceSpec, provider_id: str | None, *,
+                            bout_id: str | None = None) -> ResourceObservation | None:
         """The journal's reading of the timed resource: the pool on is the switch present.
 
         An inspection during an update is no reading (FINDINGS 61): the record keeps the config
@@ -1152,11 +1166,30 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         still reconciling after `RESET_OPERATION_BOUND_SECONDS` raises the provider's own error,
         as AWS's and Azure's inspections raise theirs (botocore's, `ArmError`) when the provider
         cannot say; the journal records that as an inspection that failed, never as absence.
+
+        Nor is a record reading off an answer while AlloyDB has not answered the bout's own
+        switch. A towel can bring the cleanup here while the bell's PATCH is still queued for its
+        worker, on its way, or being sent again (`GcpClient.patch_instance` sends it again behind
+        another update), and until AlloyDB accepts it the record reads the pool off with no update
+        in flight. Absence then calls no reset (`_reset_pool` is the delete), and the pool could
+        come on after the cleanup had recorded it off. So when this process sent the bout's switch
+        and its PATCH had not returned before the record was read, a record reading off is read
+        again once the PATCH has returned, accepted or refused, for `SWITCH_RETURN_BOUND_SECONDS`
+        at most. One still unanswered at that bound raises as an update that does not end does,
+        and the bout's cleanup stays owed. A switch already answered, as at the bell's own
+        verification and in any cleanup after it, adds no wait and no read.
         """
 
         if provider_id is not None and provider_id != self.config.competitor_resource_id:
             return None
+        start = None if bout_id is None else self._switches.by_bout.get(bout_id)
+        unanswered = None if start is None or start.write.done() else start.write
         reading = await self._pool.settled_state(bound_seconds=RESET_OPERATION_BOUND_SECONDS)
+        if unanswered is not None and not reading.enabled and not reading.reconciling:
+            if not await _switch_answered(unanswered):
+                raise GcpError("Round 5's managed pool switch was still on its way to AlloyDB, so "
+                               "whether its managed pool is on cannot be read yet")
+            reading = await self._pool.settled_state(bound_seconds=RESET_OPERATION_BOUND_SECONDS)
         if reading.reconciling:
             raise GcpError("Round 5's AlloyDB instance was still applying an update, so whether "
                            "its managed pool is on cannot be read yet")
@@ -1169,7 +1202,9 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         When this process sent the bout's switch, its PATCH is let return first (accepted or
         refused, for `SWITCH_RETURN_BOUND_SECONDS` at most): a reset must not read the record
         before the switch it undoes has been accepted or refused, or it can find nothing to undo
-        while the switch is still on its way. The journal committed DELETE_INTENT before calling
+        while the switch is still on its way. A switch still unanswered at that bound is kept, so
+        the journal's inspection after the reset does not take the pool for off while that switch
+        can still land (`_inspect_pool`). The journal committed DELETE_INTENT before calling
         this, so the handoff the engine waits on is crossed once the reset starts, as AWS's is
         once DeleteDBProxy is accepted.
 
@@ -1183,11 +1218,9 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         await assert_authority()
         async with _authority_kept(assert_authority, interval=RESET_AUTHORITY_INTERVAL_SECONDS,
                                    name=f"round5-reset-authority-{bout_id}"):
-            start = self._switches.by_bout.pop(bout_id, None)
-            if start is not None:
-                await asyncio.wait({start.write}, timeout=SWITCH_RETURN_BOUND_SECONDS)
-                if start.write.done() and not start.write.cancelled():
-                    start.write.exception()  # looked at, so a refusal is not logged later as unseen
+            start = self._switches.by_bout.get(bout_id)
+            if start is not None and await _switch_answered(start.write):
+                self._switches.by_bout.pop(bout_id, None)
             self._proxy_delete_accepted.setdefault(bout_id, asyncio.Event()).set()
             async with _RESETS.setdefault(self.config.competitor_resource_id, asyncio.Lock()):
                 await self._pool.reset_baseline()

@@ -26,6 +26,12 @@ restore request writes and AlloyDB keeps, name this run, this provider and this 
 that merely is missing proves nothing either way (a copy from an older build of this adapter); one
 that names another run, provider or manager is a refusal.
 
+**A stopped lane's restore request is waited for.** Cancelling the lane (a towel, or its bound)
+cannot stop a request already in its thread, and Google may accept it after cleanup's first read of
+the copy's name. So cleanup reads the copy only once that request has answered, and a request still
+unanswered at `request_settle_seconds` keeps cleanup pending: the round is not released over a copy
+that may yet appear.
+
 **TLS is `sslmode=require`, disclosed** (design decision 3): AlloyDB's direct port presents a
 certificate no root verifies (`CN=unused`, FINDINGS 13), so no bundle lives here and the server is
 not authenticated. The password still never crosses the wire in clear: every connection demands
@@ -38,6 +44,7 @@ Errors that can reach the audience name the product, never a host, an address or
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -47,7 +54,7 @@ from typing import Any, Literal
 
 import psycopg
 
-from .gcp_api import ALLOYDB, GcpClient, GcpError
+from .gcp_api import ALLOYDB, WRITE_TIMEOUT_SECONDS, GcpClient, GcpError
 from .gcp_manifest import MANAGED_BY, GcpManifest, label_value, lease_label_value
 from .safe_change import (
     ArtifactInspection,
@@ -145,6 +152,10 @@ class AlloyDbSafeChangeConfig:
     restore_bound_seconds: float = 900.0
     instance_bound_seconds: float = 900.0
     delete_bound_seconds: float = 900.0
+    #: How long cleanup waits for a restore request a stopped lane left on its way before it reads
+    #: the copy's name: one write's own timeout (`gcp_api.WRITE_TIMEOUT_SECONDS`). A request still
+    #: unanswered then keeps cleanup pending, and the next attempt waits again.
+    request_settle_seconds: float = WRITE_TIMEOUT_SECONDS
     #: Round 3 asks for its fixed point again this often, for this long, while AlloyDB cannot
     #: serve it yet (its WAL for the point still on its way).
     restore_retry_seconds: float = 20.0
@@ -236,6 +247,9 @@ class AlloyDbSafeChangeAdapter:
         #: read at preflight.
         self._source_network: Mapping[str, Any] | None = None
         self._source_primary: Mapping[str, Any] | None = None
+        #: Restore requests a stopped lane left on their way, each still in its thread, until
+        #: Google answers them (`_send_restore`).
+        self._restores_in_flight: set[asyncio.Future[Any]] = set()
 
     # Calls ----------------------------------------------------------------------------------------
 
@@ -397,6 +411,33 @@ class AlloyDbSafeChangeAdapter:
 
     async def inspect_artifact(self, plan: SafeChangePlan) -> ArtifactInspection | None:
         self._assert_plan(plan)
+        # The copy reads absent only once no restore request into it is still on its way.
+        await self._settle_restores()
+        return await self._read_copy(plan)
+
+    async def _settle_restores(self) -> None:
+        """Wait for the restore requests stopped lanes left on their way, within
+        `request_settle_seconds`.
+
+        Once a request has answered, a copy Google accepted stands under the copy's name, where the
+        read that follows finds it and cleanup deletes it. A request still unanswered at the bound
+        has an outcome nobody knows yet, so the copy's absence is unproven: cleanup is refused and
+        stays pending, and its next attempt waits again.
+        """
+
+        in_flight = [request for request in self._restores_in_flight if not request.done()]
+        if not in_flight:
+            return
+        _answered, unanswered = await asyncio.wait(
+            in_flight, timeout=self.config.request_settle_seconds)
+        if unanswered:
+            raise SafeChangeControlPlaneError(
+                f"{_LABEL} restore request sent before the lane stopped has not answered within "
+                f"{self.config.request_settle_seconds:.0f} s; cleanup cannot report the copy gone")
+
+    async def _read_copy(self, plan: SafeChangePlan) -> ArtifactInspection | None:
+        """The copy as AlloyDB has it now, by its name: `inspect_artifact` without the wait."""
+
         cluster = await self._call(self._api.get_cluster, self.config.region, plan.artifact_id)
         if cluster is None:
             return None
@@ -505,10 +546,7 @@ class AlloyDbSafeChangeAdapter:
         while True:
             asked = point if point is not None else self._now() - timedelta(seconds=lag)
             try:
-                operation = await asyncio.to_thread(
-                    self._api.restore_cluster, self.config.region, plan.artifact_id,
-                    source_cluster=self.config.source_cluster, point_in_time=asked,
-                    cluster_body=cluster_body)
+                operation = await self._send_restore(plan, asked, cluster_body)
             except GcpError as exc:
                 # A point AlloyDB refuses before it starts the operation comes back here with the
                 # same codes as one it refuses inside it.
@@ -572,6 +610,47 @@ class AlloyDbSafeChangeAdapter:
             raise SafeChangeControlPlaneError(
                 f"{_LABEL} restore is not a ready copy (state {artifact.state or 'unknown'})")
         return artifact
+
+    async def _send_restore(self, plan: SafeChangePlan, asked: datetime,
+                            cluster_body: Mapping[str, Any]) -> Any:
+        """One restore request, sent from a worker thread by the same `asyncio.to_thread` await.
+
+        Cancelling the lane (a towel, or its bound) cannot stop a request whose thread has begun,
+        and Google may accept it after cleanup's first read of the copy's name. So a request the
+        lane stops waiting for is kept in `_restores_in_flight` until it answers, and cleanup reads
+        the copy only after that (`_settle_restores`). A request whose thread had not begun is
+        never sent.
+        """
+
+        sent: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+        def send() -> Any:
+            if not sent.set_running_or_notify_cancel():
+                return None  # the lane stopped before this thread began: nothing is sent
+            try:
+                operation = self._api.restore_cluster(
+                    self.config.region, plan.artifact_id,
+                    source_cluster=self.config.source_cluster, point_in_time=asked,
+                    cluster_body=cluster_body)
+            except BaseException as exc:
+                sent.set_exception(exc)
+                raise
+            sent.set_result(operation)
+            return operation
+
+        try:
+            return await asyncio.to_thread(send)
+        except asyncio.CancelledError:
+            if not sent.cancel():
+                in_flight = asyncio.wrap_future(sent)
+                self._restores_in_flight.add(in_flight)
+                in_flight.add_done_callback(self._restore_answered)
+            raise
+
+    def _restore_answered(self, in_flight: asyncio.Future[Any]) -> None:
+        self._restores_in_flight.discard(in_flight)
+        if not in_flight.cancelled():
+            in_flight.exception()  # read here: the stopped lane is not there to read a refusal
 
     # Connections ----------------------------------------------------------------------------------
 
@@ -671,7 +750,9 @@ class AlloyDbSafeChangeAdapter:
     async def abandon_isolated(self, plan: SafeChangePlan) -> None:
         """Issue the delete of a cancelled lane's copy and return at once."""
 
-        current = await self.inspect_artifact(plan)
+        self._assert_plan(plan)
+        # Without waiting for a restore request still on its way: cleanup waits for that one.
+        current = await self._read_copy(plan)
         if current is None or not current.owner or current.run_id != plan.scope.run_id:
             return
         if current.state in _BEING_DELETED:

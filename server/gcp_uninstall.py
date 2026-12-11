@@ -6,7 +6,8 @@ its dependencies allow, then proof that none of it is left (ALL GONE).
 never by a pattern a stranger's could match:
 
 1. **The App**, if this installation provably made it: it is the one thing that could start a bout
-   and restore a new copy while the rest is being removed.
+   and restore a new copy while the rest is being removed. Only the Databricks CLI's word that it
+   isn't there is its absence: a read of it that fails any other way stops the removal there.
 2. **The per-bout leftovers:** Rounds 2 and 3's copies (``adsc-<run>-alloydb`` and
    ``adrc-<run>-alloydb``, the shared deterministic ids the adapters restore into) and a restore
    proof the installer never got to delete (``<cluster>-proof``), deleted and waited for first,
@@ -31,7 +32,9 @@ never by a pattern a stranger's could match:
 6. **The rest of Databricks:** the seven Lakebase projects, the catalog, the external locations
    and both credentials, the secret scope.
 7. **ALL GONE:** nothing in the project carries the run ID or one of the installation's sealed
-   names, no IAM binding names its service accounts, and no Databricks object named for it survives.
+   names, no backup of one of its clusters is left (AlloyDB's own list, read again by the rule of
+   step 5: a continuous backup carries no label for the search to find), no IAM binding names its
+   service accounts, and no Databricks object named for it survives.
    Cloud Asset's index lags a delete by minutes, so whatever only the index still lists is read
    directly before it counts, and the whole count is taken again for up to five minutes. Only then
    is the generation archived, never deleted: its record outlives it.
@@ -237,18 +240,43 @@ def standing_after_destroy(
     api: GcpClient,
     scope: InventoryScope,
     *,
+    backups: Callable[[], Iterable[Mapping[str, Any]]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> list[Standing]:
     """What still stands of the run (`still_standing` over the inventory), read again until
-    nothing does or the settle bound passes."""
+    nothing does or the settle bound passes.
+
+    `backups` reads the run's AlloyDB backups by the rule they were deleted by (`backups_of`), on
+    every pass. The inventory's search finds a backup by the run's label alone, and AlloyDB's
+    continuous backups carry none (`run_backups`), so one whose delete failed would be found by
+    nothing else. A read of them that fails raises, as the inventory's own reads do.
+    """
 
     deadline = clock() + ALL_GONE_SETTLE_SECONDS
     while True:
         standing = still_standing(api, inventory(api, scope))
+        if backups is not None:
+            standing = _with_backups(standing, backups(), scope.run_id)
         if not standing or clock() >= deadline:
             return standing
         sleep(ALL_GONE_POLL_SECONDS)
+
+
+def _with_backups(
+    standing: Iterable[Standing], backups: Iterable[Mapping[str, Any]], run_id: str,
+) -> list[Standing]:
+    """`standing`, and each of the run's `backups` not already among it. AlloyDB's own list is a
+    direct read, so what it answers counts as it is (`still_standing`)."""
+
+    found = {(item.type, item.name): item for item in standing}
+    for backup in backups:
+        full_name = str(backup.get("name") or "")
+        name = _short(full_name)
+        if name:
+            reason = "run label" if _labels(backup).get(RUN_LABEL) == run_id else "cluster name"
+            found.setdefault((BACKUP_TYPE, name), Standing(name, BACKUP_TYPE, reason, full_name))
+    return list(found.values())
 
 
 def restore_proofs(manifest: DemoManifest) -> frozenset[str]:
@@ -563,7 +591,8 @@ def delete_backups(
     each delete waited out before the next of that cluster is sent, while the clusters' chains go
     side by side. A backup already gone (404 on its delete, or on a read after one that did not
     finish) is gone. One Google keeps is named in a WARN line and the rest still go: ALL GONE then
-    counts each labeled one that stands.
+    lists the run's backups again by the same rule, and counts each one that stands
+    (`standing_after_destroy`).
     """
 
     gcp = manifest.gcp
@@ -615,6 +644,17 @@ def _tail(result: subprocess.CompletedProcess[str], lines: int = 12) -> str:
     return "\n".join(text[-lines:])
 
 
+#: What the SDK and the Databricks CLI say, in any of their words, about an object that isn't
+#: there (`scripts/release_bar/gcp_gone.py` reads the CLI's answers by the same words).
+_ABSENT_MARKERS = ("notfound", "not found", "does not exist", "doesn't exist",
+                   "resourcedoesnotexist", "resource_does_not_exist")
+
+
+def _says_absent(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _ABSENT_MARKERS)
+
+
 def _absent(error: BaseException) -> bool:
     """Any of the SDK's NotFound family, whatever it says (the Azure uninstall's reading)."""
 
@@ -622,10 +662,7 @@ def _absent(error: BaseException) -> bool:
 
     if isinstance(error, NotFound):
         return True
-    text = f"{type(error).__name__} {error}".lower()
-    return any(marker in text for marker in ("notfound", "not found", "does not exist",
-                                              "doesn't exist", "resourcedoesnotexist",
-                                              "resource_does_not_exist"))
+    return _says_absent(f"{type(error).__name__} {error}")
 
 
 def _get_or_none(read: Callable[[], Any]) -> Any:
@@ -635,6 +672,21 @@ def _get_or_none(read: Callable[[], Any]) -> Any:
         if _absent(error):
             return None
         raise
+
+
+def _live_app(profile: str, name: str) -> dict[str, Any] | None:
+    """The Databricks App `name` as `databricks apps get` answers, or None when the CLI says it
+    isn't there, in `_absent`'s words. A read that fails any other way (a refusal, a network that
+    didn't answer, a login that ran out) says nothing about the App, which may still stand and
+    bill, so it stops the removal. It is read before anything is removed."""
+
+    live = _databricks(profile, "apps", "get", name)
+    if live.returncode == 0:
+        return json.loads(live.stdout)
+    if _says_absent(f"{live.stdout or ''}\n{live.stderr or ''}"):
+        return None
+    raise GcpSetupError(f"could not read the Databricks App {name}, so it may still stand; "
+                        f"nothing was removed: {_tail(live, 3)}")
 
 
 def _project_standing(manifest: DemoManifest, round_number: int) -> bool:
@@ -1043,7 +1095,8 @@ class GcpUninstall:
 
         A record that says only that a create was pending names an App that may stand anyway: its
         create can fail after making it. Such an App is removed only on the same proof that adopts
-        it (`gcp_lifecycle.app_made_by_installation`, the installer's).
+        it (`gcp_lifecycle.app_made_by_installation`, the installer's), and is called absent only
+        on the CLI's word that it isn't there (`_live_app`).
         """
 
         path = self.generation.app_record
@@ -1058,10 +1111,9 @@ class GcpUninstall:
                   "proof of this installation's making is available; it is left alone",
                   flush=True)
             return None
-        live = _databricks(self.inputs.databricks_profile, "apps", "get", str(record["name"]))
-        if live.returncode != 0:
+        app = _live_app(self.inputs.databricks_profile, str(record["name"]))
+        if app is None:
             return None
-        app = json.loads(live.stdout)
         client_id = str(app.get("service_principal_client_id") or "")
         if not client_id or not proof(app, manifest):
             return None
@@ -1197,8 +1249,9 @@ class GcpUninstall:
             workspace.secrets.delete_scope(scope_name)
         report.removed.append(f"secret scope {scope_name}")
         # 7. ALL GONE asks again, by name, for everything it removed, not only for what Google
-        # labels: a Lakebase project left standing still bills.
-        standing = standing_after_destroy(api, scope)
+        # labels: a Lakebase project left standing still bills, and so does a backup whose delete
+        # failed, which only AlloyDB's own list finds when it carries no label (`run_backups`).
+        standing = standing_after_destroy(api, scope, backups=lambda: run_backups(api, manifest))
         report.survivors = [
             *(f"GCP {item.type} {item.name}" for item in standing),
             *(label for label, read in present if _get_or_none(read) is not None),
@@ -1221,7 +1274,8 @@ class GcpUninstall:
         What such a run can have left goes in the sealed path's order: whatever Terraform's state
         holds, then the backups of the clusters the record and the state name (none unless a
         cluster stood until its first backup), then the two Unity Catalog credentials made for the
-        run; then ALL GONE over `unsealed_scope` and every Databricks name the run ID derives.
+        run; then ALL GONE over `unsealed_scope`, those clusters' backups and every Databricks name
+        the run ID derives.
         Nothing else of an installation is made before its manifest, so a later stage's object
         beside no manifest (a Lakebase project, the catalog, an external location, the secret
         scope, the App's record or the restore proof's) means the manifest was lost, not left
@@ -1283,8 +1337,10 @@ class GcpUninstall:
             report.removed.append(f"AlloyDB backup {backup}")
         # 3. The two Unity Catalog credentials, made for the run before its apply.
         report.removed.extend(self._remove_credentials(workspace, names))
-        # 4. ALL GONE asks again for everything the run's names reach, in Google and Databricks.
-        standing = standing_after_destroy(api, scope)
+        # 4. ALL GONE asks again for everything the run's names reach, in Google and Databricks,
+        # the backups of its clusters among them, by the rule step 2 deleted them by.
+        standing = standing_after_destroy(api, scope, backups=lambda: backups_of(
+            api, record.region, record.run_id, clusters))
         report.survivors = [
             *(f"GCP {item.type} {item.name}" for item in standing),
             *(label for label, read in (*credentials, *later) if _get_or_none(read) is not None),
@@ -1413,10 +1469,14 @@ class GcpUninstall:
     @staticmethod
     def _remove_app(workspace: Any, profile: str, name: str, client_id: str, *,
                     manifest: DemoManifest) -> None:
-        live = _databricks(profile, "apps", "get", name)
-        if live.returncode != 0:
+        """Delete the App this installation made, once a read shows it is still that one. It is
+        gone already only on the CLI's word that it isn't there (`_live_app`): a read that fails
+        any other way stops the removal before anything the App could use goes."""
+
+        live = _live_app(profile, name)
+        if live is None:
             return
-        if json.loads(live.stdout).get("service_principal_client_id") != client_id:
+        if live.get("service_principal_client_id") != client_id:
             raise GcpSetupError(f"the Databricks App {name} isn't the one this installation made: "
                                 "it is left alone")
         print(f"DELETE Databricks App {name}", flush=True)

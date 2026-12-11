@@ -36,8 +36,9 @@ restorable point until its first automated backup has run (FINDINGS 20).
 and their roles, the secrets, Round 5's control topics and Rounds 2 and 3's clusters, and the
 manifest is sealed from it. After Lakebase's projects, the seeds and the wait for scale zero come
 Unity Catalog's objects, the App, Round 4's synced table on its external source and Round 6's
-change feed. `infra/gcp` is applied again whenever its own files changed since the last apply
-(their digest is kept beside the state, `infra_applied`). The second apply, while any AlloyDB lane
+change feed. `infra/gcp` is applied again whenever its own files or its variables changed since
+the last apply that finished (their digest is kept beside the state, `infra_applied`), so an apply
+that failed or was cut off is made again on the next run. The second apply, while any AlloyDB lane
 is unsealed and only when its variables moved, adds the r4, r5 and r6 clusters, the two Round 5
 runners and Datastream's addresses on r6's instance. Then `gcp_lanes_setup.install_lanes` builds
 Round 4's Spark lane and Round 6's Datastream lane, proves each once cold and seals it, and
@@ -50,9 +51,9 @@ Lakebase alone, saying so, and Round 5 is not executable.
 variables, the first provision's identity (read again only while no manifest exists, so a run that
 stopped before Terraform finished resumes with the same names), the `postgres` password (readable
 by this user alone; it reaches AlloyDB and Secret Manager through Terraform's write-only variables
-and is never in state), the App's record, the digest of `infra/gcp`'s files at the last apply and
-the restore proof's record. `./antidemo gcp-cleanup` acts on exactly the installation this
-directory describes.
+and is never in state), the App's record, the digest of `infra/gcp`'s files and variables at the
+last apply that finished, and the restore proof's record. `./antidemo gcp-cleanup` acts on exactly
+the installation this directory describes.
 """
 
 from __future__ import annotations
@@ -207,7 +208,8 @@ class Generation:
 
     @property
     def infra_digest(self) -> Path:
-        """The digest of `infra/gcp`'s files at the last apply (`infra_applied`)."""
+        """The digest of `infra/gcp`'s files and variables at the last apply that finished
+        (`infra_applied`)."""
 
         return self.root / "infra-digest"
 
@@ -495,21 +497,40 @@ def infra_digest(root: Path = TERRAFORM_ROOT) -> str:
     return digest.hexdigest()
 
 
+def apply_inputs_digest(generation: Generation, root: Path = TERRAFORM_ROOT) -> str:
+    """A digest of what an apply of `infra/gcp` is given: its files (`infra_digest`) and the
+    generation's variables file, byte for byte. The password is not in it: it is the write-only
+    `TF_VAR_alloydb_password`, made once and kept. The lanes' variables are merged into the file
+    before their apply runs, so a run that stopped inside that apply leaves them merged, and only
+    this digest, recorded once an apply has finished, says that apply is still owed."""
+
+    digest = hashlib.sha256(infra_digest(root).encode("utf-8"))
+    digest.update(b"\0")
+    if generation.tfvars.exists():
+        digest.update(generation.tfvars.read_bytes())
+    return digest.hexdigest()
+
+
 def infra_applied(generation: Generation, root: Path = TERRAFORM_ROOT) -> bool:
-    """True when the generation records an apply of exactly these `infra/gcp` files."""
+    """True when the generation records a finished apply of exactly these `infra/gcp` files and
+    these variables."""
 
     path = generation.infra_digest
-    return path.exists() and path.read_text(encoding="utf-8").strip() == infra_digest(root)
+    return (path.exists()
+            and path.read_text(encoding="utf-8").strip() == apply_inputs_digest(generation, root))
 
 
 def record_infra_applied(generation: Generation, root: Path = TERRAFORM_ROOT) -> None:
-    _private(generation.infra_digest, infra_digest(root) + "\n")
+    """Record what the apply that just finished was given; called only after it finished."""
+
+    _private(generation.infra_digest, apply_inputs_digest(generation, root) + "\n")
 
 
 def merge_terraform_vars(path: Path, wanted: Mapping[str, Any]) -> bool:
     """Merge `wanted` into the generation's tfvars. True when a value changed, so the caller
-    applies; False when every wanted value is already there, so the standing apply holds. The
-    file is rewritten only on a change, readable by this user alone, as it was written."""
+    applies; False when every wanted value is already there. Whether an apply of them finished is
+    `infra_applied`'s to say: a run that stopped inside that apply left them merged. The file is
+    rewritten only on a change, readable by this user alone, as it was written."""
 
     variables = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     if all(variables.get(name) == value for name, value in wanted.items()):
@@ -1627,10 +1648,14 @@ class GcpSetup:
         from . import gcp_lanes_setup, gcp_round5_runner, gcp_round5_setup
 
         # A change to infra/gcp's own files (an IAM role, a flag) is applied on the next run, once,
-        # even when no variable moved: the files' digest is recorded beside the state after each
-        # apply. The first install (2026-11-10) needed this for the App's Pub/Sub editor roles.
+        # even when no variable moved: a digest of the files and the variables is recorded beside
+        # the state after each apply that finished. The first install (2026-11-10) needed this for
+        # the App's Pub/Sub editor roles. The variables are in it because the lanes' are merged
+        # below before their apply runs: one that failed or was cut off leaves them merged, so
+        # the merge changes nothing on the next run, and this applies them instead.
         if not infra_applied(self.generation):
-            print("APPLY infra/gcp: its files changed since the last apply", flush=True)
+            print("APPLY infra/gcp: its files or its variables changed since the last apply that "
+                  "finished", flush=True)
             terraform = Terraform(self.generation, self.inputs)
             terraform.apply()
             outputs = terraform.outputs()
@@ -1688,6 +1713,7 @@ __all__ = [
     "TERRAFORM_ROOT",
     "Terraform",
     "app_made_by_installation",
+    "apply_inputs_digest",
     "backup_start_hour",
     "default_zone",
     "ensure_app",
