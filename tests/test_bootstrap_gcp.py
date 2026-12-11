@@ -26,7 +26,8 @@ ENV = (
 )
 
 
-def run(tmp_path: Path, env_text: str, *, ambient: dict[str, str] | None = None):
+def run(tmp_path: Path, env_text: str, *, ambient: dict[str, str] | None = None,
+        system_dirs: tuple[str, ...] = SYSTEM_PATH_DIRS):
     tree, bin_dir = tmp_path / "tree", tmp_path / "bin"
     (tree / ".venv" / "bin").mkdir(parents=True)
     bin_dir.mkdir()
@@ -49,7 +50,12 @@ def run(tmp_path: Path, env_text: str, *, ambient: dict[str, str] | None = None)
             continue
         shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         shim.chmod(0o755)
-    path = f"{bin_dir}:{_sanitised_system_path(tmp_path, SYSTEM_PATH_DIRS)}"
+    system = _sanitised_system_path(tmp_path, system_dirs)
+    # The machine's own directories may hold the AWS or Azure CLI (GitHub's ubuntu image ships
+    # `az` in /usr/bin), and these runs prove a GCP workspace needs neither, so neither is mirrored.
+    for absent in ("aws", "az"):
+        (system / absent).unlink(missing_ok=True)
+    path = f"{bin_dir}:{system}"
     assert shutil.which("aws", path=path) is None, "aws must be absent for these runs"
     assert shutil.which("az", path=path) is None, "az must be absent for these runs"
     (tmp_path / "env").write_text(env_text, encoding="utf-8")
@@ -80,6 +86,23 @@ def test_a_gcp_workspace_is_handed_to_the_gcp_installer_with_no_aws_or_azure_too
     assert "GCP_PROJECT=example-project" in handed
     assert "GCP_POLICY_LABELS=team=demo" in handed
     assert "DATABRICKS_WAREHOUSE_ID=0123456789abcdef" in handed
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not on PATH")
+def test_a_machine_that_has_the_aws_and_azure_clis_runs_without_them(tmp_path):
+    """GitHub's ubuntu image ships `az` in /usr/bin, and a laptop may have both: the runs above
+    must not find either, whatever the machine holds."""
+
+    clis = tmp_path / "machine-bin"
+    clis.mkdir()
+    for cli in ("aws", "az"):
+        (clis / cli).write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (clis / cli).chmod(0o755)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    result, calls, _ = run(run_dir, ENV, system_dirs=(str(clis), *SYSTEM_PATH_DIRS))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == ["gcp-setup"]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not on PATH")

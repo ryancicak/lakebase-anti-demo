@@ -434,6 +434,8 @@ class World:
         self.history: dict[str, tuple[LiveOrder, int]] = {}
         self.stream_state = "PAUSED"
         self.stream_events: list[str] = []
+        # The tick the stream last paused at: its slot holds every order committed after it.
+        self.paused_at = 0
 
 
 class FakeOrders:
@@ -480,15 +482,19 @@ class FakeHistory:
 class FakeStream:
     """`StreamControl`'s verbs: resume is one call that returns at once; pause waits."""
 
-    def __init__(self, world: World, *, fails: bool = False) -> None:
+    def __init__(self, world: World, *, fails: bool = False, resume_delay: float = 0.0) -> None:
         self.world = world
         self.stream = "r6-stream"
         self.fails = fails
+        # How long the bell's resume call takes in its thread before the batch is submitted.
+        self.resume_delay = resume_delay
 
     def state(self) -> str | None:
         return "FAILED" if self.fails else self.world.stream_state
 
     def resume(self) -> dict[str, Any]:
+        if self.resume_delay:
+            time.sleep(self.resume_delay)
         self.world.stream_events.append("resume")
         self.world.stream_state = "RUNNING"
         return {"name": "op"}
@@ -497,6 +503,7 @@ class FakeStream:
         if self.world.stream_state in ("RUNNING", "STARTING"):
             self.world.stream_events.append("pause")
             self.world.stream_state = "PAUSED"
+            self.world.paused_at = self.world.clock
         return self.world.stream_state
 
 
@@ -514,8 +521,12 @@ class FakeMergeJob:
         self.parks = 0
 
     def start(self, batch: str, body: dict[str, Any]) -> str:
+        # What the batch will land is what the stream's slot holds: every order committed since
+        # the stream last paused, whether the bell's thread got here before or after the
+        # checkouts committed.
         self.runs.append({"id": batch, "body": body, "at": time.monotonic(),
-                          "tick": self.world.clock, "cancelled": False, "done": False})
+                          "tick": self.world.paused_at, "clock_at_start": self.world.clock,
+                          "cancelled": False, "done": False})
         return batch
 
     def _state(self, run: dict[str, Any]) -> str:
@@ -525,10 +536,10 @@ class FakeMergeJob:
             return "RUNNING"
         if (self.ends == "SUCCEEDED" and not run["done"] and self.delivers
                 and self.world.stream_state == "RUNNING"):
-            # The slot held everything committed since the pause, whichever of the bell's two
-            # calls (the resume, the commit) the loop ran first.
+            # The slot held everything committed since the pause, whichever of the bell's calls
+            # (the resume and the batch in their thread, the commits on the loop) ran first.
             for order_id, (order, at) in self.world.source.items():
-                if at >= run["tick"]:
+                if at > run["tick"]:
                     self.world.history[order_id] = (order, at)
             run["done"] = True
         return self.ends
@@ -565,7 +576,8 @@ def gcp_lane(**options: Any) -> tuple[Round6DatastreamLane, World, FakeMergeJob]
     world = World()
     job = FakeMergeJob(world, **{key: value for key, value in options.items()
                                  if key in ("delay", "ends", "delivers")})
-    stream = FakeStream(world, fails=bool(options.get("stream_fails")))
+    stream = FakeStream(world, fails=bool(options.get("stream_fails")),
+                        resume_delay=float(options.get("resume_delay", 0.0)))
     bodies: list[tuple[datetime, str]] = []
 
     def merge_batch(since: datetime, batch: str) -> dict[str, Any]:
@@ -619,6 +631,21 @@ def test_a_bout_resumes_the_stream_submits_one_merge_batch_and_verifies() -> Non
     assert outcome.evidence["stream_started_at"] == since.isoformat()
     assert outcome.evidence["spark_applied_at"] == "2026-11-10T03:03:00Z"
     assert outcome.evidence["stream_state"] == "RUNNING"
+    assert result.resolution.verdict is Verdict.WIN and result.resolution.winner == LAKEBASE_LANE
+
+
+def test_the_order_lands_when_the_bells_thread_submits_the_batch_after_both_checkouts() -> None:
+    """The bell resumes the stream and submits the batch in a worker thread while the loop commits
+    the checkout and the guardrail's order; on GitHub's runner the thread got there after both.
+    The stream's slot holds everything committed since it paused, so the order lands anyway."""
+
+    lane, world, job = gcp_lane(delay=0.05, resume_delay=0.2)
+    result = bout(engine(FakeLane(LAKEBASE_LANE, "Lakebase"), lane))
+
+    # Both checkouts (the bout's and the guardrail's) committed before the batch was submitted.
+    assert job.runs[0]["clock_at_start"] == 2 and job.runs[0]["tick"] == 0
+    outcome = result.outcomes[COMPETITOR_LANE]
+    assert outcome.verified, outcome
     assert result.resolution.verdict is Verdict.WIN and result.resolution.winner == LAKEBASE_LANE
 
 
