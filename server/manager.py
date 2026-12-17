@@ -4636,10 +4636,9 @@ class RunManager:
                 # The precommit AND bell acceptance share one compensation scope: a
                 # failure of either (refused precommit, or a bell CAS that loses the
                 # claim/broker epoch) rings nothing and hands the claim to the
-                # coordinator's durable CLEANING below.  This is safe because
-                # Lakebase is only actually released later, by ``bind_bell`` ->
-                # ``allow_release``, which runs OUTSIDE this block after the durable
-                # commit: on every path handled here, no lane has launched.  A bell
+                # coordinator's durable CLEANING below. The last step, bind_bell,
+                # checks the local wake again after the commit, immediately before
+                # allowing RELEASE. On a refusal neither lane has launched. A bell
                 # refused after its precommit leaves a CREATE_INTENT under a NULL
                 # bell, which the no-bell cleanup reconstructs from the journal.
                 # Idempotent for a duplicate /run.
@@ -4707,6 +4706,20 @@ class RunManager:
                         )
                         bell_stage = "after_commit"
                         self._round5_warm_coordinator.require_dispatchable(claim)
+                    # Record the committed bell before binding it. A wake lost during
+                    # the transaction must trigger post-bell cleanup without a RELEASE.
+                    record.round5_bell_context = context
+                    running_slot = getattr(self._round5_warm_coordinator, "last_slot", None)
+                    if (
+                        running_slot is not None
+                        and getattr(running_slot, "claim", None) is not None
+                        and running_slot.claim.claim_id == claim.claim_id
+                        and getattr(running_slot, "bell_id", None) is not None
+                    ):
+                        record.round5_warm_slot = running_slot
+                    bind_bell = getattr(record.connection_spike_engine, "bind_bell", None)
+                    if callable(bind_bell):
+                        bind_bell(context)
                 except Exception as exc:
                     if isinstance(exc, WarmBellMarginError):
                         logger.warning(
@@ -4808,31 +4821,6 @@ class RunManager:
                     raise InvalidStateError(
                         "Round 5 bell could not start; nothing was launched."
                     ) from exc
-                # The accept_bell transaction has COMMITTED, so record the
-                # durable post-bell truth (bell context + authoritative RUNNING slot)
-                # BEFORE bind_bell. If bind_bell -- or any later step -- raises, a
-                # subsequent cleanup still classifies as post-bell and runs the
-                # mandatory post-setup teardown instead of misreading a stale CLAIMED
-                # slot as pre-bell. (Cleanup also has a durable-store fallback, see
-                # _refresh_round5_slot_from_durable.)
-                record.round5_bell_context = context
-                running_slot = getattr(
-                    self._round5_warm_coordinator, "last_slot", None
-                )
-                if (
-                    running_slot is not None
-                    and getattr(running_slot, "claim", None) is not None
-                    and running_slot.claim.claim_id == claim.claim_id
-                    and getattr(running_slot, "bell_id", None) is not None
-                ):
-                    record.round5_warm_slot = running_slot
-                bind_bell = getattr(
-                    record.connection_spike_engine,
-                    "bind_bell",
-                    None,
-                )
-                if callable(bind_bell):
-                    bind_bell(context)
                 record.snapshot.state = SessionState.RUNNING
                 record.snapshot.run_started_at = context.bell_at_utc
                 record.run_started_monotonic_ns = context.t0_monotonic_ns
@@ -6550,18 +6538,6 @@ class RunManager:
             )
             if callable(setter) and claim is not None:
                 setter(claim.claim_id, expires_at)
-            # Hand the claimed engine (now holding the ARM-staged resident
-            # bindings) to the coordinator/provider so the provider -- the sole
-            # cleanup janitor -- can cancel those residents itself. The manager does
-            # no external cleanup mutation of its own when a coordinator is present.
-            adopt = (
-                getattr(coordinator, "adopt_claimed_engine", None)
-                if coordinator is not None
-                else None
-            )
-            engine = record.connection_spike_engine
-            if callable(adopt) and claim is not None and engine is not None:
-                adopt(claim.claim_id, engine)
         # The one success exit, and the last line of it deliberately. An arm that
         # got here made the round's calls and Databricks did not refuse them,
         # which is the only evidence more recent and more authoritative than a
@@ -6604,6 +6580,8 @@ class RunManager:
                 or record.armed_release_pending
             ):
                 return False
+            if record.snapshot.round.id == RoundId.SURVIVE_CONNECTION_SPIKE:
+                self._check_round5_arm(record, armed_expires_at)
             # Scheduling and publication are serialized with no-bell cancellation.
             # Thus cancellation either suppresses both, or follows an already
             # visible armed event; it can never be followed by stale arm output.
@@ -8592,8 +8570,15 @@ class RunManager:
         record: SessionRecord,
         armed_at_monotonic: float,
     ) -> None:
+        wait = self._armed_ttl
+        if (
+            record.snapshot.round.id == RoundId.SURVIVE_CONNECTION_SPIKE
+            and record.snapshot.competitor.id == CompetitorId.ALLOYDB_POSTGRES
+            and record.snapshot.armed_expires_at is not None
+        ):
+            wait = min(wait, (record.snapshot.armed_expires_at - datetime.now(UTC)).total_seconds())
         try:
-            await asyncio.sleep(self._armed_ttl)
+            await asyncio.sleep(wait)
         except asyncio.CancelledError:
             return
         await self._abandon_armed_bout(record, armed_at_monotonic)
@@ -9541,6 +9526,20 @@ class RunManager:
         await self._release_bout(record)
         return True
 
+    @staticmethod
+    def _check_round5_arm(record: SessionRecord, expires_at: datetime) -> None:
+        """Recheck GCP's local hold and cutoff on both sides of the lease transitions."""
+
+        if record.snapshot.competitor.id != CompetitorId.ALLOYDB_POSTGRES:
+            return
+        if expires_at <= datetime.now(UTC):
+            raise InvalidStateError("Round 5 launch window expired; prepare the bout again")
+        check = getattr(record.connection_spike_engine, "require_arm_hold", None)
+        if callable(check):
+            if record.round5_lease is None:
+                raise InvalidStateError("The Round 5 artifact lease is unavailable")
+            check(record.snapshot.id, record.round5_lease.fencing_token)
+
     async def _arm_connection_spike(
         self,
         record: SessionRecord,
@@ -9550,6 +9549,8 @@ class RunManager:
         factory = self._connection_spike_factory
         capsule = record.round5_launch_capsule
         warm_slot = record.round5_warm_slot
+        claim = warm_slot.claim if warm_slot is not None else None
+        coordinator = self._round5_warm_coordinator
         if factory is None and capsule is None:
             await self._fail(record, "Round 5 live adapter is not configured.")
             return
@@ -9563,6 +9564,12 @@ class RunManager:
                 assert factory is not None
                 engine = factory(record.snapshot.competitor.id)
             record.connection_spike_engine = engine
+            # The owner can cancel as soon as ARMED is visible, even while the
+            # lease transitions are pending. Give the janitor this exact engine
+            # before it stages anything, not after both transitions return.
+            adopt = getattr(coordinator, "adopt_claimed_engine", None)
+            if claim is not None and callable(adopt):
+                adopt(claim.claim_id, engine)
             has_timed_setup = self._round_five_has_timed_setup(engine)
             # The only line Round 5's arm gives, so the arming screen names what it is waiting on.
             await record.event_log.publish(
@@ -9595,7 +9602,6 @@ class RunManager:
                         raise InvalidStateError(
                             "Round 5 automatic warm context is unavailable"
                         )
-                    claim = warm_slot.claim
                     bind_claim = getattr(engine, "bind_claim", None)
                     if claim is None or bind_claim is None:
                         raise InvalidStateError(
@@ -9624,10 +9630,19 @@ class RunManager:
             loop = asyncio.get_running_loop()
             async with record.lock:
                 armed_at = datetime.now(UTC)
+                expires_at = armed_at + timedelta(seconds=self._armed_ttl)
+                if (
+                    isinstance(capsule, Round5LaunchCapsule)
+                    and record.snapshot.competitor.id == CompetitorId.ALLOYDB_POSTGRES
+                ):
+                    # A claim during a slow refresh owns the old control context.
+                    # Rotating dispatch sessions cannot extend that context's life.
+                    expires_at = min(expires_at, capsule.bell_deadline())
+                self._check_round5_arm(record, expires_at)
                 record.connection_spike_arm = arm
                 record.snapshot.state = SessionState.ARMED
                 record.snapshot.armed_at = armed_at
-                record.snapshot.armed_expires_at = armed_at + timedelta(seconds=self._armed_ttl)
+                record.snapshot.armed_expires_at = expires_at
                 record.snapshot.updated_at = armed_at
                 record.armed_at_monotonic = loop.time()
                 record.snapshot.fairness = FairnessSnapshot(
@@ -9665,6 +9680,11 @@ class RunManager:
                     "session": snapshot.model_dump(mode="json"),
                 },
             )
+        except asyncio.CancelledError:
+            release = getattr(record.connection_spike_engine, "release_unrung_hold", None)
+            if callable(release):
+                await release()
+            raise
         except Exception as exc:
             if await self._arm_attempt_was_cancelled(record, arm_bout_id):
                 return
@@ -9674,24 +9694,8 @@ class RunManager:
                 exc,
                 round_number=5,
             )
-            coordinator = self._round5_warm_coordinator
-            warm_slot = record.round5_warm_slot
-            claim = warm_slot.claim if warm_slot is not None else None
-            engine = record.connection_spike_engine
             if coordinator is not None and claim is not None:
-                # Arm failed AFTER prepare staged the Lakebase resident but before
-                # (or during) _mark_bout_armed. The manager's coordinator-path
-                # cleanup is a no-op that must NOT be treated as external cleanup
-                # proof: doing so would release the leases and re-warm over the
-                # orphaned staged resident (warm_baseline_unexpected). Instead adopt
-                # the EXACT engine holding the staged resident (so the provider --
-                # the sole janitor -- cancels that resident), then drive durable
-                # CLEANING + convergence through the failure handoff. Leases are
-                # retained until convergence proves cleanup; nothing is released
-                # from the no-op here.
-                adopt = getattr(coordinator, "adopt_claimed_engine", None)
-                if callable(adopt) and engine is not None:
-                    adopt(claim.claim_id, engine)
+                # Only the coordinator can prove the adopted residents settled.
                 await self._finish_connection_spike_failure(
                     record,
                     message,
@@ -11763,7 +11767,20 @@ class RunManager:
             lane.activity = LaneActivity(phase="failed")
         self._advance_round5_revision_locked(record)
         try:
-            await self._transition_bout_to_cleanup(record, record.snapshot.state)
+            # An interrupted GCP wake can fail on either side of the armed
+            # transition. Fence cleanup from the exact unrung lease it held.
+            lease = record.lease
+            if (
+                record.snapshot.competitor.id == CompetitorId.ALLOYDB_POSTGRES
+                and self._round5_prebell_cleanup_required(record)
+                and lease is not None
+                and lease.phase in {"checking", "armed"}
+            ):
+                await self._transition_bout_to_cleanup(
+                    record, record.snapshot.state, expected_phase=lease.phase, expected_lease=lease
+                )
+            else:
+                await self._transition_bout_to_cleanup(record, record.snapshot.state)
         except InvalidStateError:
             logger.error(
                 "Round 5 failure reached terminal state before its cleanup phase "

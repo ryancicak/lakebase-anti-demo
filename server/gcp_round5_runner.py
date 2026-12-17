@@ -45,8 +45,9 @@ import tarfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+import zlib
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -104,6 +105,8 @@ def flat_key(*parts: str) -> str:
 #: The watcher's attestation: its boot and pid, and the digest of the Google files it loaded.
 WATCHER_READY_KEY = flat_key("watcher", "ready")
 WATCHER_GCP_KEY = flat_key("watcher", "gcp")
+# One small, ID-bound value per probe, mirrored in runner/gcp_io.py.
+GATE_REPLY_KEY = flat_key("gate", "reply")
 #: A reply's fields, each `flat_key(<request id>, field)`; the status is written last.
 REPLY_CHUNK, REPLY_COUNT, REPLY_ERROR, REPLY_STATUS = "o", "n", "err", "status"
 METADATA_KEYS = {
@@ -129,12 +132,10 @@ METADATA_OPERATION_BOUND_SECONDS = 120.0
 #: SSM's 120 s execution bound for one runner request, plus the channel's own round trip.
 RUNNER_REQUEST_BOUND_SECONDS = 300.0
 GATE_REQUEST_BOUND_SECONDS = 120.0
-REPLY_POLL_SECONDS = 2.0
-#: Google limits guest-attribute queries to "a maximum of 10 queries per minute per VM instance",
-#: and the 2 s poll reads faster than that. A read Compute still throttles (HTTP 429) once the
-#: client's own retries are spent is "not yet": the channel reads again after this long, within
-#: the same bound, rather than fail the request. The cadence stays 2 s otherwise (the gate's
-#: answer at the bell is inside the competitor's clock).
+#: Compute permits ten guest-attribute queries per minute per VM. All channels in this
+#: process share that cadence, including the warm's concurrent watcher checks. A throttle
+#: delays the next read, never the deadline. The gate's entire wait stays on the lane's clock.
+REPLY_POLL_SECONDS = 60.0 / 10
 THROTTLED_POLL_SECONDS = 10.0
 #: How long the install waits, once the startup script has answered, for the watcher it started
 #: to attest the Google files just installed (an attestation from before the reset names others).
@@ -162,8 +163,10 @@ FAILURE_TAIL_CHARS = 200
 FAILURE_QUOTE_CHARS = 600
 #: runner/gcp_io.py's reply chunks (REPLY_CHUNK_CHARS, REPLY_MAX_CHUNKS), which the startup script
 #: writes itself before the venv exists. Mirrored, as the key grammar is; the tests pin the two.
-REPLY_CHUNK_CHARS = 240
-REPLY_MAX_CHUNKS = 96
+REPLY_CHUNK_CHARS = 3840
+REPLY_MAX_CHUNKS = 6
+#: A boot-time failure may be published by the previous install's 240-character writer.
+LEGACY_REPLY_MAX_CHUNKS = 96
 
 _LANE_ID = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _VM_NAME = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
@@ -187,6 +190,10 @@ LANE_RUNNERS = {"lakebase": "runner-0", "competitor": "runner-1"}
 class RunnerInstallError(RuntimeError):
     """A runner's install, request or reply failed. The message names the VM and stage, and for an
     install that failed on the VM, what its failed step printed last (`failure_said`)."""
+
+
+class RunnerTimeoutError(RunnerInstallError):
+    """No timely answer. This is not evidence of a broken seal or a malformed reply."""
 
 
 def secret_identifier(region: str, name: str) -> str:
@@ -426,13 +433,20 @@ ERR=$(mktemp)
 STEP_OUT=$(mktemp)
 FAILED_STEP=
 stage=bootstrap
-md() { curl -sf -H 'Metadata-Flavor: Google' "$MD/instance/attributes/$1"; }
+md() {
+  curl -sf --retry 3 --retry-connrefused --max-time 10 --retry-max-time 20 \
+    -H 'Metadata-Flavor: Google' "$MD/instance/attributes/$1"
+}
 # One field of this install's answer: the key is one segment, <reply id>__<field> (a guest
-# attribute is exactly NAMESPACE/KEY; a key with a slash is refused with 400).
+# attribute is exactly NAMESPACE/KEY; a key with a slash is refused with 400). Retry transient
+# failures only. A failed chunk or count stops publication, not the cleanup of the temp files.
+ga_failed=0
 ga() {
-  curl -sf -X PUT -H 'Metadata-Flavor: Google' --data-binary "$2" \
+  [ "$ga_failed" -eq 0 ] || return 0
+  curl -sf --retry 6 --retry-connrefused --max-time 10 --retry-max-time 70 -X PUT \
+    -H 'Metadata-Flavor: Google' --data-binary "$2" \
     "$MD/instance/guest-attributes/@GUEST_NAMESPACE@/${REPLY_ID}@KEY_SEPARATOR@$1" \
-    >/dev/null 2>&1 || true
+    >/dev/null 2>&1 || ga_failed=1
 }
 # One apt-get command of the packages stage, given what is left of the stage's bound (and no more
 # than one command's bound) to run in and to wait on dpkg's lock. Its output goes to the install
@@ -472,7 +486,7 @@ publish() {
   if [ -x "$ROOT/venv/bin/python3.12" ] && [ -f "$ROOT/gcp_runner.py" ]; then
     "$ROOT/venv/bin/python3.12" -I "$ROOT/gcp_runner.py" --publish-reply \
       "$REPLY_ID" "$status" "$OUT" "$ERR" || {
-      ga @REPLY_ERROR@ "$(tail -c 200 "$ERR")"
+      if [ -s "$ERR" ]; then ga @REPLY_ERROR@ "$(tail -c 200 "$ERR")"; fi
       ga @REPLY_STATUS@ "publish_failed:$status"
     }
   else
@@ -492,6 +506,7 @@ publish() {
     ga @REPLY_STATUS@ "done:$status"
   fi
   rm -f "$OUT" "$ERR" "$STEP_OUT"
+  if [ "$ga_failed" -ne 0 ]; then echo "Guest attribute publication failed" >>"$LOG"; fi
 }
 trap publish EXIT
 exec >>"$OUT" 2>>"$ERR"
@@ -718,7 +733,7 @@ def _values(stdout: str) -> dict[str, str]:
 
 #: One request at a time per runner VM, across this whole process: a lock per (zone, VM), from the
 #: metadata write through the reply. The watcher takes one request at a time. A second write
-#: replaces the first before the watcher has read it, and the watcher clears every earlier answer
+#: replaces the first before the watcher has read it, and the watcher clears earlier answers
 #: when it takes a new request, so two requests in flight on one VM can lose one of them. The calls
 #: come from `asyncio.to_thread` workers and from more than one channel (each Round 5 engine makes
 #: its own), so the registry is the module's, guarded by its own lock.
@@ -729,6 +744,50 @@ _REQUEST_LOCKS_GUARD = threading.Lock()
 def _request_lock(zone: str, vm: str) -> threading.Lock:
     with _REQUEST_LOCKS_GUARD:
         return _REQUEST_LOCKS.setdefault((zone, vm), threading.Lock())
+
+
+def _check_gate_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError("Round 5 runner gate superseded")
+
+
+class _GuestReadExpired(Exception):
+    """Authentication or pacing used the remaining wait before the read could be sent."""
+
+
+class GuestReadBudget:
+    """The next permitted read of each VM, shared even across concurrent warm engines."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next: dict[tuple[str, str, str], float] = {}
+
+    def reserve(self, key: tuple[str, str, str], now: float, interval: float) -> float:
+        """Take the slot if due. Otherwise return how long to wait before trying again."""
+
+        with self._lock:
+            due = self._next.get(key, now)
+            if due > now:
+                return due - now
+            self._next[key] = now + interval
+            return 0.0
+
+    def defer(self, key: tuple[str, str, str], until: float) -> None:
+        with self._lock:
+            self._next[key] = max(self._next[key], until)
+
+
+_GUEST_READS = GuestReadBudget()
+
+
+def _wait_compute(api: GcpClient, vm: str, operation: Mapping[str, Any], *,
+                  stage: str, bound_seconds: float) -> None:
+    """A reply cannot prove that Compute accepted this metadata write or reset."""
+
+    outcome, _detail = api.wait_compute_operation(operation, bound_seconds=bound_seconds)
+    if outcome != "Succeeded":
+        failure = RunnerTimeoutError if outcome == "Timeout" else RunnerInstallError
+        raise failure(f"Round 5 runner {vm}'s {stage} operation: {outcome}")
 
 
 def _set_metadata_items(api: GcpClient, zone: str, vm: str, items: Mapping[str, str]) -> dict:
@@ -754,15 +813,15 @@ def _set_metadata_items(api: GcpClient, zone: str, vm: str, items: Mapping[str, 
 class RunnerChannel:
     """The Run Command stand-in: one request at a time per VM, bounded, answered or refused.
 
-    Its waits read the VM's guest attributes every `poll_seconds`; a read Compute throttles (HTTP
-    429) counts as "not yet" and the next one comes `THROTTLED_POLL_SECONDS` later, within the same
-    bound. The first throttled read on each VM is reported once (`report`, the log by default).
+    The channel alone retries guest reads. A throttle or network wait consumes the same bound
+    as an ordinary poll; no read gets a second budget inside the HTTP client.
     """
 
     def __init__(self, api: GcpClient, *, zone: str,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
                  poll_seconds: float = REPLY_POLL_SECONDS,
+                 read_budget: GuestReadBudget = _GUEST_READS,
                  report: Callable[[str], None] | None = None) -> None:
         if _ZONE.fullmatch(zone) is None:
             raise ValueError("not a zone")
@@ -770,7 +829,8 @@ class RunnerChannel:
         self._zone = zone
         self._sleep = sleep
         self._clock = clock
-        self._poll = poll_seconds
+        self._poll = max(REPLY_POLL_SECONDS, poll_seconds)
+        self._budget = read_budget
         self._report = report if report is not None else logger.warning
         self._throttled: set[str] = set()
 
@@ -779,26 +839,76 @@ class RunnerChannel:
         return self._zone
 
     def attributes(self, vm: str) -> dict[str, str]:
-        return self._api.guest_attributes(self._zone, vm, GUEST_NAMESPACE)
+        for values in self._reads(vm, bound_seconds=WATCHER_ATTESTATION_BOUND_SECONDS):
+            if values is not None:
+                return values
+        raise RunnerTimeoutError(f"Round 5 runner {vm}'s guest attributes did not answer")
 
-    def _polled(self, vm: str) -> dict[str, str] | None:
-        """One read in a wait: the attributes, or None while Compute throttles the read (429)."""
+    def _reads(self, vm: str, *, bound_seconds: float,
+               cancel_event: threading.Event | None = None) -> Iterator[dict[str, str] | None]:
+        """Paced snapshots until the deadline. None records a throttle for the timeout note."""
 
-        try:
-            return self.attributes(vm)
-        except GcpError as error:
-            if error.status != 429:
-                raise
-            if vm not in self._throttled:
-                self._throttled.add(vm)
-                self._report(
-                    f"Round 5 runner {vm}: Compute throttled a guest-attribute read (HTTP 429); "
-                    f"still waiting, reading again {THROTTLED_POLL_SECONDS:.0f} s after each "
-                    "throttled read")
-            return None
+        key = (self._api.project, self._zone, vm)
+        deadline = self._clock() + bound_seconds
+        reminted = False
 
-    def _pause(self, values: Mapping[str, str] | None) -> None:
-        self._sleep(THROTTLED_POLL_SECONDS if values is None else self._poll)
+        def before_send() -> float:
+            nonlocal admitted
+            while True:
+                _check_gate_cancelled(cancel_event)
+                now = self._clock()
+                if now >= deadline:
+                    raise _GuestReadExpired
+                delay = self._budget.reserve(key, now, self._poll)
+                if not delay:
+                    admitted = True
+                    return deadline - now
+                # Another channel may take the slot while we wait. Never hold the budget
+                # lock here. A cancelled gate must wake even during a long Retry-After.
+                pause = min(delay, deadline - now)
+                if cancel_event is not None and self._sleep is time.sleep:
+                    cancel_event.wait(pause)
+                else:
+                    self._sleep(pause)
+
+        while self._clock() < deadline:
+            _check_gate_cancelled(cancel_event)
+            admitted = False
+            try:
+                if isinstance(self._api, GcpClient):
+                    values = self._api.guest_attributes(self._zone, vm, GUEST_NAMESPACE,
+                                                        before_send=before_send)
+                else:
+                    # A direct reader has no token mint between this call and its send.
+                    values = self._api.guest_attributes(self._zone, vm, GUEST_NAMESPACE,
+                                                        timeout=before_send())
+            except _GuestReadExpired:
+                return
+            except GcpError as error:
+                if not admitted:  # credential source failed; no guest read to back off
+                    raise
+                if error.status == 401 and not reminted:
+                    reminted = True  # the client dropped the rejected token
+                    continue
+                if error.status not in (None, 408, 429, 500, 502, 503, 504):
+                    raise
+                delay = error.retry_after
+                if error.status in (429, 503):
+                    delay = max(delay, THROTTLED_POLL_SECONDS)
+                self._budget.defer(key, self._clock() + delay)
+                if error.status == 429:
+                    if vm not in self._throttled:
+                        self._throttled.add(vm)
+                        self._report(
+                            f"Round 5 runner {vm}: Compute throttled a guest-attribute read "
+                            "(HTTP 429); still waiting within the original deadline")
+                    yield None
+                continue
+            _check_gate_cancelled(cancel_event)
+            if self._clock() > deadline:
+                return
+            reminted = False
+            yield values
 
     def vm_running(self, vm: str) -> bool:
         instance = self._api.get_compute_instance(self._zone, vm)
@@ -816,70 +926,78 @@ class RunnerChannel:
         its boot and pid. A watcher yet to write, or an attestation left from before the reset
         that names other files, is waited out within `bound_seconds`."""
 
-        started = self._clock()
         ready, throttled = "", False
-        while True:
-            values = self._polled(vm)
+        for values in self._reads(vm, bound_seconds=bound_seconds):
             throttled = throttled or values is None
             if values is not None:
                 ready = values.get(WATCHER_READY_KEY) or ""
                 if ready and values.get(WATCHER_GCP_KEY) == gcp_sha256:
                     return ready
-            if self._clock() - started >= bound_seconds:
-                note = " (Compute throttled its guest-attribute reads)" if throttled else ""
-                if not ready:
-                    raise RunnerInstallError(f"Round 5 runner {vm}'s watcher did not attest{note}")
-                raise RunnerInstallError(
-                    f"Round 5 runner {vm}'s watcher attests other Google files than the local "
-                    f"ones{note}")
-            self._pause(values)
+        note = " (Compute throttled its guest-attribute reads)" if throttled else ""
+        if not ready:
+            raise RunnerTimeoutError(f"Round 5 runner {vm}'s watcher did not attest{note}")
+        raise RunnerInstallError(
+            f"Round 5 runner {vm}'s watcher attests other Google files than the local ones{note}")
 
-    def reply(self, vm: str, reply_id: str, *, bound_seconds: float) -> Reply:
+    def reply(self, vm: str, reply_id: str, *, bound_seconds: float,
+              cancel_event: threading.Event | None = None) -> Reply:
         """Wait for the reply named `reply_id` in the VM's guest attributes."""
 
         status_key = flat_key(reply_id, REPLY_STATUS)  # a bad ID is refused before any wait
-        started = self._clock()
+        gate = reply_id.startswith("gate-")
         throttled = False
-        while True:
-            values = self._polled(vm)
+        for values in self._reads(vm, bound_seconds=bound_seconds,
+                                  cancel_event=cancel_event if gate else None):
             throttled = throttled or values is None
-            if values is not None and values.get(status_key):
+            if values is not None and gate:
+                # The slot may still contain the previous probe's success. Only
+                # this request can prove the current gate. Old runners reply below.
+                request_id, separator, verdict = values.get(GATE_REPLY_KEY, "").partition(":")
+                if separator and request_id == reply_id:
+                    return Reply(request_id=reply_id, status=0, stdout=verdict, stderr="")
+            if values is not None and status_key in values:
                 return self._decode(vm, reply_id, values[status_key], values)
-            if self._clock() - started >= bound_seconds:
-                note = " (Compute throttled its guest-attribute reads)" if throttled else ""
-                raise RunnerInstallError(
-                    f"Round 5 runner {vm} gave no answer to {reply_id} within "
-                    f"{bound_seconds:.0f} s{note}")
-            self._pause(values)
+        note = " (Compute throttled its guest-attribute reads)" if throttled else ""
+        raise RunnerTimeoutError(
+            f"Round 5 runner {vm} gave no answer to {reply_id} within {bound_seconds:.0f} s{note}")
 
     @staticmethod
     def _decode(vm: str, reply_id: str, status: str, values: Mapping[str, str]) -> Reply:
         def decode_reply(chunks: list[str]) -> str:
             # runner/gcp_io.py's encoding: gzip, base64, cut into guest-attribute-sized chunks.
-            return gzip.decompress(base64.b64decode("".join(chunks))).decode("utf-8")
+            blob = "".join(chunks)
+            if not all(chunks) or len(blob) > REPLY_CHUNK_CHARS * REPLY_MAX_CHUNKS:
+                raise ValueError("bad reply size")
+            return gzip.decompress(base64.b64decode(blob, validate=True)).decode("utf-8")
 
         # The watcher leaves `err` unwritten when stderr is empty (runner/gcp_io.publish_reply).
         stderr = values.get(flat_key(reply_id, REPLY_ERROR), "")
         if status == "too_large":
             raise RunnerInstallError(
                 f"Round 5 runner {vm}'s answer is too large for guest attributes: {stderr}")
-        if not status.startswith("done:") or not status[5:].lstrip("-").isdigit():
+        if not re.fullmatch(r"done:-?[0-9]{1,3}", status):
             # The startup script's own fallback (`publish_failed:<status>`) names its stage.
             stages = re.findall(r"ANTI_DEMO_STAGE=([a-z_]{1,32})", stderr)
             stage = f" at stage {stages[-1]}" if stages else ""
             raise RunnerInstallError(
                 f"Round 5 runner {vm} answered {reply_id} with {status!r}{stage}")
         try:
-            count = int(values.get(flat_key(reply_id, REPLY_COUNT), "0") or 0)
+            count = int(values[flat_key(reply_id, REPLY_COUNT)])
+            # Only the shell's oversized failure report has no chunks. Missing fields,
+            # corrupt gzip (an OSError) and bad counts are protocol faults, not timeouts.
+            if not 0 <= count <= LEGACY_REPLY_MAX_CHUNKS or (
+                    count == 0 and (not reply_id.startswith("install-") or int(status[5:]) == 0)):
+                raise ValueError("bad reply count")
             chunks = [values[flat_key(reply_id, REPLY_CHUNK, str(index))]
                       for index in range(count)]
             stdout = decode_reply(chunks) if chunks else ""
-        except (KeyError, ValueError, OSError) as exc:
+        except (KeyError, ValueError, OSError, EOFError, zlib.error):
             raise RunnerInstallError(f"Round 5 runner {vm}'s answer to {reply_id} is "
-                                     "incomplete") from exc
+                                     "incomplete") from None
         return Reply(request_id=reply_id, status=int(status[5:]), stdout=stdout, stderr=stderr)
 
-    def request(self, vm: str, kind: str, payload: str, *, bound_seconds: float) -> Reply:
+    def request(self, vm: str, kind: str, payload: str, *, bound_seconds: float,
+                cancel_event: threading.Event | None = None) -> Reply:
         """One request to the VM's watcher, and its answer.
 
         One at a time per VM, by construction (`_REQUEST_LOCKS`): a request waits for the one in
@@ -887,20 +1005,34 @@ class RunnerChannel:
         once to the competitor's runner (the engine gathers the setup's database-only proof, which
         asks the pool's gate, with the lane's capacity preflight, a harness request), and either
         could cost the other its answer: replaced before the watcher read it, or cleared when the
-        watcher took the next one.
+        watcher took the next one. Only the ID-bound gate can be superseded. Once a metadata
+        write has started, finish its Compute operation under the lock even if the gate expires.
         """
 
         if kind not in ("harness", "gate", "ping"):
             raise ValueError("not a request kind")
+        if kind != "gate":
+            cancel_event = None  # a submitted harness must drain, even if its caller has gone
         request_id = f"{kind}-{secrets.token_hex(6)}"
-        with _request_lock(self._zone, vm):
-            body = json.dumps({"id": request_id, "kind": kind, "payload": payload,
-                               "sent_at": int(time.time())}, sort_keys=True,
-                              separators=(",", ":"))
+        lock = _request_lock(self._zone, vm)
+        while True:
+            _check_gate_cancelled(cancel_event)
+            if lock.acquire(timeout=0.1 if cancel_event is not None else -1):
+                break
+        try:
+            request = {"id": request_id, "kind": kind, "payload": payload,
+                       "sent_at": int(time.time())}
+            if kind == "gate":
+                request["reply_key"] = GATE_REPLY_KEY
+            body = json.dumps(request, sort_keys=True, separators=(",", ":"))
+            _check_gate_cancelled(cancel_event)
             operation = self._api.set_metadata_item(self._zone, vm, REQUEST_KEY, body)
-            self._api.wait_compute_operation(operation,
-                                             bound_seconds=METADATA_OPERATION_BOUND_SECONDS)
-            return self.reply(vm, request_id, bound_seconds=bound_seconds)
+            _wait_compute(self._api, vm, operation, stage="request metadata",
+                          bound_seconds=METADATA_OPERATION_BOUND_SECONDS)
+            return self.reply(vm, request_id, bound_seconds=bound_seconds,
+                              cancel_event=cancel_event)
+        finally:
+            lock.release()
 
 
 def run_runner_request(channel: RunnerChannel, vm_name: str, *, encoded: str,
@@ -914,12 +1046,22 @@ def run_runner_request(channel: RunnerChannel, vm_name: str, *, encoded: str,
 
 
 def runner_gate(channel: RunnerChannel, vm_name: str, spec: Mapping[str, Any], *,
-                bound_seconds: float = GATE_REQUEST_BOUND_SECONDS) -> dict[str, Any]:
+                bound_seconds: float = GATE_REQUEST_BOUND_SECONDS,
+                cancel_event: threading.Event | None = None) -> dict[str, Any]:
     """The pooled-path gate, run on the runner (the pool answers on the private address only):
-    whether one exact transaction committed through the pool, or the port refused."""
+    whether one exact transaction committed through the pool, or the port refused.
 
+    A caller cancelling `asyncio.to_thread` sets this probe's `cancel_event` to release
+    its worker from the VM queue or reply wait. A superseded probe raises
+    `concurrent.futures.CancelledError`; it never supplies a gate verdict.
+    """
+
+    _check_gate_cancelled(cancel_event)
+    options = ({"cancel_event": cancel_event}
+               if cancel_event is not None and isinstance(channel, RunnerChannel) else {})
     reply = channel.request(vm_name, "gate", json.dumps(dict(spec), sort_keys=True),
-                            bound_seconds=bound_seconds)
+                            bound_seconds=bound_seconds, **options)
+    _check_gate_cancelled(cancel_event)
     if reply.status != 0:
         raise RunnerInstallError(f"Round 5 runner {vm_name}'s gate request failed: "
                                  f"{reply.stderr[-160:]}")
@@ -927,7 +1069,9 @@ def runner_gate(channel: RunnerChannel, vm_name: str, spec: Mapping[str, Any], *
         answer = json.loads(reply.stdout)
     except ValueError as exc:
         raise RunnerInstallError(f"Round 5 runner {vm_name}'s gate answered no JSON") from exc
-    if not isinstance(answer, dict) or "committed" not in answer:
+    if (not isinstance(answer, dict) or not isinstance(answer.get("committed"), bool)
+            or not isinstance(answer.get("refused", False), bool)
+            or (answer["committed"] and answer.get("refused"))):
         raise RunnerInstallError(f"Round 5 runner {vm_name}'s gate answer has no verdict")
     return answer
 
@@ -1043,9 +1187,10 @@ def configure_runner(
     }
     report(f"Round 5 runner {vm}: writing its install metadata and resetting it")
     operation = _set_metadata_items(api, target.zone, vm, items)
-    api.wait_compute_operation(operation, bound_seconds=METADATA_OPERATION_BOUND_SECONDS)
+    _wait_compute(api, vm, operation, stage="install metadata",
+                  bound_seconds=METADATA_OPERATION_BOUND_SECONDS)
     reset = api.reset_instance(target.zone, vm)
-    api.wait_compute_operation(reset, bound_seconds=RESET_OPERATION_BOUND_SECONDS)
+    _wait_compute(api, vm, reset, stage="reset", bound_seconds=RESET_OPERATION_BOUND_SECONDS)
     report(f"Round 5 runner {vm}: installing the harness at boot")
     reply = channel.reply(vm, f"install-{nonce}", bound_seconds=INSTALL_BOUND_SECONDS)
     values = _values(reply.stdout)
@@ -1131,11 +1276,13 @@ __all__ = [
     "WATCHER_GCP_KEY",
     "WATCHER_READY_KEY",
     "GcpError",
+    "GuestReadBudget",
     "Reply",
     "RunnerChannel",
     "RunnerInstall",
     "RunnerInstallError",
     "RunnerTarget",
+    "RunnerTimeoutError",
     "agent_unit_text",
     "archive_object_name",
     "configure_runner",

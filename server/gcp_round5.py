@@ -79,6 +79,7 @@ from .gcp_round5_runner import (
     POOLED_PORT,
     RunnerChannel,
     RunnerInstallError,
+    RunnerTimeoutError,
     gcp_runner_sha256,
     queue_address,
     run_runner_request,
@@ -409,10 +410,17 @@ class GcpConnectionSpikeAdapter(LiveConnectionSpikeAdapter):
                 status, output = await asyncio.to_thread(
                     run_runner_request, self._channel, self.config.runner_instance_id,
                     encoded=encoded)
+            except RunnerTimeoutError as exc:
+                raise ConnectionSpikeLiveTransientError(str(exc)) from exc
             except RunnerInstallError as exc:
                 raise ConnectionSpikeLiveOperationError(str(exc)) from exc
             if status != 0:
                 code = _runner_error_code(output)
+                # The watcher's subprocess timeout is exit 124, with its diagnostic on stderr.
+                # No capacity evidence was returned. Only a later warm can supply it.
+                if status == 124 or code == "request_timed_out":
+                    raise ConnectionSpikeLiveTransientError(
+                        "Round 5 runner capacity preflight timed out")
                 raise ConnectionSpikeLiveOperationError(
                     "Round 5 runner command did not succeed"
                     + (f": the runner refused with {code}" if code else ""))
@@ -581,9 +589,9 @@ class GcpRound5WarmProvider(LiveRound5WarmProvider):
     def _retryable(error: BaseException) -> bool:
         """AWS's taxonomy, with Google's own failures in passing beside it.
 
-        A Google API that gave no answer, throttled (429), was busy (409) or answered from its
-        gateway or the service behind it (5xx); and the network under either. A refusal (403,
-        404, a bad request) still fails closed, as AWS's does.
+        A runner that gave no timely answer, a Google API that timed out, throttled (429),
+        was busy (409) or answered from its gateway or the service behind it (5xx); and the
+        network under either. A refusal or malformed answer still fails closed.
         """
 
         if LiveRound5WarmProvider._retryable(error):
@@ -592,8 +600,10 @@ class GcpRound5WarmProvider(LiveRound5WarmProvider):
         seen: set[int] = set()
         while current is not None and id(current) not in seen:
             seen.add(id(current))
+            if isinstance(current, RunnerTimeoutError):  # also through the pooled gate's wrapper
+                return True
             if isinstance(current, GcpError) and (
-                current.status is None or current.status in (409, 429) or current.status >= 500
+                current.status is None or current.status in (408, 409, 429) or current.status >= 500
             ):
                 return True
             if isinstance(current, OSError):  # urllib's URLError, socket timeouts

@@ -374,29 +374,34 @@ class GcpClient:
         return True
 
     def _attempts(self, method: str, url: str, data: bytes | None, *, idempotent: bool,
-                  timeout: float) -> Response:
+                  timeout: float, attempts: int = REQUEST_ATTEMPTS,
+                  before_send: Callable[[], float] | None = None) -> Response:
         """One call's own bounded retries (`request`), and its last answer."""
 
         last: Response | None = None
         reminted = False
-        for attempt in range(REQUEST_ATTEMPTS):
+        for attempt in range(attempts):
             headers = {"Authorization": f"Bearer {self._bearer()}",
                        "Content-Type": "application/json"}
+            # A slow token mint must not consume a guest-read slot or move its deadline.
+            # Admission can abort before any transport call; that is not a failed send.
+            wire_timeout = timeout if before_send is None else min(timeout, before_send())
             try:
-                last = self._transport(method, url, headers, data, timeout)
+                last = self._transport(method, url, headers, data, wire_timeout)
             except _UNANSWERED as error:
-                if not idempotent or attempt == REQUEST_ATTEMPTS - 1:
+                if not idempotent or attempt == attempts - 1:
                     raise GcpError(f"Google gave no answer to a {method} "
-                                   f"({type(error).__name__})") from error
+                                   f"({type(error).__name__})",
+                                   code="GCP_TRANSPORT_NO_RESPONSE") from error
                 self._sleep(min(2.0 ** attempt, 30.0))
                 continue
-            if last.status == 401 and not reminted and attempt < REQUEST_ATTEMPTS - 1:
+            if last.status == 401 and not reminted and attempt < attempts - 1:
                 self._token, reminted = None, True
                 continue
             retryable = last.status == 429 or (
                 idempotent and last.status >= 500
                 and (last.body is None or last.status in _RETRIED_STATUSES))
-            if not retryable or attempt == REQUEST_ATTEMPTS - 1:
+            if not retryable or attempt == attempts - 1:
                 return last
             wait = _header(last.headers, "Retry-After")
             self._sleep(min(float(wait) if wait and wait.isdigit() else 2.0 ** attempt, 30.0))
@@ -799,28 +804,35 @@ class GcpClient:
         return self._write("POST", f"{COMPUTE}/{self.compute_instance_path(zone, name)}/reset",
                            None, f"the reset of VM {name}")
 
-    def guest_attributes(self, zone: str, name: str, namespace: str) -> dict[str, str]:
+    def guest_attributes(self, zone: str, name: str, namespace: str, *,
+                         timeout: float = READ_TIMEOUT_SECONDS,
+                         before_send: Callable[[], float] | None = None) -> dict[str, str]:
         """The VM's guest attributes under `namespace`, by key: the Round 5 reply channel.
 
         Empty when the VM has written none there yet (Compute answers 404 for an unknown path).
 
-        A throttle is answered after the call's own retries alone, whatever the client's
-        `throttle_waits`: the reply channel polls this every 2 s, faster than Compute's ten
-        queries a minute per VM, and waits a throttle out at its own cadence
-        (`gcp_round5_runner.RunnerChannel`).
+        At most one send. `RunnerChannel` owns the per-VM read budget and the reply deadline:
+        even an internal retry would spend a read it cannot see. After authentication,
+        `before_send` reserves the slot and returns the remaining timeout, or raises to stop.
+        Pass Retry-After through and drop a rejected token for the next permitted attempt.
         """
 
         response = self._attempts(
             "GET", f"{COMPUTE}/{self.compute_instance_path(zone, name)}"
             f"/getGuestAttributes{_query(queryPath=f'{namespace}/')}", None, idempotent=True,
-            timeout=READ_TIMEOUT_SECONDS)
+            timeout=min(timeout, READ_TIMEOUT_SECONDS), attempts=1, before_send=before_send)
         if response.status == 404:
             return {}
         if response.status != 200 or not isinstance(response.body, dict):
+            if response.status == 401:
+                self._token = None
+            asked = _header(response.headers, "Retry-After")
+            delay = (min(float(asked), THROTTLE_PAUSE_CEILING_SECONDS)
+                     if asked and asked.isdigit() else 0.0)
             code, message = _error_of(response.body)
             raise GcpError(f"VM {name}'s guest attributes could not be read: "
                            f"{code or response.status}: {message}", status=response.status,
-                           code=code)
+                           code=code, retry_after=delay)
         value = response.body.get("queryValue")
         items = value.get("items") if isinstance(value, dict) else None
         return {str(item["key"]): str(item.get("value", ""))

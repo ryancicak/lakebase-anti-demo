@@ -247,15 +247,57 @@ def test_a_patient_clients_upload_waits_a_throttle_out_too() -> None:
                      "throttled it (HTTP 429)"]
 
 
-def test_a_guest_attribute_read_is_answered_after_its_own_retries_whatever_the_patience() -> None:
-    # The reply channel polls these faster than Compute's ten a minute per VM and waits a throttle
-    # out at its own cadence (`RunnerChannel`), so the client's patience is not spent on them.
+@pytest.mark.parametrize(("answer", "status", "delay"), [
+    (throttled("17"), 429, 17.0), (Response(503, None, {}), 503, 0.0),
+    (TimeoutError(), None, 0.0),
+])
+def test_only_the_channel_retries_guest_reads_even_on_a_patient_client(
+        answer: Response | Exception, status: int | None, delay: float) -> None:
     api, transport, slept, lines = patient(
-        [("GET", "/instances/runner-1/getGuestAttributes", throttled())] * 5, (30.0, 60.0))
+        [("GET", "/instances/runner-1/getGuestAttributes", answer)], (30.0, 60.0))
     with pytest.raises(GcpError) as refused:
         api.guest_attributes("us-west1-b", "runner-1", "anti-demo")
-    assert refused.value.status == 429
-    assert slept == OWN_RETRIES and lines == [] and transport.script == []
+    assert (refused.value.status, refused.value.retry_after) == (status, delay)
+    assert slept == [] and lines == [] and len(transport.calls) == 1
+
+
+def test_a_rejected_guest_read_token_is_renewed_on_the_next_permitted_read() -> None:
+    path = "/instances/runner-1/getGuestAttributes"
+    api, transport, minted = client(
+        [("GET", path, Response(401, None, {})), ("GET", path, ok({}))],
+        tokens=[AccessToken("stale"), AccessToken("fresh")])
+    with pytest.raises(GcpError) as refused:
+        api.guest_attributes("us-west1-b", "runner-1", "anti-demo")
+    assert refused.value.status == 401 and minted == [1] and len(transport.calls) == 1
+    assert api.guest_attributes("us-west1-b", "runner-1", "anti-demo") == {}
+    assert minted == [2] and transport.bearers == ["stale", "fresh"]
+
+
+def test_guest_read_admission_runs_after_auth_and_can_stop_before_transport() -> None:
+    steps: list[str] = []
+
+    def mint() -> AccessToken:
+        steps.append("mint")
+        return AccessToken("test")
+
+    def permit() -> float:
+        steps.append("permit")
+        return 1.5
+
+    def expired() -> float:
+        raise TimeoutError("deadline passed")
+
+    def send(_method: str, _url: str, _headers: Mapping[str, str], _body: bytes | None,
+             timeout: float) -> Response:
+        steps.append("send")
+        assert timeout == 1.5
+        return ok({})
+
+    api = GcpClient(PROJECT, token_source=mint, transport=send)
+    assert api.guest_attributes("us-west1-b", "runner-1", "anti-demo", before_send=permit) == {}
+    with pytest.raises(TimeoutError, match="deadline passed"):
+        api.guest_attributes("us-west1-b", "runner-1", "anti-demo", before_send=expired)
+    assert steps == ["mint", "permit", "send"]
 
 
 def test_a_gateway_timeout_is_sent_again_only_when_the_call_is_idempotent() -> None:
@@ -276,8 +318,10 @@ def test_a_call_that_got_no_answer_is_sent_again_when_idempotent() -> None:
     ])
     assert api.get_cluster(REGION, "a") == {"name": "a"}
     batch, _, _ = client([("POST", "/batches", OSError("reset"))])
-    with pytest.raises(GcpError, match="no answer to a POST"):
+    with pytest.raises(GcpError, match="no answer to a POST") as unanswered:
         batch.create_batch(REGION, "b1", {"pysparkBatch": {}})
+    assert unanswered.value.code == "GCP_TRANSPORT_NO_RESPONSE"
+    assert unanswered.value.retry_can_clear
 
 
 def test_a_long_running_operation_is_followed_to_its_end() -> None:

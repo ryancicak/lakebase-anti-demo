@@ -131,13 +131,16 @@ if _RUNNER_DIRECTORY not in sys.path:
     sys.path.insert(0, _RUNNER_DIRECTORY)
 
 from gcp_io import (  # noqa: E402
+    GATE_REPLY_KEY,
     GUEST_KEY,
+    REPLY_MAX_CHUNKS,
     REQUEST_KEY,
     SLOW_CALL_SECONDS,
     WATCHER_GCP_KEY,
     WATCHER_KEYS,
     WATCHER_READY_KEY,
     ControlMessage,
+    MetadataCalls,
     MetadataCredential,
     delete_guest_attribute,
     guest_attribute_keys,
@@ -1183,15 +1186,17 @@ def gate(spec: dict[str, Any], credential: Any, *,
 
 def clear_replies(*, keep: Iterable[str] = WATCHER_KEYS,
                   keys: Callable[[], list[str]] = guest_attribute_keys,
-                  delete: Callable[[str], None] = delete_guest_attribute) -> None:
-    """Drop every earlier answer, so the namespace's size stays bounded. The watcher's own
-    attestation (`keep`) stays; so does a listed name that is not one key segment, which this
-    channel never wrote and the metadata server could not delete by name."""
+                  delete: Callable[[str], None] = delete_guest_attribute,
+                  metadata: MetadataCalls | None = None) -> None:
+    """Drop up to one maximum reply per turn, keeping the namespace bounded. An old install
+    could leave 96 chunks: deleting them all at ten calls a minute would strand a new request.
+    The watcher attestation and anything this channel could not have written stay."""
 
+    calls = metadata or MetadataCalls()
     kept = frozenset(keep)
-    for key in keys():
-        if key not in kept and GUEST_KEY.fullmatch(key) is not None:
-            delete(key)
+    stale = [key for key in calls.send(keys) if key not in kept and GUEST_KEY.fullmatch(key)]
+    for key in stale[:REPLY_MAX_CHUNKS + 3]:  # chunks, count, stderr, status
+        calls.send(delete, key)
 
 
 def handle_request(request: dict[str, Any], credential: Any, *,
@@ -1224,7 +1229,7 @@ def last_request_id(path: Path | None = None) -> str | None:
 
     try:
         value = (path or LAST_REQUEST_PATH).read_text(encoding="utf-8").strip()
-    except OSError:
+    except FileNotFoundError:
         return None
     return value if REQUEST_ID.fullmatch(value) else None
 
@@ -1232,7 +1237,7 @@ def last_request_id(path: Path | None = None) -> str | None:
 def remember_request_id(request_id: str, path: Path | None = None, *,
                         report: Callable[[str], None] = report_slow) -> None:
     """Keep `request_id` as the last request taken, replaced whole as `attest` replaces its file.
-    A failure is journaled and the watcher answers on: only a restart could run it again."""
+    Never run a command whose marker a restarted watcher could not read back."""
 
     path = path or LAST_REQUEST_PATH
     temporary = path.with_name(f"{path.name}.tmp-{os.getpid()}")
@@ -1242,6 +1247,7 @@ def remember_request_id(request_id: str, path: Path | None = None, *,
         temporary.replace(path)
     except OSError as error:
         report(f"WATCHER_LAST_REQUEST_UNSAVED:{type(error).__name__}")
+        raise
 
 
 def _request_of(value: str | None) -> tuple[str, dict[str, Any]] | None:
@@ -1262,9 +1268,10 @@ def _request_of(value: str | None) -> tuple[str, dict[str, Any]] | None:
 def watch(*, credential: Any | None = None, once: bool = False,
           attribute: Callable[..., tuple[str | None, str | None]] = instance_attribute,
           write: Callable[[str, str], None] = write_guest_attribute,
-          clear: Callable[[], None] = clear_replies,
+          clear: Callable[[], None] | None = None,
           run: Callable[..., Any] = subprocess.run,
           sleep: Callable[[float], None] = time.sleep,
+          clock: Callable[[], float] = time.monotonic,
           last_request: Path | None = None) -> int:
     """Read requests from instance metadata and answer each once, in guest attributes.
 
@@ -1279,27 +1286,54 @@ def watch(*, credential: Any | None = None, once: bool = False,
     """
 
     credential = MetadataCredential() if credential is None else credential
+    metadata = MetadataCalls(clock=clock, sleep=sleep)
     # One segment each (`gcp_io.flat_key`): run 9 (2026-11-10) wrote `watcher/ready`, which the
     # metadata server refused with 400, and this unit crash-looped on it.
-    write(WATCHER_READY_KEY, f"{_boot_id()}:{os.getpid()}")
-    write(WATCHER_GCP_KEY, gcp_runner_sha256())
+    metadata.send(write, WATCHER_READY_KEY, f"{_boot_id()}:{os.getpid()}")
+    metadata.send(write, WATCHER_GCP_KEY, gcp_runner_sha256())
     last_id = last_request_id(last_request)
     etag: str | None = None
     while True:
-        value, etag = attribute(REQUEST_KEY, wait_for_change=etag is not None, last_etag=etag,
-                                timeout_seconds=WATCH_TIMEOUT_SECONDS)
+        value, etag = metadata.send(
+            attribute, REQUEST_KEY, guest=False, wait_for_change=etag is not None,
+            last_etag=etag, timeout_seconds=WATCH_TIMEOUT_SECONDS)
         taken = _request_of(value)
         if taken is not None and taken[0] != last_id:
             request_id, request = taken
+            # The App serializes requests per VM and checks the ID in this single
+            # reply. Older Apps still expect per-request keys and a final status.
+            compact_gate = (request.get("kind") == "gate"
+                            and request.get("reply_key") == GATE_REPLY_KEY)
+            # Cleanup is safe to resume after a restart; it must not consume this ID. From
+            # the marker onward, only the individual writes of the answer may be retried.
+            if not compact_gate:
+                if clear is None:
+                    clear_replies(metadata=metadata)
+                else:
+                    metadata.send(clear)
             remember_request_id(request_id, last_request)
             last_id = request_id
-            clear()
             status, stdout, stderr = handle_request(request, credential, run=run)
-            publish_reply(request_id, status, stdout, stderr, write=write)
+            if compact_gate and status == 0 and not stderr:
+                metadata.send(write, GATE_REPLY_KEY, f"{request_id}:{stdout}")
+            else:
+                publish_reply(request_id, status, stdout, stderr, write=write, metadata=metadata)
             if once:
                 return 0
         if etag is None:
             sleep(UNWATCHED_READ_SECONDS)
+
+
+def _configure_fanin(harness: Any | None) -> None:
+    """The parent and every spawned worker must use the same login and reporting rules."""
+    import round5_fanin
+
+    require_tls_for(harness, round5_fanin, require_tls_hosts())
+    journal_held_client_losses(round5_fanin)
+    retry_internal_error_logins(round5_fanin)
+    journal_internal_error_logins(round5_fanin)
+    retry_timed_out_logins(round5_fanin)
+    journal_timed_out_logins(round5_fanin)
 
 
 def main() -> int:
@@ -1331,14 +1365,7 @@ def main() -> int:
     retry_control_plane_connects(connection_spike_runner)
     keep_control_plane_connections(connection_spike_runner)
     switch_off_the_lakebase_wake(connection_spike_runner)
-    import round5_fanin
-
-    require_tls_for(connection_spike_runner, round5_fanin, require_tls_hosts())
-    journal_held_client_losses(round5_fanin)
-    retry_internal_error_logins(round5_fanin)
-    journal_internal_error_logins(round5_fanin)
-    retry_timed_out_logins(round5_fanin)
-    journal_timed_out_logins(round5_fanin)
+    _configure_fanin(connection_spike_runner)
     return connection_spike_runner.main()
 
 
@@ -1353,11 +1380,4 @@ if __name__ == "__mp_main__":
     # nothing here keeps a connection, and a spawned interpreter holds none of its parent's (nor
     # would a forked one use it: `_ControlConnections._unfit`).
     install(os.environ.get(PROJECT_ENVIRONMENT, ""), MetadataCredential())
-    import round5_fanin
-
-    require_tls_for(None, round5_fanin, require_tls_hosts())
-    journal_held_client_losses(round5_fanin)
-    retry_internal_error_logins(round5_fanin)
-    journal_internal_error_logins(round5_fanin)
-    retry_timed_out_logins(round5_fanin)
-    journal_timed_out_logins(round5_fanin)
+    _configure_fanin(None)

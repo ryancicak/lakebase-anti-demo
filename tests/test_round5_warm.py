@@ -14,6 +14,7 @@ import pytest
 from server.round5_warm import (
     AWS_ROUND5_VARIANTS,
     MAX_PROVENANCE_PROBE_FAILURES,
+    PROVENANCE_FRESHNESS_SECONDS,
     RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS,
     SELF_VERIFIABLE_BLOCK_RETRY_SECONDS,
     WARM_ATTEMPT_TOKEN_REUSE_SECONDS,
@@ -43,6 +44,7 @@ class Clock:
     def __init__(self) -> None:
         self.now = datetime(2026, 9, 15, tzinfo=UTC)
         self.monotonic_ns = 1_000
+        self.advanced = asyncio.Event()
 
     def __call__(self) -> datetime:
         return self.now
@@ -55,6 +57,15 @@ class Clock:
     def advance(self, seconds: float) -> None:
         self.now += timedelta(seconds=seconds)
         self.monotonic_ns += int(seconds * 1_000_000_000)
+        self.advanced.set()
+        self.advanced.clear()
+
+    async def wait(self, seconds: float) -> None:
+        """The slow refresh advances this clock itself, a second per event-loop turn."""
+
+        until = self.now + timedelta(seconds=seconds)
+        while self.now < until:
+            await self.advanced.wait()
 
 
 def capsule(
@@ -288,6 +299,8 @@ def coordinator(
         broker_epoch="broker-one",
         clock=clock,
         monotonic_ns=clock.monotonic,
+        # In-flight probes must wait on the clock that drives the simulated 70-second call.
+        sleep=clock.wait if isinstance(provider, SlowRefreshProvider) else asyncio.sleep,
     )
 
 
@@ -815,9 +828,6 @@ async def keep_alive_until(
 ) -> None:
     """Run the READY keep-alive on its own wake schedule until ``refreshes`` refreshes have
     published, observing every second the loop sleeps between its cycles.
-
-    ``observe`` is told whether the sleep follows a cycle that refreshed: until the next cycle
-    renews provenance, that sleep still rests on the provenance renewed before the refresh.
     """
 
     for _ in range(5_000):
@@ -865,31 +875,31 @@ async def test_a_refresh_slower_than_the_default_lead_lets_its_capsule_lapse() -
 async def test_a_provider_that_states_a_longer_lead_keeps_its_capsule_launchable() -> None:
     # The same 70 s refresh from a provider that states 240 s, as the GCP provider does. At every
     # second from one publish to the next, refreshes included, across two refreshes, the held
-    # capsule meets its launch margin, so it never takes the slot out of claimability; between
-    # refreshes, once a cycle has renewed provenance, the slot is claimable at every second.
-    # (Inside a refresh, and until the cycle after it, claimability also rests on the 15 s
-    # provenance window, which no lead moves.)
+    # capsule must meet its launch margin AND have fresh, independently probed provenance.
     clock = Clock()
     provider = SlowRefreshProvider(clock, lead=240.0)
     manager = coordinator(clock, provider)
     launchable: list[bool] = []
     claimable: list[bool] = []
 
-    def held_launchable() -> None:
+    def observe() -> None:
         held = manager.capsule
         launchable.append(held is not None and held.meets_launch_margin(clock.now))
+        claimable.append(manager.ring_ready)
+        slot = manager.last_slot
+        assert slot is not None and slot.provenance_expires_at is not None
+        assert slot.provenance_expires_at <= clock.now + timedelta(
+            seconds=PROVENANCE_FRESHNESS_SECONDS
+        )
 
-    def between_cycles(after_refresh: bool) -> None:
-        held_launchable()
-        if not after_refresh:
-            claimable.append(manager.ring_ready)
-
-    provider.observe = held_launchable
+    provider.observe = observe
     await warm_ready(manager, provider)
     first = manager.capsule
     assert first is not None
     life = (first.launch_margin_cliff() - clock.now).total_seconds()
-    await keep_alive_until(manager, clock, provider, between_cycles, refreshes=2)
+    await keep_alive_until(
+        manager, clock, provider, lambda _after_refresh: observe(), refreshes=2
+    )
 
     assert provider.leads == [pytest.approx(240.0), pytest.approx(240.0)]
     # One observation a second, over two capsules' lives less their leads at the least.
@@ -898,6 +908,212 @@ async def test_a_provider_that_states_a_longer_lead_keeps_its_capsule_launchable
     slot = await manager.store.read("install-one")
     assert slot is not None and slot.state == Round5WarmState.READY
     assert manager.capsule is not None and manager.capsule.credential_generation == 3
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (None, "runner_provenance_changed"),
+        (BlockedWarmError("probe_refused"), "probe_refused"),
+        (RetryableWarmError("probe_stale"), "probe_stale"),
+    ],
+)
+async def test_a_slow_refresh_cannot_outvote_lost_provenance(failure, code: str) -> None:
+    clock = Clock()
+    provider = SlowRefreshProvider(clock, lead=240)
+    manager = coordinator(clock, provider)
+    await warm_ready(manager, provider)
+    held = manager.capsule
+    assert held is not None
+    clock.advance((held.launch_margin_cliff() - clock.now).total_seconds() - 240)
+    lost_at = clock.now + timedelta(seconds=20)
+
+    def lose_provenance() -> None:
+        if clock.now >= lost_at:
+            provider.provenance_current = False
+            provider.validate_error = failure
+
+    provider.observe = lose_provenance
+    assert await manager.run_one_cycle() == 0.0
+    assert lost_at <= clock.now < lost_at + timedelta(seconds=PROVENANCE_FRESHNESS_SECONDS)
+    assert held.meets_launch_margin(clock.now) and not manager.ring_ready
+    assert manager.capsule is None
+    slot = await manager.store.read("install-one")
+    assert slot is not None and slot.state == Round5WarmState.WARMING
+    assert slot.last_error_code == code and slot.provenance_expires_at is None
+    with pytest.raises(WarmClaimUnavailableError):
+        await manager.claim(
+            session_id="session", bout_id="bout", selected_variant=Round5Variant.AURORA,
+            bout_fence=7,
+        )
+
+
+async def test_a_refused_refresh_closes_admission_before_a_late_probe_can_renew() -> None:
+    clock = Clock()
+    probing, refused, finish_probe = (asyncio.Event() for _ in range(3))
+
+    class Refusal(Provider):
+        credential_refresh_lead_seconds = 240
+
+        async def refresh_preparation(self, slot, previous):
+            await probing.wait()
+            refused.set()
+            raise BlockedWarmError("credential_refresh_failed")
+
+        async def validate_ready(self, slot, capsule):
+            if self.validate_calls:
+                probing.set()
+                await finish_probe.wait()
+            return await super().validate_ready(slot, capsule)
+
+    async def probe_due(seconds: float) -> None:
+        clock.advance(seconds)
+
+    provider = Refusal(clock)
+    manager = Round5WarmCoordinator(
+        installation_id="install-one", warm_contract_sha256=DIGEST, provider=provider,
+        store=InMemoryRound5WarmStore(), clock=clock, sleep=probe_due,
+    )
+    await warm_ready(manager, provider)
+    assert manager.capsule is not None
+    clock.advance((manager.capsule.launch_margin_cliff() - clock.now).total_seconds() - 240)
+    async with asyncio.timeout(2):
+        cycle = asyncio.create_task(manager.run_one_cycle())
+        try:
+            await refused.wait()
+            assert not manager.ring_ready
+            with pytest.raises(WarmClaimUnavailableError):
+                await manager.claim(
+                    session_id="session", bout_id="bout", selected_variant=Round5Variant.AURORA,
+                    bout_fence=7,
+                )
+            clock.advance(8)  # The old proof has expired when the healthy probe answers.
+        finally:
+            finish_probe.set()
+            await cycle
+    events = await manager.store.events("install-one")
+    assert sum(event.event_type == "runner_provenance_refreshed" for event in events) == 1
+    assert manager.last_slot.state == Round5WarmState.WARMING
+    assert manager.last_slot.last_error_code == "credential_refresh_failed"
+
+
+@pytest.mark.parametrize("interrupt", ["claim", "claim_during_probe", "cancel", "takeover"])
+async def test_a_slow_refresh_yields_to_a_claim_cancellation_or_takeover(
+    interrupt: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    provider = SlowRefreshProvider(clock, lead=240)
+    manager = coordinator(clock, provider)
+    await warm_ready(manager, provider)
+    held = manager.capsule
+    assert held is not None
+    clock.advance((held.launch_margin_cliff() - clock.now).total_seconds() - 240)
+    halfway = clock.now + timedelta(seconds=SLOW_REFRESH_SECONDS / 2)
+    reached = asyncio.Event()
+    respond = asyncio.Event()
+    retired = []
+
+    def observe() -> None:
+        if clock.now >= halfway:
+            reached.set()
+
+    if interrupt == "claim_during_probe":
+        validate = provider.validate_ready
+
+        async def late_refusal(slot, capsule) -> bool:
+            if clock.now >= halfway:
+                reached.set()
+                await respond.wait()
+                return False
+            return await validate(slot, capsule)
+
+        async def retire(slot) -> None:
+            retired.append(slot)
+
+        monkeypatch.setattr(provider, "validate_ready", late_refusal)
+        monkeypatch.setattr(provider, "reestablish", retire, raising=False)
+    else:
+        provider.observe = observe
+    async with asyncio.timeout(2):
+        cycle = asyncio.create_task(manager.run_one_cycle())
+        await reached.wait()
+        assert manager.ring_ready and provider.validate_calls > 1
+        assert (await manager.public_status())["round5_ring_ready"] is True
+        if interrupt.startswith("claim"):
+            expected, capsule_at_claim = await manager.claim(
+                session_id="session", bout_id="bout", selected_variant=Round5Variant.AURORA,
+                bout_fence=7,
+            )
+            assert capsule_at_claim is held and expected.state == Round5WarmState.CLAIMED
+            respond.set()
+        elif interrupt == "takeover":
+            clock.advance(91)
+            expected = await manager.store.acquire_coordinator(
+                installation_id="install-one", process_epoch="other", broker_epoch="other",
+                now=clock.now, ttl=timedelta(seconds=90),
+            )
+        else:
+            expected = await manager.store.read("install-one")
+            cycle.cancel()
+        if interrupt == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await cycle
+        else:
+            with pytest.raises((WarmFenceLostError, WarmStoreConflictError)):
+                await cycle
+        stopped = clock.now
+        await asyncio.sleep(0)
+        assert clock.now == stopped
+        assert await manager.store.read("install-one") == expected
+        assert manager.capsule is held and not retired
+        if interrupt.startswith("claim"):
+            assert manager.last_slot is expected and not manager.ring_ready
+
+
+async def test_slow_refresh_probe_and_lease_beat_share_the_latest_revision() -> None:
+    # Hold the probe until the lease heartbeat commits, then hold the refresh
+    # until that probe renews the proof. Both CAS writes must see the prior one.
+    clock = Clock()
+    due, probing, beaten, renewed = (asyncio.Event() for _ in range(4))
+
+    class Store(InMemoryRound5WarmStore):
+        async def heartbeat_coordinator(self, slot, **kwargs):
+            updated = await super().heartbeat_coordinator(slot, **kwargs)
+            if probing.is_set():
+                beaten.set()
+            return updated
+
+        async def renew_provenance(self, slot, **kwargs):
+            updated = await super().renew_provenance(slot, **kwargs)
+            if probing.is_set():
+                renewed.set()
+            return updated
+
+    class Refresh(Provider):
+        credential_refresh_lead_seconds = 240
+
+        async def refresh_preparation(self, slot, previous):
+            due.set()
+            await renewed.wait()
+            return await super().refresh_preparation(slot, previous)
+
+        async def validate_ready(self, slot, capsule):
+            if due.is_set():
+                due.clear()
+                probing.set()
+                await beaten.wait()
+            return await super().validate_ready(slot, capsule)
+
+    provider = Refresh(clock)
+    manager = Round5WarmCoordinator(
+        installation_id="install-one", warm_contract_sha256=DIGEST, provider=provider,
+        store=Store(), clock=clock, sleep=lambda _seconds: due.wait(), coordinator_ttl_seconds=0.09,
+    )
+    await warm_ready(manager, provider)
+    clock.advance(2_001)
+    await asyncio.wait_for(manager.run_one_cycle(), timeout=2)
+    assert beaten.is_set() and renewed.is_set() and manager.ring_ready
+    assert manager.capsule is not None and manager.capsule.credential_generation == 2
 
 
 #: A provider that states no lead at all: the AWS and Azure providers.
