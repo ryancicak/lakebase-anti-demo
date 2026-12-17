@@ -17,8 +17,9 @@ cover the Azure and Google Cloud editions from inputs to removal.
 The argument it makes is narrow and deliberate: *the same task, the same data,
 the same client, the same transaction, and the same verifier, run against both
 platforms, with one honest result*. It is called the Anti-Demo because it is the
-opposite of a curated dashboard. Nothing is simulated, nothing is pre-warmed for
-one side, and a lane that fails stays visibly failed.
+opposite of a curated dashboard. Nothing is simulated. The starting conditions
+are explicit (in Round 5 on Google Cloud, both databases start warm and the App
+holds Lakebase awake from Prepare). A lane that fails stays visibly failed.
 
 That framing constrains contributions more than it might look:
 

@@ -14214,6 +14214,17 @@ class RunManager:
             {"session": snapshot.model_dump(mode="json")},
             receipt_bout_id=snapshot.receipt_bout_id,
         )
+        if (
+            settlement_error is None
+            and round_id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}
+            and snapshot.cooldown is not None
+            and snapshot.cooldown.state == CooldownState.READY
+        ):
+            # Both ends of the event stream close on cooldown_ready. First
+            # deliver the settled towel, including the confirmed ring release.
+            await record.event_log.publish(
+                "cooldown_ready", {"cooldown": snapshot.cooldown.model_dump(mode="json")}
+            )
         if settlement_error is None and round_id == RoundId.WAKE_IDLE_APP:
             if record.cooldown_task is asyncio.current_task():
                 record.cooldown_task = None
@@ -14415,6 +14426,8 @@ class RunManager:
                 current.failure = "Isolated environments could not be safely removed."
             record.snapshot.updated_at = now
             snapshot = current.model_copy(deep=True)
+            if current.state == CooldownState.READY and record.snapshot.towel is not None:
+                return  # _complete_towel publishes this after towel_finished
         await record.event_log.publish(
             "cooldown_ready" if snapshot.state == CooldownState.READY else "cooldown_update",
             {"cooldown": snapshot.model_dump(mode="json")},
@@ -14560,6 +14573,8 @@ class RunManager:
                 current.failure = "Recovery environments could not be safely removed."
             record.snapshot.updated_at = now
             snapshot = current.model_copy(deep=True)
+            if current.state == CooldownState.READY and record.snapshot.towel is not None:
+                return  # _complete_towel publishes this after towel_finished
         await record.event_log.publish(
             "cooldown_ready" if snapshot.state == CooldownState.READY else "cooldown_update",
             {"cooldown": snapshot.model_dump(mode="json")},

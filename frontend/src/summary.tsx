@@ -29,9 +29,17 @@ import {
 } from './recap'
 import './summary.css'
 
+function clock(ms: number | null, floor: boolean): string | null {
+  return ms === null ? null : `${floor ? '>' : ''}${summaryDuration(ms)}`
+}
+
 function RoundRow({ result, record }: { result: RoundResult, record: RecordState }) {
-  const lakebase = result.lakebaseMs === null ? null : summaryDuration(result.lakebaseMs)
-  const opponent = result.opponentMs === null ? null : summaryDuration(result.opponentMs)
+  const lakebase = clock(result.lakebaseMs, result.lakebaseIsLowerBound)
+  const opponent = clock(result.opponentMs, result.opponentIsLowerBound)
+  const opponentWon = result.status === 'competitor_faster'
+  const first = opponentWon ? opponent : lakebase
+  const other = opponentWon ? lakebase : opponent
+  const otherName = opponentWon ? 'Lakebase' : result.opponent
   // Only a read record permits "not run yet"; a round running here is still known.
   const unknown = record !== 'read' && result.status === 'unrun'
   const floorNote = lowerBoundNote(result)
@@ -51,22 +59,22 @@ function RoundRow({ result, record }: { result: RoundResult, record: RecordState
         <span className="summary-winner">
           {unknown ? verdictFor(result, record).outcome : winnerLabel(result)}
         </span>
-        {/* A lane that never finished gets a floor, never a finish time: either lane. */}
-        {lakebase && (
-          <span className="summary-time">{result.lakebaseIsLowerBound ? '>' : ''}{lakebase}</span>
-        )}
-        {opponent && result.opponent && (
-          <span className="summary-against">
-            vs {result.opponentIsLowerBound ? '>' : ''}{opponent} {result.opponent}
-          </span>
+        {first && <span className="summary-time">{first}</span>}
+        {other && otherName && (
+          <span className="summary-against">{first && 'vs '}{other} {otherName}</span>
         )}
       </div>
 
       {result.status === 'uncontested' && (
         <p className="summary-note">One lane only — a time, not a race.</p>
       )}
+      {result.roundFiveGateNote && <p className="summary-note">{result.roundFiveGateNote}</p>}
       {floorNote && <p className="summary-note">{floorNote}</p>}
-      {result.boutsOnRecord > 1 && (
+      {result.status === 'abandoned' && result.boutsOnRecord > 0 ? (
+        <p className="summary-note">
+          No time recorded for the latest attempt · {result.boutsOnRecord} earlier measured {result.boutsOnRecord === 1 ? 'run' : 'runs'}.
+        </p>
+      ) : result.boutsOnRecord > 1 && (
         <p className="summary-note">
           Latest of {result.boutsOnRecord} runs.
         </p>

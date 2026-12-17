@@ -228,9 +228,8 @@ def receipt_id(session_id: str) -> str:
 class LaneReceipt(BaseModel):
     ms: float | None = None
     state: LaneOutcome
-    # True when `ms` is where the clock stood when the bout stopped, not a verified
-    # time. A lower bound supports "had not finished by" and nothing stronger, so it
-    # can never take part in a margin.
+    # True when `ms` is a cutoff, not an observation. A Round 5 observation
+    # of 10,000 can be exact while the later hold remains unverified.
     lower_bound: bool = False
     # Carried verbatim so a reader can see why there is no number, rather than
     # having to infer it from the absence of one.
@@ -389,19 +388,29 @@ def derive_receipt(
         lb_ms = snapshot.lanes["lakebase"].elapsed_ms if "lakebase" in snapshot.lanes else None
         opp_ms = snapshot.lanes["competitor"].elapsed_ms if "competitor" in snapshot.lanes else None
 
-    # A thrown towel censors both lanes: the elapsed values move into the towel
-    # snapshot as explicit lower bounds. Reading only lane.elapsed_ms would make a
-    # towelled bout look like it measured nothing, and drop it off the scoreboard.
+    # A towel censors only unfinished clocks. It cannot erase an observed
+    # gate or promote a setup stop into a verified hold.
     censored = snapshot.towel.censored_lower_bounds_ms if snapshot.towel else {}
 
     def lane_receipt(lane_id: str, elapsed: float | None) -> LaneReceipt:
         lane = snapshot.lanes.get(lane_id)
         state = _lane_state(lane.state) if lane else "incomplete"
+        if metric == "bell_to_10000_observed_ms" and runtime is not None:
+            observed = runtime.lanes.get(lane_id)
+            if observed is not None and observed.phase == "failed":
+                state = "failed"
+            elif state == "verified" and (observed is None or observed.phase != "verified"):
+                state = "incomplete"
         # A lane stopped at its bound (Rounds 4 and 6) carries its floor the way a towel's
         # censored lane does, in its evidence.
         bound = censored.get(lane_id)
         if bound is None and lane is not None:
             bound = _stopped_floor_ms(lane)
+        if snapshot.round.id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}:
+            # A failed migration or restore can have elapsed_ms (time until
+            # the error). Only an explicit timeout/towel proves a floor.
+            if state != "verified":
+                elapsed = None
         if elapsed is None and bound is not None:
             return LaneReceipt(
                 ms=bound,
@@ -411,9 +420,10 @@ def derive_receipt(
             )
         return LaneReceipt(
             ms=elapsed,
-            # An unverified lane that still carries a number stopped the clock
-            # somewhere short of verifying, which is a floor and not a time.
-            lower_bound=elapsed is not None and state != "verified",
+            lower_bound=(
+                elapsed is not None and state != "verified"
+                and metric != "bell_to_10000_observed_ms"
+            ),
             state=state,
             reason=(lane.error or lane.status) if lane else None,
         )
@@ -438,22 +448,22 @@ def derive_receipt(
     # 2026-09-17 bout where both runtime lanes verified but no result was declared.
     margin_ms: float | None = None
     comparison = snapshot.comparison
-    if comparison is not None and comparison.margin is not None:
-        value = comparison.margin.value
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            margin_ms = float(value)
     if (
-        margin_ms is None
-        and outcome == "declared"
-        # A declared tie has no margin: the two clocks are within what the verifiers
-        # can resolve, so their difference is not a lead (Rounds 4 and 6).
-        and (comparison is None or comparison.kind != ComparisonKind.TIE)
+        outcome == "declared"
+        and (comparison is None or comparison.kind == ComparisonKind.MEASURED)
         and lakebase.state == "verified"
         and opponent.state == "verified"
-        and lb_ms is not None
-        and opp_ms is not None
+        and not lakebase.lower_bound
+        and not opponent.lower_bound
+        and lakebase.ms is not None
+        and opponent.ms is not None
     ):
-        margin_ms = opp_ms - lb_ms
+        margin = comparison.margin if comparison else None
+        if margin is None:
+            margin_ms = opponent.ms - lakebase.ms
+        elif (isinstance(margin.value, (int, float)) and not isinstance(margin.value, bool)
+              and math.isfinite(margin.value)):
+            margin_ms = float(margin.value)
 
     return BoutReceipt(
         receipt=receipt_id(snapshot.id),

@@ -62,7 +62,7 @@ describe('deterministic fight-card recommendation', () => {
     // Round 4's words are the shared ones: both integrations cold start, each lane's clock.
     expect(stopCondition('put_model_score_in_app', 'alloydb_postgres')).toBe(stopCondition('put_model_score_in_app', 'rds_postgres'))
     expect(stopCondition('survive_connection_spike', 'alloydb_postgres', true))
-      .toContain('the AlloyDB path must first switch on its managed connection pool and raise its client limit, which is most of its clock')
+      .toContain('At the bell the AlloyDB path must first switch on its managed connection pool and raise its client limit.')
     expect(stopCondition('survive_connection_spike', 'alloydb_postgres')).toContain('the AlloyDB path switches on its managed connection pool')
     expect(stopCondition('analyze_live_orders_without_slowing_checkout', 'alloydb_postgres')).toContain('cold starts the Datastream stream and its Spark batch')
     for (const roundId of ['put_model_score_in_app', 'survive_connection_spike', 'analyze_live_orders_without_slowing_checkout'] as const) {
@@ -80,7 +80,7 @@ describe('deterministic fight-card recommendation', () => {
   })
 
   it('words Round 5’s pooled-path setup for each competitor, so no edition’s card describes another cloud’s product', () => {
-    const fanInTail = ` Each lane then holds exactly 10,000 authenticated client connections from a shared start, keeps them for a 30-second hold, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 verification samples must succeed with no sample retries. 9,999 fails.`
+    const fanInTail = ` Each clock runs from the bell until the server observes exactly 10,000 authenticated client connections held at once. Workers launch clients in waves, with up to ${ROUND_FIVE_MAX_RETRIES} retried logins per lane. During the 30-second hold, all 64 sampled queries must succeed with no sample retries. 9,999 fails.`
     const head = 'Each pooled-path setup clock stops at an exact application transaction from the database-only declared start. '
     const tail = ' The 128-attempt, maximum-64-concurrent check and separate 64-client witness must then pass.'
     const setups = {
@@ -93,7 +93,7 @@ describe('deterministic fight-card recommendation', () => {
         'Lakebase verifies its included pool; the Azure path switches on its built-in PgBouncer and raises its client limit in 2 timed server-parameter changes.',
       ],
       alloydb: [
-        'Lakebase verifies its included pool; the AlloyDB path must first switch on its managed connection pool and raise its client limit, which is most of its clock.',
+        'Both databases start warm. From arm, the app keeps Lakebase awake on its direct host (untimed, fixed 2 CU). At the bell the AlloyDB path must first switch on its managed connection pool and raise its client limit. Before releasing its retained clients, the runner needs a separate probe to commit and close, the update to succeed and the instance settings to match.',
         'Lakebase verifies its included pool; the AlloyDB path switches on its managed connection pool.',
       ],
     }
@@ -148,9 +148,9 @@ describe('deterministic fight-card recommendation', () => {
     )
     expect(round.non_claims).toEqual(expect.arrayContaining([
       // A bell 30 s or more after the arm first has Lakebase answer one query, on its own clock.
-      expect.stringMatching(/^Lakebase dispatches its first retained pooled client at the bell\. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock, because its compute suspends a minute after its last query\./),
+      expect.stringMatching(/^Lakebase dispatches its runner at the bell\. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock, because its compute suspends a minute after its last query\./),
       expect.stringMatching(/RDS Proxy is the AWS managed pooling option selected.*not a universal Aurora or RDS requirement.*direct connections.*PgBouncer.*application pooling were not compared/i),
-      expect.stringMatching(/each independent lane opens exactly 10,000 authenticated retained clients.*holds them for 30 seconds.*9,999 fails/i),
+      expect.stringMatching(/each independent lane opens exactly 10,000 authenticated retained clients in waves.*holds them for 30 seconds.*64 sampled queries during the hold.*9,999 fails/i),
       expect.stringMatching(/PgBouncer product limit is up to 10,000 client connections.*holds exactly that many per lane/i),
     ]))
     expect(round.non_claims?.join(' ')).not.toMatch(
@@ -174,7 +174,7 @@ const SERVER_ROUND_FIVE: Record<'azure' | 'gcp', RoundFiveWords> = {
       performance: 'One server bell to observed exact 10,000 held client connections per lane; runner-local ramp time and peak backend sessions are supporting evidence',
     },
     non_claims: [
-      "Lakebase dispatches its first retained pooled client at the bell. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase's clock, because its compute suspends a minute after its last query. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.",
+      "Lakebase dispatches its runner at the bell. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase's clock, because its compute suspends a minute after its last query. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.",
       'The Azure path performs 2 timed server-parameter changes: PgBouncer on, then its client limit raised to 10,100, which Azure accepts only once PgBouncer is on. The server stands warm, and its PgBouncer is proved off before the bell.',
       "Azure's built-in PgBouncer runs only on General Purpose and Memory Optimized servers, so Azure's lane runs on a D2ds_v5 with twice Lakebase's memory. Direct connections, a self-managed PgBouncer, and application pooling were not compared.",
       'This is one live proof session, not a benchmark.',
@@ -187,8 +187,8 @@ const SERVER_ROUND_FIVE: Record<'azure' | 'gcp', RoundFiveWords> = {
       performance: 'One server bell to observed exact 10,000 held client connections per lane; runner-local ramp time and peak backend sessions are supporting evidence',
     },
     non_claims: [
-      'Lakebase dispatches its first retained pooled client immediately at the bell. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.',
-      'The AlloyDB path performs 1 timed instance update: its managed connection pool on, with its client limit raised to 10,100 in the same call. The cluster stands warm, and its pool is proved off before the bell.',
+      'Both databases start warm. During Prepare, the App wakes Lakebase and keeps it awake on a separate direct connection, outside the clock. The bell dispatches its runner to the included pooled endpoint.',
+      "The AlloyDB path performs 1 timed instance update: its managed connection pool on, with its client limit raised to 10,100 in the same call. The cluster stands warm, and its pool is proved off before the bell. Its clock includes the runner's separate probe transaction and reply. The probe closes; retained clients start only after the probe commits, the update succeeds and the instance settings match.",
       "AlloyDB's managed pool answers on the instance's private address only, so its lane's pooled-path gate and bout clients run from the lane's runner. AlloyDB's smallest production primary has 16 GiB, four times Lakebase's memory. Direct connections, a self-managed PgBouncer, the AlloyDB Auth Proxy and application pooling were not compared.",
       'This is one live proof session, not a benchmark.',
     ],

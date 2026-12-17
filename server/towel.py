@@ -304,10 +304,10 @@ def adjudicate_round_five_bell_towel(
             "display_value": display,
         }
 
-    public_result = (
-        "Toweled · No exact verified result · No declared winner · "
-        "Comparison incomplete · Margin N/A"
-    )
+    finished = [lane.name for lane in frozen.values() if lane.state == LaneState.VERIFIED]
+    proof = (f"{' and '.join(finished)} completed the 10,000-client hold"
+             if finished else "No exact verified result")
+    public_result = f"Toweled · {proof} · No declared winner · Comparison incomplete · Margin N/A"
     return TowelAdjudication(
         cutoff_ms=None,
         lanes=frozen,
@@ -433,22 +433,25 @@ def adjudicate_towel(
     if len(verified) == 1:
         winner = verified[0]
         opponent = "competitor" if winner == "lakebase" else "lakebase"
-        opponent_result = (
-            f"{opponent} unfinished and censored {cutoff}"
-            if opponent in censored
-            else f"{opponent} had no exact verified result"
-        )
+        # A towel can stop only a running lane. If the other lane already
+        # errored, it cannot turn that error into a loss or a timing floor.
+        if opponent not in censored:
+            detail = (
+                f"{lanes[winner].name} verified; {lanes[opponent].name} did not finish."
+            )
+            return TowelAdjudication(
+                cutoff_ms=cutoff_ms,
+                lanes=frozen,
+                censored_lower_bounds_ms=censored,
+                comparison=ComparisonSnapshot(kind=ComparisonKind.NOT_COMPARABLE, detail=detail),
+                public_result=f"Toweled · {detail} No declared winner · Margin N/A",
+            )
         # The lane that finished wins over one the towel stopped, as at the bout's own limit.
         # Ryan (2026-10-03): "if round 6 finishes in say 15 seconds and AWS is still running
         # after 50 seconds and i throw the towel - Lakebase should be deemed the winner!"
         public_result = (
             f"{lanes[winner].name.upper()} WINS · TOWEL THROWN AT "
             f"{cutoff.removeprefix('>')} · MARGIN IS A LOWER BOUND"
-            if opponent in censored
-            else (
-                f"Toweled · {winner} exact proof preserved · {opponent_result} · "
-                "Adjudicated stoppage · Margin N/A"
-            )
         )
         return TowelAdjudication(
             cutoff_ms=cutoff_ms,
@@ -459,7 +462,7 @@ def adjudicate_towel(
                 winner_lane_id=winner,
                 margin=None,
                 detail=(
-                    f"{winner} exact proof preserved; {opponent_result}. "
+                    f"{winner} exact proof preserved; {opponent} unfinished and censored {cutoff}. "
                     "No speed margin was calculated."
                 ),
             ),

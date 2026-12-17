@@ -169,6 +169,9 @@ export interface BoutView {
   opponent: string
   kind: ResultKind
   contract: RoundContractDecision
+  /** Display clocks, including a Round 5 gate observed before its hold stopped. */
+  lakebaseMs: number | null
+  opponentMs: number | null
   /** True when the number under that lane is a floor, not a time. */
   lakebaseIsLowerBound: boolean
   opponentIsLowerBound: boolean
@@ -230,26 +233,39 @@ export function boutView(receipt: BoutReceipt): BoutView {
     && !receipt.opponent_lane.lower_bound
     ? receipt.opponent_lane.ms
     : null
+  const declared = receipt.outcome === 'declared'
+  const towelled = receipt.outcome === 'stopped_short'
+    && TOWEL_SEALING_EVENTS.has(receipt.sealing_event)
+  // Older R2/3 receipts stored time-to-error as a floor. Keep the raw receipt
+  // intact, but only a declared timeout or a towel certifies a stopped clock.
+  const failedRun = receipt.outcome === 'stopped_short' && !towelled
+    && (receipt.round_id === 'make_schema_change_safely' || receipt.round_id === 'recover_deleted_order')
+  const clock = (lane: LaneReceipt) => failedRun && lane.state === 'failed' ? null : lane.ms
+  const lakebaseMs = clock(receipt.lakebase)
+  const opponentMs = clock(receipt.opponent_lane)
+  // A verified wake against an unsupported challenger is a capability even
+  // on older Round 1 receipts that stopped short of a two-clock comparison.
+  const capabilityGap = lakebaseExact !== null
+    && receipt.opponent_lane.state === 'not_supported'
+    && (declared || towelled || (receipt.round_id === 'wake_idle_app'
+      && receipt.outcome === 'stopped_short' && !receipt.failure))
   const evidence = classifyEvidence({
     lakebase: {
       exactMs: lakebaseExact,
-      lowerBoundMs: receipt.lakebase.lower_bound ? receipt.lakebase.ms : null,
+      lowerBoundMs: receipt.lakebase.lower_bound ? lakebaseMs : null,
       notSupported: receipt.lakebase.state === 'not_supported',
     },
     competitor: {
       exactMs: opponentExact,
-      lowerBoundMs: receipt.opponent_lane.lower_bound ? receipt.opponent_lane.ms : null,
+      lowerBoundMs: receipt.opponent_lane.lower_bound ? opponentMs : null,
       notSupported: receipt.opponent_lane.state === 'not_supported',
     },
-    capabilityGap:
-      lakebaseExact !== null
-      && receipt.opponent_lane.state === 'not_supported'
-      && receipt.outcome === 'declared',
+    capabilityGap,
     cleanupFailure: Boolean(receipt.cleanup_failure),
   })
 
   let comparison: ContractComparison | null = null
-  if (lakebaseExact !== null && opponentExact !== null) {
+  if (declared && lakebaseExact !== null && opponentExact !== null) {
     if (lakebaseExact === opponentExact || declaredRacedTie(receipt)) {
       comparison = { kind: 'tie', winnerLaneId: null, marginMs: null }
     } else {
@@ -260,25 +276,20 @@ export function boutView(receipt: BoutReceipt): BoutView {
       }
     }
   }
-  // Rounds 4 and 6 declare a one-sided result only when the other lane ran out its
-  // whole frozen bound, and the receipt keeps that lane as failed with no time. A
-  // declared receipt with one exact lane is therefore that stoppage; an undeclared one
-  // is a lane that errored, which measured nothing.
-  const racedStoppage = RACED_AWS_ROUNDS.has(receipt.round_id)
-    && comparison === null
-    && receipt.outcome === 'declared'
-    && evidence.exactLane !== null
-    && receipt.opponent_lane.state !== 'not_supported'
-  if (racedStoppage) {
+  // The receipt omits comparison.kind. Only a declared bout can be a
+  // timeout win; older Round 4/6 receipts did not yet store the floor.
+  if (
+    declared && evidence.exactLane && !capabilityGap
+    && (evidence.lowerBoundLane || racesAwsLane(receipt.round_id))
+  ) {
     comparison = { kind: 'adjudicated_stoppage', winnerLaneId: evidence.exactLane, marginMs: null }
   }
   const contract = resolveRoundContract({
     roundId: receipt.round_id,
     evidence,
     comparison,
-    roundContractVerified: receipt.round_id === 'survive_connection_spike'
-      ? receipt.outcome === 'declared'
-      : comparison !== null || evidence.exactLane !== null,
+    roundContractVerified: declared || capabilityGap,
+    towelled,
     terminal: receipt.outcome !== 'pending',
     recordNoEvidence: receipt.outcome === 'stopped_short',
   })
@@ -286,12 +297,8 @@ export function boutView(receipt: BoutReceipt): BoutView {
     ? 'capability'
     : contract.resultStatus === 'declared_comparison'
       ? 'timed'
-      : contract.resultStatus === 'adjudicated_stoppage'
-        ? contract.formalWinner !== 'lakebase'
-          ? 'unproven'
-          : evidence.laneShape === 'exact_and_censored_lower_bound' || racedStoppage
-            ? 'bounded'
-            : 'capability'
+      : contract.resultStatus === 'adjudicated_stoppage' && contract.formalWinner === 'lakebase'
+        ? 'bounded'
         : 'unproven'
 
   const sealed = Date.parse(receipt.sealed_at)
@@ -304,15 +311,17 @@ export function boutView(receipt: BoutReceipt): BoutView {
     opponent: receipt.opponent,
     kind,
     contract,
-    lakebaseIsLowerBound: receipt.lakebase.lower_bound,
-    opponentIsLowerBound: receipt.opponent_lane.lower_bound,
+    lakebaseMs,
+    opponentMs,
+    lakebaseIsLowerBound: evidence.lakebase.lowerBoundMs !== null,
+    opponentIsLowerBound: evidence.competitor.lowerBoundMs !== null,
     marginMs: contract.marginMs,
     startSkewMs: receipt.start_skew_ms,
-    hadSharedStart: receipt.start_skew_ms !== null && receipt.opponent_lane.ms !== null,
+    hadSharedStart: receipt.start_skew_ms !== null && opponentMs !== null,
     // An attempt that failed before measuring anything is kept on disk as evidence
     // but is not a result, so it must not sit on the board as though it were one.
     scoreable: contract.scorecardEligible
-      && (receipt.has_measurements || receipt.outcome === 'declared'),
+      && (declared || (receipt.has_measurements && (lakebaseMs !== null || opponentMs !== null))),
     sealedAt: Number.isNaN(sealed) ? 0 : sealed,
   }
 }
@@ -323,6 +332,8 @@ export interface RoundGroup {
   roundTitle: string
   /** Oldest first, so a re-run reads as the newest row of its group. */
   bouts: BoutView[]
+  /** The last sealed attempt, even if it produced no clock for the board. */
+  latestAttempt: BoutView | null
   /** True when no bout was run for this round this session. */
   unrun: boolean
   /**
@@ -347,27 +358,25 @@ export interface RoundGroup {
  */
 export function groupByRound(receipts: readonly BoutReceipt[]): RoundGroup[] {
   const byRound = new Map<RoundId, BoutView[]>()
-  const abandoned = new Map<RoundId, number>()
   for (const receipt of receipts) {
+    if (receipt.outcome === 'pending') continue
     const view = boutView(receipt)
-    if (!view.scoreable) {
-      abandoned.set(view.roundId, (abandoned.get(view.roundId) ?? 0) + 1)
-      continue
-    }
     const existing = byRound.get(view.roundId)
     if (existing) existing.push(view)
     else byRound.set(view.roundId, [view])
   }
 
   return ROUND_ORDER.map((roundId) => {
-    const bouts = (byRound.get(roundId) ?? []).slice().sort((a, b) => a.sealedAt - b.sealedAt)
+    const attempts = byRound.get(roundId) ?? []
+    const bouts = attempts.filter((view) => view.scoreable).sort((a, b) => a.sealedAt - b.sealedAt)
     return {
       roundId,
       roundNumber: roundNumber(roundId),
       roundTitle: bouts[0]?.roundTitle ?? roundTitle(roundId),
       bouts,
+      latestAttempt: latestBout(attempts),
       unrun: bouts.length === 0,
-      abandonedOnRecord: abandoned.get(roundId) ?? 0,
+      abandonedOnRecord: attempts.length - bouts.length,
     }
   })
 }
@@ -446,6 +455,8 @@ export interface RoundResult {
   lakebaseIsLowerBound: boolean
   /** True when `opponentMs` is where their clock stood, not a finish time. */
   opponentIsLowerBound: boolean
+  /** A V4 gate timestamp alone says nothing about the following hold. */
+  roundFiveGateNote?: string
   /**
    * True only when the describing bout was ended by a towel. Most floors are not
    * one: a lane stopped at its bound, a finish past it, or a lost ring all leave a
@@ -481,6 +492,7 @@ export interface LiveRound {
 }
 
 function statusOf(bout: BoutView): RoundStatus {
+  if (!bout.scoreable) return 'abandoned'
   if (bout.contract.resultStatus === 'declared_capability') return 'uncontested'
   if (bout.contract.resultStatus === 'adjudicated_stoppage') {
     return bout.contract.formalWinner === 'lakebase'
@@ -496,6 +508,16 @@ function statusOf(bout: BoutView): RoundStatus {
     : bout.contract.formalWinner === 'competitor'
       ? 'competitor_faster'
       : 'no_result'
+}
+
+function roundFiveGateNote(receipt: BoutReceipt): string | undefined {
+  if (receipt.metric !== 'bell_to_10000_observed_ms') return undefined
+  const describe = (lane: LaneReceipt) => {
+    if (lane.lower_bound || lane.ms === null) return 'not reached'
+    if (lane.state === 'verified') return 'hold passed'
+    return lane.state === 'failed' ? 'reached, hold not confirmed' : 'reached, hold interrupted'
+  }
+  return `10,000 clients · Lakebase: ${describe(receipt.lakebase)} · ${receipt.opponent}: ${describe(receipt.opponent_lane)}`
 }
 
 /**
@@ -550,13 +572,11 @@ export function summariseRounds(
       }
     }
 
-    const bout = latestBout(group.bouts)
+    const bout = group.latestAttempt
     if (!bout) {
       return {
         ...base,
-        // An attempt that measured nothing is still an attempt. Saying "not run"
-        // of a round somebody stopped would erase the decision to stop it.
-        status: group.abandonedOnRecord > 0 ? 'abandoned' as const : 'unrun' as const,
+        status: 'unrun' as const,
         opponent: null,
         opponentId: null,
         lakebaseMs: null,
@@ -577,10 +597,11 @@ export function summariseRounds(
       // imply somebody lost.
       opponent: status === 'uncontested' ? null : bout.opponent,
       opponentId: status === 'uncontested' ? null : bout.receipt.opponent_id,
-      lakebaseMs: bout.receipt.lakebase.ms,
-      opponentMs: status === 'uncontested' ? null : bout.receipt.opponent_lane.ms,
+      lakebaseMs: bout.lakebaseMs,
+      opponentMs: status === 'uncontested' ? null : bout.opponentMs,
       lakebaseIsLowerBound: bout.lakebaseIsLowerBound,
       opponentIsLowerBound: bout.opponentIsLowerBound,
+      roundFiveGateNote: status === 'no_result' ? roundFiveGateNote(bout.receipt) : undefined,
       marginMs: bout.marginMs,
       source: 'receipt' as const,
       stoppedShort: bout.receipt.outcome === 'stopped_short',
@@ -729,6 +750,23 @@ export function ledgerVerdict(result: RoundResult): LedgerVerdict {
   const lakebase = { badge: 'LB', name: 'LAKEBASE' }
   const opponent = { badge: 'OPP', name: result.opponent?.toUpperCase() ?? 'OPPONENT' }
   const figure = result.lakebaseMs === null ? null : summaryDuration(result.lakebaseMs)
+  const opponentFigure = result.opponentMs === null ? null : summaryDuration(result.opponentMs)
+
+  // A stoppage can go to either corner. Only its finished lane has a time.
+  const homeFinished = result.status === 'lakebase_finished'
+  if (homeFinished || (result.status === 'competitor_faster'
+    && (result.lakebaseIsLowerBound || result.lakebaseMs === null))) {
+    const stopped = homeFinished ? opponent.name : lakebase.name
+    const floor = homeFinished ? opponentFigure : figure
+    const bound = floor === null ? '' : ` · LOWER BOUND ${floor}`
+    return {
+      winner: homeFinished ? lakebase : opponent,
+      outcome: null,
+      figure: homeFinished ? figure : opponentFigure,
+      qualifier: result.stoppedShort ? 'STOPPED SHORT' : 'MARGIN N/A',
+      laneNote: `${stopped} · UNVERIFIED WHEN STOPPED${bound} · MARGIN N/A`,
+    }
+  }
 
   switch (result.status) {
     case 'lakebase_faster':
@@ -738,29 +776,13 @@ export function ledgerVerdict(result: RoundResult): LedgerVerdict {
       return {
         winner: opponent,
         outcome: null,
-        figure: result.opponentMs === null ? null : summaryDuration(result.opponentMs),
+        figure: opponentFigure,
         qualifier: result.stoppedShort ? 'STOPPED SHORT' : null,
         laneNote: null,
       }
 
     case 'tie':
       return { winner: null, outcome: 'TIE', figure, qualifier: null, laneNote: null }
-
-    case 'lakebase_finished': {
-      // Ours finished, theirs did not. The figure they carry is a floor, so the
-      // round has a winner and no measured distance between the two.
-      const opponent = result.opponent ?? 'THE BLUE CORNER'
-      const bound = result.opponentMs === null
-        ? `${opponent.toUpperCase()} · UNVERIFIED WHEN STOPPED`
-        : `${opponent.toUpperCase()} · UNVERIFIED WHEN STOPPED · LOWER BOUND ${summaryDuration(result.opponentMs)}`
-      return {
-        winner: lakebase,
-        outcome: null,
-        figure,
-        qualifier: result.stoppedShort ? 'STOPPED SHORT' : 'MARGIN N/A',
-        laneNote: `${bound} · MARGIN N/A`,
-      }
-    }
 
     case 'uncontested':
       return {
@@ -781,7 +803,7 @@ export function ledgerVerdict(result: RoundResult): LedgerVerdict {
     case 'no_result':
       // Something was measured and it still could not be declared. The figures
       // are on the receipt; the round has no winner and the ledger says so.
-      return { winner: null, outcome: 'NO RESULT DECLARED', figure: null, qualifier: null, laneNote: null }
+      return { winner: null, outcome: 'NO RESULT DECLARED', figure: null, qualifier: null, laneNote: result.roundFiveGateNote ?? null }
 
     case 'abandoned':
       return {

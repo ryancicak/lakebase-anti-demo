@@ -133,6 +133,8 @@ def test_v4_bell_towel_keeps_a_genuinely_verified_lane_verified() -> None:
     assert result.lanes["lakebase"].state == LaneState.VERIFIED
     assert result.lanes["lakebase"].elapsed_ms == 14_150.0
     assert result.lanes["lakebase"].evidence["verified"] is True
+    assert "Lakebase completed the 10,000-client hold" in result.public_result
+    assert "No declared winner" in result.public_result and result.comparison.margin is None
 
 
 def _lane(lane_id: str, state: LaneState, elapsed_ms: float | None = None) -> LaneSnapshot:
@@ -345,6 +347,26 @@ def test_round_five_towel_does_not_compare_two_exact_setups_without_the_spike() 
             ComparisonKind.ADJUDICATED_STOPPAGE,
             "competitor",
             {"lakebase"},
+            False,
+        ),
+        (
+            RoundId.RECOVER_DELETED_ORDER,
+            LaneState.FAILED,
+            LaneState.VERIFIED,
+            None,
+            ComparisonKind.NOT_COMPARABLE,
+            None,
+            set(),
+            False,
+        ),
+        (
+            RoundId.MAKE_SCHEMA_CHANGE_SAFELY,
+            LaneState.VERIFIED,
+            LaneState.FAILED,
+            None,
+            ComparisonKind.NOT_COMPARABLE,
+            None,
+            set(),
             False,
         ),
         (

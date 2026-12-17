@@ -144,6 +144,41 @@ describe('the proof footer while a bout is armed or running', () => {
 })
 
 describe('the finished proof footer', () => {
+  it.each(MATCHUPS.filter(({ roundId }) => roundId === 'make_schema_change_safely' || roundId === 'recover_deleted_order'))(
+    'withholds Share for a $roundId lane error against $name even with both raw clocks',
+    ({ roundId, competitor }) => {
+      const session = proofSession(roundId, competitor, 'verified')
+      session.state = 'failed'
+      session.failure = 'One lane could not be verified.'
+      session.remembered_result = null
+      session.comparison = null
+      session.lanes.competitor.state = 'failed'
+      session.lanes.competitor.status = 'Could not verify'
+      const footer = renderProof(session)
+      expect(footer.querySelector('.remembered')).toHaveTextContent('NO DECLARED WINNER · COMPARISON INCOMPLETE · MARGIN N/A')
+      expect(footer.querySelector('.proof-share')).toBeNull()
+      fireEvent.click(footer.querySelector<HTMLButtonElement>('.proof-ringside')!)
+      expect(document.querySelector('.ringside-result')).toHaveTextContent(/No result\..*1\.20s/)
+      expect(document.querySelector('.ringside-scoreboard')).not.toHaveTextContent('2.40s')
+    },
+  )
+
+  it('opens Explain without inventing recovery clocks when the towel stopped the recheck', () => {
+    const session = proofSession('recover_deleted_order', alloydb, 'running')
+    session.state = 'towelled'
+    session.towel = {
+      state: 'ready', requested_at: session.updated_at, cutoff_ms: 100, censored_lower_bounds_ms: {},
+      restore_started: false, cleanup_failure: null,
+    }
+    session.comparison = { kind: 'not_comparable' }
+    for (const lane of Object.values(session.lanes)) lane.state = 'towelled'
+    const footer = renderProof(session)
+    expect(footer.querySelector('.proof-share')).toBeNull()
+    fireEvent.click(footer.querySelector<HTMLButtonElement>('.proof-ringside')!)
+    expect(document.querySelector('.ringside-result')).toHaveTextContent(/No result\./)
+    expect(document.querySelector('.ringside-scoreboard')).toBeNull()
+  })
+
   it.each(MATCHUPS)('prints no fair-start contract under the verdict in $roundId against $name', ({ roundId, competitor }) => {
     const footer = renderProof(proofSession(roundId, competitor, 'verified'))
     expect(footer.querySelector('.remembered')).not.toBeNull()

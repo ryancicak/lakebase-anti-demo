@@ -130,7 +130,7 @@ def test_round_five_catalog_supports_both_configured_rds_proxy_matchups() -> Non
     held = next(item for item in ready.metric_specs if item.id == "held_clients_at_gate")
     assert held.role.value == "guardrail"
     assert held.direction.value == "exact"
-    assert "first retained pooled client at the bell." in ready.non_claims[0]
+    assert "dispatches its runner at the bell." in ready.non_claims[0]
     # A bell 30 s or more after the arm first has Lakebase answer one query, on its own clock
     # (runner/connection_spike_runner.py, LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS).
     assert (
@@ -202,10 +202,10 @@ def test_round_five_says_where_lakebase_answers_a_query_before_its_first_client(
     """AWS's and Azure's runners have a Lakebase lane rung 30 s or more after its arm first make
     sure Lakebase answers, on its own clock (runner/connection_spike_runner.py). Google's runner
     switches that wait off (runner/gcp_runner.py), because its App holds the endpoint awake from
-    the arm, so its card still says the first client goes at once."""
+    the arm. The pre-bell hold and the separate timed gate must be disclosed."""
 
     late_bell = (
-        "Lakebase dispatches its first retained pooled client at the bell. If the bell comes 30 "
+        "Lakebase dispatches its runner at the bell. If the bell comes 30 "
         "seconds or more after the fight card was prepared, its runner first has Lakebase answer "
         "one query on a direct connection, on Lakebase's clock, because its compute suspends a "
         "minute after its last query. Native login"
@@ -213,12 +213,14 @@ def test_round_five_says_where_lakebase_answers_a_query_before_its_first_client(
     for cloud in ("aws", "azure"):
         claim = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud=cloud).non_claims[0]
         assert claim.startswith(late_bell), cloud
-    google = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud="gcp").non_claims[0]
-    assert google == (
-        "Lakebase dispatches its first retained pooled client immediately at the bell. Native "
-        "login, ordinary roles, capacity, credentials, and endpoint bindings are prepared "
-        "automatically backstage."
-    )
+    google = round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud="gcp").non_claims
+    assert "Both databases start warm" in google[0]
+    assert "wakes Lakebase" in google[0] and "direct connection, outside the clock" in google[0]
+    assert "probe transaction and reply" in google[1]
+    assert "probe commits, the update succeeds and the instance settings match" in google[1]
+    for cloud in ("aws", "azure", "gcp"):
+        claims = " ".join(round_by_id(RoundId.SURVIVE_CONNECTION_SPIKE, cloud=cloud).non_claims)
+        assert "clients in waves" in claims and "first retained pooled client" not in claims
 
 
 def test_redo_presentation_policy_is_locked_by_round() -> None:

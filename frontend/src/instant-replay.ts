@@ -4,6 +4,7 @@ import { buildRingsideResult, classifyOutcome } from './ringside-cues'
 import { modelScoreEvidence, roundFourLaneLabel, roundFourStackLabel } from './round4'
 import { liveOrderEvidence, roundSixLaneLabel, roundSixStackLabel } from './round6'
 import {
+  ROUND_FIVE_ALLOYDB_START,
   ROUND_FIVE_BELL_PROTOCOL,
   ROUND_FIVE_FANIN_PROTOCOL,
   ROUND_FIVE_SAMPLED_QUERIES,
@@ -128,12 +129,19 @@ function observedMetrics(
 
 function storyState(session: DemoSession): Pick<ReplayTape, 'state' | 'status'> {
   const outcome = classifyOutcome(session)
+  // A stoppage decides the winner, not whether both lanes ran every step.
+  if (outcome.resultStatus === 'adjudicated_stoppage') {
+    return {
+      state: 'partial',
+      status: outcome.status === 'cleanup_failure' ? 'Partial proof · Cleanup failed' : 'Stopped · Partial proof',
+    }
+  }
   if (outcome.status === 'cleanup_failure') {
     return outcome.contractComplete
       ? { state: 'partial', status: 'Proof complete · Cleanup failed' }
       : { state: 'no-result', status: 'No result · Cleanup failed' }
   }
-  if (session.towel) {
+  if (session.towel && !outcome.contractComplete) {
     return outcome.evidence.exactLane
       ? { state: 'partial', status: 'Stopped · Partial proof' }
       : { state: 'no-result', status: 'Stopped · No result' }
@@ -182,15 +190,18 @@ function laneFinish(session: DemoSession, laneId: LaneId, verifiedText: string):
 function towelCall(session: DemoSession): ReplayCall | null {
   const cutoff = finite(session.towel?.cutoff_ms ?? session.towel?.lower_bound_ms)
   if (!session.towel || cutoff === null) return null
+  const { evidence } = classifyOutcome(session)
   const unfinished = LANE_IDS
-    .filter((laneId) => session.lanes[laneId].state !== 'verified' && session.lanes[laneId].state !== 'not_supported')
+    .filter((laneId) => evidence[laneId].lowerBoundMs !== null)
     .map((laneId) => laneName(session, laneId))
-  const who = unfinished.length === 0 ? 'Neither lane' : unfinished.join(' and ')
+  const floor = unfinished.length === 0
+    ? ''
+    : ` ${unfinished.join(' and ')} had not finished, so what you see for ${unfinished.length === 1 ? 'it' : 'them'} is a floor, not a result.`
   return {
     atMs: cutoff,
     lane: 'shared',
     who: 'Towel',
-    text: `Stopped waiting at ${preciseDuration(cutoff)}. ${who} had not finished, so what you see for ${unfinished.length === 1 ? 'it' : 'them'} is a floor, not a result.`,
+    text: `Stopped waiting at ${preciseDuration(cutoff)}.${floor}`,
   }
 }
 
@@ -292,6 +303,13 @@ function roundThreeTape(session: DemoSession): ReplayTape {
     },
     { lakebase: 'Exact result', competitor: 'Exact result' },
   )
+  // A towel during the final recheck can precede the deletion barrier.
+  // There is no lane clock, or evidence that either DELETE ran.
+  if (session.towel && metrics.length === 0) {
+    return finish(session, metrics, [
+      { atMs: null, lane: 'shared', who: 'Recovery', text: 'Neither lane recorded a recovery time.' },
+    ])
+  }
   return finish(session, metrics, [
     bell('Bell. The same order is deleted on both sides at the same instant. The recovery point is one second before.'),
     laneFinish(
@@ -341,7 +359,12 @@ function roundFiveTape(session: DemoSession): ReplayTape {
   const bellRuntime = roundFiveBellRuntime(session)
   const cloud = competitorCloud(session.competitor.id)
   const build = byCompetitor(session.competitor.id, { aurora: 'build an RDS Proxy', rds: 'build an RDS Proxy', azure: 'switch on PgBouncer and raise its client limit', alloydb: 'switch on AlloyDB’s managed connection pool and raise its client limit' })
-  const ready = byCompetitor(session.competitor.id, { aurora: 'The RDS Proxy is built and answering.', rds: 'The RDS Proxy is built and answering.', azure: 'PgBouncer is on and answering.', alloydb: 'The managed pool is on and answering on the private address.' })
+  const ready = byCompetitor(session.competitor.id, {
+    aurora: 'The RDS Proxy is built and answering.',
+    rds: 'The RDS Proxy is built and answering.',
+    azure: 'PgBouncer is on and answering.',
+    alloydb: 'The managed pool is on and answering on the private address. The separate probe committed and closed, the update succeeded and the instance settings matched before client release.',
+  })
 
   // Under the V4 bell runtime the primary clock is the observed
   // bell_to_10000_observed_ms, which stays sticky through a hold, a towel, or a
@@ -417,9 +440,12 @@ function roundFiveTape(session: DemoSession): ReplayTape {
     ) ?? lowerBoundMetric(session, 'competitor', pool),
   ].filter((metric): metric is ReplayMetric => metric !== null)
 
-  const opening = bell(
-    `Bell. Both sides race to hold 10,000 client connections at once. Lakebase connects to its built-in pooler; the ${cloud} path has to ${build} first.`,
-  )
+  const warmStart = byCompetitor(session.competitor.id, {
+    aurora: null, rds: null, azure: null, alloydb: ROUND_FIVE_ALLOYDB_START,
+  })
+  const opening = bell(bellRuntime && warmStart
+    ? `Bell. ${warmStart} Both clocks start. The GCP lane must ${build}.`
+    : `Bell. Both sides race to hold 10,000 client connections at once. Lakebase connects to its built-in pooler; the ${cloud} path has to ${build} first.`)
 
   if (bellRuntime) {
     const calls: Array<ReplayCall | null> = [opening]
@@ -431,11 +457,11 @@ function roundFiveTape(session: DemoSession): ReplayTape {
       const reset = roundFiveServerResetNote(session.lanes[laneId])
       if (readyMs !== null) {
         calls.push(laneCall(session, laneId, readyMs, laneId === 'lakebase'
-          ? 'Pooled path ready. The first client is through the built-in pooler.'
+          ? 'Pooled path ready. Workers open clients in waves through the built-in pooler.'
           : `Pooled path ready. ${ready}`))
       }
       if (rampMs !== null && (readyMs === null || rampMs - readyMs > 50)) {
-        calls.push(laneCall(session, laneId, rampMs, 'Clients start piling in.'))
+        calls.push(laneCall(session, laneId, rampMs, 'Workers open clients in waves.'))
       }
       if (presentation?.timeMs !== null && presentation?.timeMs !== undefined) {
         calls.push(laneCall(session, laneId, presentation.timeMs, '10,000 clients connected and held at once. Clock stops.'))
@@ -514,7 +540,12 @@ function roundSixTape(session: DemoSession): ReplayTape {
   const checkout = total === '—' ? 'The same checkout' : `The same ${total} checkout`
   const awsLane = session.lanes.competitor.state !== 'not_supported'
   const cloud = competitorCloud(session.competitor.id)
-  const coldStack = byCompetitor(session.competitor.id, { aurora: 'DMS and Glue start cold', rds: 'DMS and Glue start cold', azure: 'The Azure data flow starts cold', alloydb: 'The Datastream stream and its Spark batch start cold' })
+  const coldStack = byCompetitor(session.competitor.id, {
+    aurora: 'DMS and Glue start cold',
+    rds: 'DMS and Glue start cold',
+    azure: 'The Azure data flow starts cold',
+    alloydb: 'The Datastream stream and its Spark batch start cold. We request a resume and immediately submit the batch',
+  })
   const metrics = observedMetrics(
     session,
     {

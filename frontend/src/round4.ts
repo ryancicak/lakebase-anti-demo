@@ -163,6 +163,10 @@ function runningLaneRegresses(current: LaneSnapshot, incoming: LaneSnapshot): bo
     const incomingClients = liveClientCount(incoming)
     if (incomingClients !== null && incomingClients < currentClients) return true
   }
+  // The failed progress callback can run just after a timeout. Its elapsed
+  // clock must not displace the authoritative floor on the final snapshot.
+  if (incoming.state === 'failed' && incoming.evidence?.censored === true
+    && current.evidence?.censored !== true) return false
   if (
     laneIsTerminal(current)
     && current.elapsed_ms !== null
@@ -319,6 +323,10 @@ export function acceptsReconciledSession(current: DemoSession, incoming: DemoSes
     )
   ) return false
   const terminalSupersedes = authoritativeRoundFiveTerminal(current, incoming)
+  // The POST and the first settlement event can share a millisecond.
+  if (current.towel && current.towel.state !== 'stopping'
+    && incoming.towel?.state === 'stopping'
+    && incoming.towel.requested_at === current.towel.requested_at) return false
   const towelProgresses = Boolean(
     current.state === 'towelled'
     && incoming.state === 'towelled'

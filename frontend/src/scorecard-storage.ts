@@ -15,6 +15,8 @@ export interface ScorecardEntry {
    */
   round5_protocol?: string
   lakebase_ms: number | null
+  /** Keep lakebase_ms exact for older readers that count any value there as a finish. */
+  lakebase_lower_bound_ms?: number
   competitor_ms: number | null
   competitor_censored?: boolean
   competitor_capability_gap?: boolean
@@ -104,6 +106,9 @@ export function validScorecardEntry(value: unknown): value is ScorecardEntry {
     && typeof item.round_title === 'string' && item.round_title.trim().length > 0
     && typeof item.competitor === 'string' && item.competitor.trim().length > 0
     && finiteTime(item.lakebase_ms)
+    && (item.lakebase_lower_bound_ms === undefined
+      || (item.lakebase_ms === null && typeof item.lakebase_lower_bound_ms === 'number'
+        && finiteTime(item.lakebase_lower_bound_ms)))
     && finiteTime(item.competitor_ms)
     && optionalBoolean(item.competitor_censored)
     && optionalBoolean(item.competitor_capability_gap)

@@ -8,6 +8,7 @@ import App, { BetweenRounds, Finale } from './App'
 import { ApiError, api } from './api/client'
 import { APP_VERSION_LABEL } from './version'
 import { FALLBACK_CATALOG, metricForCorners, stopCondition } from './catalog'
+import { loadScorecard } from './scorecard-storage'
 import { halloweenClock } from './halloween'
 import {
   getCanvasRecordings,
@@ -221,6 +222,7 @@ function ledgerReceipts(): BoutReceipt[] {
       round_id: 'make_schema_change_safely',
       round_title: 'MAKE A SCHEMA CHANGE SAFELY',
       outcome: 'stopped_short',
+      sealing_event: 'towel_finished',
       has_measurements: true,
       lakebase: lane(10_000, 'verified'),
       opponent_lane: lane(90_000, 'incomplete', true),
@@ -1440,6 +1442,10 @@ describe('backstage setup', () => {
     expect(JSON.stringify(towelled)).toBe(snapshotBeforeNavigation)
     expect(towelled.towel?.state).toBe('cleaning')
     expect(towelled.cooldown?.state).toBe('watching')
+    expect(loadScorecard()).toMatchObject([{
+      session_id: towelled.id, lakebase_ms: 7_200, competitor_ms: 55_570,
+      competitor_censored: true, formal_winner: 'lakebase', margin_ms: null,
+    }])
     // No bout is mutated. Round 4's database wake is a POST that changes no bout.
     expect(fetchMock.mock.calls.some(([input, init]) => init?.method && init.method !== 'GET'
       && input !== '/api/rounds/put_model_score_in_app/wake')).toBe(false)
@@ -1512,12 +1518,14 @@ describe('backstage setup', () => {
     expect(window.location.hash).toBe('#setup/card')
   })
 
-  it('rejected V3 SSE snapshots have no UI side effects and trigger authoritative GET', async () => {
-    const base = session('running')
+  function runningRoundFiveSession(): DemoSession {
+    const base = {
+      ...session('running'), run_started_at: '2026-08-25T23:20:00Z', updated_at: '2026-08-25T23:20:05Z',
+    }
     const round = FALLBACK_CATALOG.rounds.find(
       (candidate) => candidate.id === 'survive_connection_spike',
     )!
-    const running: DemoSession = {
+    return {
       ...base,
       round,
       round5_runtime: {
@@ -1526,7 +1534,7 @@ describe('backstage setup', () => {
         bell_id: 'bell-reconcile',
         revision: 8,
         state: 'running',
-        bell_at_utc: base.run_started_at!,
+        bell_at_utc: base.run_started_at,
         lanes: {
           lakebase: {
             id: 'lakebase',
@@ -1567,6 +1575,69 @@ describe('backstage setup', () => {
         },
       },
     }
+  }
+
+  it('records the V4 towel at towel_started and refreshes the same row at cleanup_update', async () => {
+    const running = runningRoundFiveSession()
+    running.competitor = { id: 'alloydb_postgres', name: 'AlloyDB for PostgreSQL', short_name: 'AlloyDB', edition: 'GCP' }
+    running.lanes.competitor.name = 'AlloyDB'
+    const runtime = running.round5_runtime!
+    runtime.lanes.competitor.status = 'Switching on the managed pool'
+    const stopped = roundFiveTowelCleanupSession()
+    stopped.competitor = running.competitor
+    stopped.lanes.competitor.name = 'AlloyDB'
+    stopped.lanes.lakebase.elapsed_ms = 14_620
+    stopped.round5_setup!.protocol = 'round5-fanin-v4'
+    stopped.round5_setup!.schema_version = 4
+    stopped.round5_setup!.lanes.lakebase!.setup_elapsed_ms = 10
+    stopped.round5_setup!.lanes.competitor!.name = 'AlloyDB + managed pool'
+    stopped.towel!.state = 'stopping'
+    stopped.round5_runtime = {
+      ...runtime, state: 'towelled', revision: runtime.revision + 1,
+      lanes: {
+        lakebase: {
+          ...runtime.lanes.lakebase, phase: 'verified', bell_to_10000_observed_ms: 14_620,
+          elapsed_at_snapshot_ms: 14_620, held_clients: 10_000, clients_authenticated: 10_000,
+          peak_clients_authenticated: 10_000, peak_held_clients: 10_000,
+          clients_initiated: 10_000, sampled_queries_succeeded: 64, status: 'Exact lane result verified',
+        },
+        competitor: { ...runtime.lanes.competitor, phase: 'cancelled', elapsed_at_snapshot_ms: 70_790 },
+      },
+    }
+    window.sessionStorage.setItem('lakebase-anti-demo:active-session:v1', JSON.stringify({
+      id: running.id, stage: 'proof', resumeStage: 'proof',
+    }))
+    const response = deferred<DemoSession>()
+    vi.spyOn(api, 'throwTowel').mockReturnValue(response.promise)
+    vi.spyOn(api, 'getSession').mockResolvedValue(running)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(FALLBACK_CATALOG)))
+    vi.stubGlobal('EventSource', FakeEventSource)
+    render(<App />)
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+    const source = FakeEventSource.instances[0]
+    fireEvent.click(screen.getByRole('button', { name: /throw in the towel/i }))
+    act(() => source.emit({ sequence: 1, event: 'towel_started', occurred_at: stopped.updated_at, payload: { session: stopped } }))
+    const frozen = {
+      session_id: stopped.id, round5_protocol: 'round5-bell-to-10k-v4',
+      lakebase_ms: 14_620, competitor_ms: 70_790, competitor_censored: true,
+      contract_status: 'comparison_incomplete', formal_winner: null, margin_ms: null,
+    }
+    expect(loadScorecard()).toMatchObject([frozen])
+    const settle = (sequence: number, state: 'failed' | 'ready') => {
+      const towel = { ...stopped.towel!, state, cleanup_failure: state === 'failed' ? 'Cleanup failed' : null }
+      const snapshot = { ...stopped, towel, updated_at: `2026-08-25T23:22:0${sequence}Z` }
+      act(() => source.emit({ sequence, event: 'cleanup_update', occurred_at: snapshot.updated_at, payload: { session: snapshot } }))
+    }
+    settle(2, 'failed')
+    expect(loadScorecard()).toMatchObject([{ ...frozen, contract_status: 'cleanup_failure' }])
+    settle(3, 'ready')
+    await act(async () => response.resolve(stopped))
+    expect(screen.getByText('Toweled · Result frozen')).toBeVisible()
+    expect(loadScorecard()).toMatchObject([frozen])
+  })
+
+  it('rejected V3 SSE snapshots have no UI side effects and trigger authoritative GET', async () => {
+    const running = runningRoundFiveSession()
     window.sessionStorage.setItem('lakebase-anti-demo:active-session:v1', JSON.stringify({
       id: running.id,
       stage: 'proof',
@@ -1870,6 +1941,31 @@ describe('backstage setup', () => {
     // no longer exists.
     expect(card).not.toHaveTextContent(/no corner here is drawn quicker/i)
     expect(card).not.toHaveTextContent(/no live run of this one is on record/i)
+  })
+
+  it('discloses the warm GCP start and timed pool switch on the selected fight card', async () => {
+    const catalog = {
+      ...FALLBACK_CATALOG,
+      competitors: [{ id: 'alloydb_postgres', name: 'AlloyDB for PostgreSQL', short_name: 'AlloyDB', edition: 'GCP' }],
+      rounds: FALLBACK_CATALOG.rounds.map((round) => ({ ...round, competitors: ['alloydb_postgres'] })),
+    }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(catalog)))
+    const user = userEvent.setup()
+    render(<App />)
+
+    await user.click(screen.getByRole('button', { name: /press start/i }))
+    await user.click(await screen.findByRole('radio', { name: /alloydb/i }))
+    await user.click(screen.getByRole('button', { name: /choose the lead voice/i }))
+    await user.click(screen.getByRole('button', { name: /add supporting lenses/i }))
+    await user.click(screen.getByRole('button', { name: /reveal the fight card/i }))
+    await pickRound(user, 'survive_connection_spike')
+    const disclosure = screen.getByText(/both databases start warm/i)
+    expect(disclosure).toBeVisible()
+    expect(disclosure).toHaveTextContent(/from arm.*Lakebase awake.*direct host.*untimed.*fixed 2 CU/i)
+    expect(disclosure).toHaveTextContent(/bell starts AlloyDB’s pool switch.*10,000 held clients/i)
+    expect(disclosure).toHaveTextContent(/separate probe to commit and close.*update to succeed.*instance settings to match/i)
+    await pickRound(user, 'recover_deleted_order')
+    expect(screen.queryByText(/both databases start warm/i)).not.toBeInTheDocument()
   })
 
   it('lets the operator select multiple customer priorities while keeping at least one', async () => {
@@ -7204,6 +7300,10 @@ describe('backstage setup', () => {
     await user.click(await screen.findByRole('button', { name: /prepare fight card/i }))
     await user.click(await screen.findByRole('button', { name: /ring the bell/i }))
     FakeEventSource.instances.at(-1)!.emit({
+      sequence: 8, event: 'lane_update', occurred_at: '2026-08-17T00:12:09Z',
+      payload: { lane_id: 'competitor', state: 'failed', elapsed_ms: 720_005, error: 'Lane exceeded 720 seconds' },
+    })
+    FakeEventSource.instances.at(-1)!.emit({
       sequence: 9,
       event: 'run_finished',
       occurred_at: '2026-08-17T00:12:10Z',
@@ -7217,6 +7317,14 @@ describe('backstage setup', () => {
     expect(awsLane).not.toHaveTextContent('Could not verify')
     expect(awsLane).toHaveTextContent(/unverified when stopped.*lower bound/i)
     expect(screen.getByLabelText('Lakebase result')).toHaveTextContent('1.80s')
+    stubReceiptCanvas()
+    await user.click(screen.getByRole('button', { name: /share the receipt/i }))
+    const poster = screen.getByLabelText(/poster preview/i)
+    expect(poster).toHaveTextContent('>720.00s')
+    expect(poster).not.toHaveTextContent(/718\.20s|sooner|×/i)
+    expect(screen.queryByRole('group', { name: /share card style/i })).not.toBeInTheDocument()
+    await waitFor(() => expect(canvasRecordingWithText(/>720\.00s/)).toBeDefined())
+    expect(canvasRecordingWithText(/718\.20s|sooner|×/i)).toBeUndefined()
   })
 
   it('uses deletion rather than idle as the round two re-do contract', async () => {
@@ -7693,6 +7801,10 @@ describe('backstage setup', () => {
     const opponentLane = screen.getByLabelText('Aurora Serverless v2 result')
     await waitFor(() => expect(opponentLane.querySelector('.lane-time')).toHaveTextContent('>90.00s'))
     expect(screen.getByRole('button', { name: /next round/i })).toBeEnabled()
+    // The POST alone must suffice if Next closes the stream before cleanup.
+    expect(loadScorecard()).toMatchObject([{
+      session_id: eligible.id, competitor_ms: 90_000, competitor_censored: true, cooldown: null,
+    }])
 
     const source = FakeEventSource.instances.at(-1)!
     source.emit({
@@ -7758,14 +7870,10 @@ describe('backstage setup', () => {
     // withheld -- there is nothing to switch between.
     expect(within(receipt).queryByRole('group', { name: /share card style/i })).not.toBeInTheDocument()
 
-    await waitFor(() => {
-      const entries = JSON.parse(
-        window.localStorage.getItem('lakebase-anti-demo:scorecard:v2') ?? '{"entries":[]}',
-      ).entries
-      expect(entries).toEqual(expect.arrayContaining([
-        expect.objectContaining({ session_id: 'session-1', competitor_ms: 90_000, competitor_censored: true }),
-      ]))
-    })
+    expect(loadScorecard()).toMatchObject([{
+      session_id: eligible.id, competitor_ms: 90_000, competitor_censored: true,
+      cooldown: { lakebase_state: 'confirmed_deleted', competitor_ms: 3_000 },
+    }])
 
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', {

@@ -112,17 +112,12 @@ reseals `SetupPhaseContract` (`advisory_request_launch_delay_ms`,
 ## Lakebase lane
 
 The first post-bell external operation is the deterministic `run_lane_v3` dispatch to the dedicated
-Lakebase runner. Its first retained client:
+Lakebase runner. Its four workers open and authenticate retained clients in waves through the
+included pooled endpoint. The first login is a progress milestone, not a special readiness
+transaction. The 64 sampled queries run during the hold. There is no post-bell host discovery,
+STS call, capacity preflight, or standalone verification transaction of the pooled path.
 
-1. connects through the included pooled endpoint;
-2. authenticates and executes the readiness transaction; and
-3. remains client 1 of the 10,000-client set.
-
-Clients 2–10,000 then fan in immediately. There is no post-bell host discovery, STS call, capacity
-preflight, or standalone verification transaction of the pooled path. The one query before client
-1 is the wake below, and only a lane released late makes it.
-
-A Lakebase compute suspends 60 seconds after its last query (the installer's
+On AWS and Azure a Lakebase compute suspends 60 seconds after its last query (the installer's
 `LAKEBASE_SUSPEND_SECONDS`), and the runner's last query before the bell is its observers'
 preflight, made when the arm stages it. So a runner released 30 seconds or more after its workers
 reported ready (`LANE_DATABASE_WAKE_AFTER_DWELL_SECONDS`) first makes sure Lakebase answers: it
@@ -136,11 +131,22 @@ the server going away, or does not answer within 20 seconds, is asked again on a
 At the limit the lane fails as `lakebase_database_wake_timeout`, an error that is not the server
 going away fails it as `lakebase_database_wake_failed`, and a towel ends the wait at once; in all
 three no client is opened. A runner released sooner is released as it always was: its compute
-cannot have suspended. The competitor lane has no such step, because it is released only after its
-pooled path has verified end to end on its own clock. Each wait leaves one
+cannot have suspended. The competitor lane has no such wake step. Each wait leaves one
 `FANIN_DATABASE_WAKE_TRACE_JSON` line in the runner's log: the dwell, the wait, the logins and the
-outcome. The AWS and Azure editions take this step; on Google Cloud the App holds the endpoint
-awake from the arm, so that edition's runner switches it off ([GCP.md](GCP.md)).
+outcome.
+
+## Google Cloud start and gate
+
+Both databases start warm. Prepare wakes Lakebase on its direct host (fixed 2 CU) and keeps it
+awake with a separate connection. This starts before the bell and does not count toward the
+pooled-client target. The GCP runner disables the late-bell wake above. Losing the hold before
+release blocks the launch.
+
+AlloyDB starts with its managed pool off. After the bell its runner probes port 6432 and closes
+that probe connection. The lane does not release retained clients until the probe has committed,
+the pool update has succeeded and the instance settings have been confirmed. The App waits for
+the matching request ID; observation delays count on the lane's clock. See [GCP.md](GCP.md)
+for its TLS and login-retry differences.
 
 ## AWS lane
 
@@ -155,8 +161,8 @@ of these exact gates pass:
   match the claimed warm receipt; and
 - journal ownership and the bout fence are current.
 
-The first competitor client performs the real transaction through that Proxy and remains in the
-10,000-client set. It never waits for Lakebase.
+Once released, the competitor workers use the same client launch and hold checks as Lakebase.
+They do not wait for Lakebase.
 
 ## Physical runners and idempotency
 

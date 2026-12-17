@@ -307,7 +307,7 @@ async def test_derives_a_declared_bout_with_a_margin_from_both_lanes() -> None:
 
 
 async def test_a_failed_opponent_lane_never_becomes_a_margin() -> None:
-    """The Round 2 and Round 3 shape: our lane verified, theirs did not.
+    """Round 1: our lane verified, theirs did not.
 
     The opponent's elapsed value is a lower bound -- where the clock stood when the
     bout stopped -- so subtracting it would manufacture a verdict the orchestrator
@@ -330,6 +330,45 @@ async def test_a_failed_opponent_lane_never_becomes_a_margin() -> None:
     assert receipt.margin_ms is None
     assert receipt.remembered_result is None
     assert receipt.failure == "One or more recovered orders could not be verified."
+
+
+@pytest.mark.parametrize("round_id", [
+    RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER,
+])
+@pytest.mark.parametrize("failed", ["lakebase", "competitor"])
+async def test_only_an_explicit_stoppage_is_a_floor_and_neither_case_has_a_margin(
+    round_id, failed,
+) -> None:
+    snapshot = await verified_round_one_snapshot()
+    snapshot.round = snapshot.round.model_copy(update={"id": round_id})
+    snapshot.state = SessionState.FAILED
+    snapshot.comparison = ComparisonSnapshot(
+        kind=ComparisonKind.MEASURED, winner_lane_id="lakebase",
+        margin=MetricValue(spec_id="elapsed_ms", value=100.0, display_value="100 ms"),
+    )
+    # A stale comparison, even alongside two exact clocks, is not a declaration.
+    assert derive_receipt(snapshot, "session_failed").margin_ms is None
+    lane = snapshot.lanes[failed]
+    lane.state = LaneState.FAILED
+    lane.elapsed_ms = 900_005.0
+    lane.error = "Control plane failure"
+    receipt = derive_receipt(snapshot, "run_finished")
+    stopped = receipt.lakebase if failed == "lakebase" else receipt.opponent_lane
+    assert stopped.ms is None and not stopped.lower_bound
+    assert stopped.reason == lane.error and receipt.margin_ms is None
+    assert receipt.has_measurements  # the finished lane still stands
+
+    snapshot.state = SessionState.VERIFIED
+    snapshot.comparison = ComparisonSnapshot(
+        kind=ComparisonKind.ADJUDICATED_STOPPAGE,
+        winner_lane_id="competitor" if failed == "lakebase" else "lakebase",
+    )
+    lane.error = None
+    lane.evidence = {"censored": True, "lower_bound_ms": 900_000.0}
+    receipt = derive_receipt(snapshot, "run_finished")
+    stopped = receipt.lakebase if failed == "lakebase" else receipt.opponent_lane
+    assert stopped.ms == 900_000.0 and stopped.lower_bound
+    assert receipt.outcome == "declared" and receipt.margin_ms is None
 
 
 async def test_a_capability_gap_records_no_margin_and_no_shared_start() -> None:
@@ -505,11 +544,11 @@ async def test_v4_bell_towel_receipt_reads_the_runtime_not_the_setup_stop() -> N
     receipt = derive_receipt(snapshot, "towel_finished")
 
     assert receipt.metric == "bell_to_10000_observed_ms"
-    # Lakebase reached 10,000 -> its exact bell time is evidence, but a floor
-    # (lower bound), never a verified time, and never the 6ms setup stop.
+    # Lakebase reached 10,000. That gate time is exact; the subsequent
+    # 30-second hold did not verify. Only an unreached gate has a floor.
     assert receipt.lakebase.ms == pytest.approx(14_150.0)
     assert receipt.lakebase.state != "verified"
-    assert receipt.lakebase.lower_bound is True
+    assert receipt.lakebase.lower_bound is False
     # Aurora never reached 10,000 -> censored lower bound.
     assert receipt.opponent_lane.ms == pytest.approx(23_890.0)
     assert receipt.opponent_lane.lower_bound is True

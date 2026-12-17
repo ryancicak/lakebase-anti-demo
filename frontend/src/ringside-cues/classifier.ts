@@ -50,7 +50,9 @@ function nonNegativeNumber(value: unknown): number | null {
 
 function verifiedElapsed(session: DemoSession, laneId: LaneId): number | null {
   const lane = session.lanes[laneId]
-  return lane.state === 'verified' ? nonNegativeNumber(lane.elapsed_ms) : null
+  return lane.state === 'verified' && lane.evidence?.censored !== true
+    ? nonNegativeNumber(lane.elapsed_ms)
+    : null
 }
 
 /**
@@ -122,11 +124,13 @@ function comparisonFor(session: DemoSession): ContractComparison | null {
     }
   }
 
-  if (
+  // Rounds 1–3 can publish a verified pair without a comparison object.
+  // A failed session never gets a comparison from the clocks alone.
+  if (session.state === 'verified' && (
     session.round.id === 'wake_idle_app'
     || session.round.id === 'make_schema_change_safely'
     || session.round.id === 'recover_deleted_order'
-  ) {
+  )) {
     const lakebaseMs = verifiedElapsed(session, 'lakebase')
     const competitorMs = verifiedElapsed(session, 'competitor')
     if (lakebaseMs !== null && competitorMs !== null) {
@@ -193,7 +197,16 @@ function sessionContractVerified(session: DemoSession): boolean {
         : comparisonFor(session) !== null
     case 'make_schema_change_safely':
     case 'recover_deleted_order':
-      return comparisonFor(session) !== null
+      // Cleanup can fail after both lanes finished. Preserve that pair, but
+      // not a stale one-sided ruling on a failed run.
+      if (session.state === 'failed') {
+        return session.cooldown?.state === 'failed'
+          && verifiedElapsed(session, 'lakebase') !== null
+          && verifiedElapsed(session, 'competitor') !== null
+          && session.comparison != null
+      }
+      return (session.state === 'verified' || (session.state === 'towelled' && Boolean(session.towel)))
+        && comparisonFor(session) !== null
     case 'put_model_score_in_app':
     case 'analyze_live_orders_without_slowing_checkout':
       // The verdict is the server's, from the engine's resolution; without the AWS
@@ -213,6 +226,7 @@ function outcomeIdFor(
 ): RingsideOutcomeId {
   const { evidence } = decision
   const oneExact = evidence.exactLane !== null
+  const timedTowel = towelCutoffMs(session) !== null
 
   if (decision.status === 'cleanup_failure') return 'cleanup_failed'
 
@@ -235,9 +249,9 @@ function outcomeIdFor(
           ? 'one_sided_verified'
           : 'no_result'
     case 'recover_deleted_order':
-      return session.towel && evidence.laneShape === 'exact_and_censored_lower_bound'
+      return timedTowel && decision.status === 'adjudicated_stoppage' && evidence.laneShape === 'exact_and_censored_lower_bound'
         ? 'one_sided_towel_lower_bound'
-        : session.towel && !oneExact
+        : timedTowel && evidence.laneShape === 'both_lower_bounds'
           ? 'towel_no_verified_lane'
           : evidence.laneShape === 'both_exact_verified'
             ? 'verified_comparison'
@@ -254,10 +268,13 @@ function outcomeIdFor(
           ? 'verified_comparison'
           : oneExact
             ? 'one_sided_verified'
-            : session.towel && evidence.laneShape === 'both_lower_bounds'
+            : timedTowel && evidence.laneShape === 'both_lower_bounds'
               ? 'towel_no_verified_lane'
               : 'no_result'
     case 'survive_connection_spike':
+      // A bell-runtime stop is never a setup-only proof. Its result line
+      // describes each lane's 10,000-client gate and hold below.
+      if (roundFiveBellRuntime(session) && evidence.laneShape !== 'both_exact_verified') return 'no_result'
       return decision.status === 'declared_comparison'
           ? 'verified_comparison'
           : oneExact
@@ -314,13 +331,13 @@ function oneSidedRoundFiveHeadline(
   if (!exactLane) {
     return 'NO DECLARED WINNER · COMPARISON INCOMPLETE · MARGIN N/A'
   }
-  const unfinishedLane: LaneId = exactLane === 'lakebase' ? 'competitor' : 'lakebase'
   const exactName = winnerName(session, exactLane) ?? exactLane.toUpperCase()
-  const unfinishedName = (
-    session.round5_setup?.lanes?.[unfinishedLane]?.name
-    || session.lanes[unfinishedLane].name
-  ).toUpperCase()
   const exactMs = decision.evidence[exactLane].exactMs
+  if (roundFiveBellRuntime(session)) {
+    return `${exactName} REACHED 10,000 AT ${required(seconds(exactMs), 'bell to 10,000')} · HOLD VERIFIED · NO DECLARED WINNER · COMPARISON INCOMPLETE · MARGIN N/A`
+  }
+  const unfinishedLane: LaneId = exactLane === 'lakebase' ? 'competitor' : 'lakebase'
+  const unfinishedName = laneDisplayName(session, unfinishedLane).toUpperCase()
   const lowerBoundMs = decision.evidence[unfinishedLane].lowerBoundMs
   const unfinished = lowerBoundMs === null
     ? `${unfinishedName} NOT VERIFIED · NO EXACT LOWER BOUND`
@@ -381,22 +398,18 @@ function outcomeHeadline(
   }
   if (decision.status === 'adjudicated_stoppage') {
     const winner = winnerName(session, decision.formalWinner)
-    if (session.towel && decision.evidence.exactLane) {
-      // The lane that finished wins over one the towel stopped (Ryan, 2026-10-03: "Lakebase
-      // should be deemed the winner!"). Each lane's clock is on screen above this line: the
-      // finished lane's exact time and the other's floor.
-      const exactLane = decision.evidence.exactLane
-      const otherLane: LaneId = exactLane === 'lakebase' ? 'competitor' : 'lakebase'
-      const cutoffMs = decision.evidence[otherLane].lowerBoundMs ?? towelCutoffMs(session)
-      return (
-        `${winner ?? exactLane.toUpperCase()} WINS · `
-        + `TOWEL THROWN AT ${required(seconds(cutoffMs), 'towel cutoff')} · MARGIN IS A LOWER BOUND`
-      )
+    if (!winner) return 'NO DECLARED WINNER · MARGIN N/A'
+    const margin = decision.evidence.lowerBoundLane ? 'MARGIN IS A LOWER BOUND' : 'MARGIN N/A'
+    if (session.towel) {
+      // The presenter's cutoff and the unfinished lane's floor need not coincide.
+      const cutoff = seconds(towelCutoffMs(session))
+      return `${winner} WINS · TOWEL THROWN${cutoff ? ` AT ${cutoff}` : ''} · ${margin}`
+    }
+    if (session.round.id === 'make_schema_change_safely' || session.round.id === 'recover_deleted_order') {
+      return `${winner} WINS · ${margin}`
     }
     if (session.remembered_result?.trim()) return session.remembered_result
-    return winner
-      ? `${winner} EXACT PROOF PRESERVED · ADJUDICATED STOPPAGE · MARGIN N/A`
-      : 'NO DECLARED WINNER · MARGIN N/A'
+    return `${winner} EXACT PROOF PRESERVED · ADJUDICATED STOPPAGE · ${margin}`
   }
   if (decision.status === 'declared_capability') {
     const elapsed = required(
@@ -439,6 +452,7 @@ export function classifyOutcome(session: DemoSession): ClassifiedSessionOutcome 
       session.state === 'verified'
       || session.state === 'failed'
       || session.state === 'towelled',
+    towelled: session.state === 'towelled' && Boolean(session.towel),
     recordNoEvidence: Boolean(session.towel),
   })
   const outcome = getResultLine(
@@ -469,7 +483,8 @@ function towelLowerBoundMs(session: DemoSession, laneId: LaneId): number | null 
   const explicit = nonNegativeNumber(session.towel?.censored_lower_bounds_ms?.[laneId])
   if (explicit !== null) return explicit
   if (session.towel?.active_lane === laneId) return towelCutoffMs(session)
-  return nonNegativeNumber(session.lanes[laneId].evidence?.lower_bound_ms)
+  const evidence = session.lanes[laneId].evidence
+  return evidence?.censored === true ? nonNegativeNumber(evidence.lower_bound_ms) : null
 }
 
 function required(value: string | null, token: string): string {
@@ -479,14 +494,17 @@ function required(value: string | null, token: string): string {
   return value
 }
 
-function oneSidedValues(session: DemoSession): Record<string, string> {
-  const lakebaseMs = verifiedElapsed(session, 'lakebase')
-  const verifiedLane: LaneId = lakebaseMs !== null ? 'lakebase' : 'competitor'
+function oneSidedValues(session: DemoSession, classified: ClassifiedSessionOutcome): Record<string, string> {
+  const verifiedLane = classified.evidence.exactLane
+  if (!verifiedLane) throw new Error('One-sided proof has no exact lane.')
   const unverifiedLane: LaneId = verifiedLane === 'lakebase' ? 'competitor' : 'lakebase'
+  const lowerBound = seconds(classified.evidence[unverifiedLane].lowerBoundMs)
   return {
+    ROUND_RESULT: classified.formalWinner ? resultSentence(session, classified.formalWinner) : 'No result.',
     VERIFIED_LANE: laneDisplayName(session, verifiedLane),
-    VERIFIED_SECONDS: required(seconds(verifiedElapsed(session, verifiedLane)), 'VERIFIED_SECONDS'),
+    VERIFIED_SECONDS: required(seconds(classified.evidence[verifiedLane].exactMs), 'VERIFIED_SECONDS'),
     UNVERIFIED_LANE: laneDisplayName(session, unverifiedLane),
+    ...(lowerBound ? { LOWER_BOUND_SECONDS: lowerBound } : {}),
   }
 }
 
@@ -524,14 +542,14 @@ function proofValues(
         )
         const cloud = cloudName(session)
         const [building, build] = byCompetitor(session.competitor.id, {
-          aurora: ['building an RDS Proxy', 'build an RDS Proxy'],
-          rds: ['building an RDS Proxy', 'build an RDS Proxy'],
+          aurora: ['building an RDS Proxy before its first client could connect', 'build an RDS Proxy'],
+          rds: ['building an RDS Proxy before its first client could connect', 'build an RDS Proxy'],
           azure: [
-            'switching on its built-in PgBouncer and raising its client limit',
+            'switching on its built-in PgBouncer and raising its client limit before releasing clients',
             'switch on its built-in PgBouncer and raise its client limit',
           ],
           alloydb: [
-            'switching on its managed connection pool and raising its client limit',
+            'switching on its managed connection pool and raising its client limit, including checks before release',
             'switch on its managed connection pool and raise its client limit',
           ],
         })
@@ -551,7 +569,7 @@ function proofValues(
             ? 'timed from one bell'
             : 'timed from a shared start once both paths were ready',
           SETUP_SENTENCE: bell
-            ? `Of the ${cloud} path's time, ${competitorSetup} went to ${building} before its first client could connect.`
+            ? `Of the ${cloud} path's time, ${competitorSetup} went to ${building}.`
             : `Getting ready came first and is not in those times: Lakebase's pooled path was ready in ${lakebaseSetup}; the ${cloud} path needed ${competitorSetup} to ${build} before its first client could connect.`,
         }
       }
@@ -580,13 +598,11 @@ function proofValues(
         COMPETITOR_NAME: competitorName,
       }
     case 'one_sided_verified':
-      return oneSidedValues(session)
+      return oneSidedValues(session, classified)
     case 'one_sided_towel_lower_bound':
       return {
-        LAKEBASE_SECONDS: required(seconds(verifiedElapsed(session, 'lakebase')), 'LAKEBASE_SECONDS'),
-        COMPETITOR_NAME: competitorName,
+        ...oneSidedValues(session, classified),
         CUTOFF_SECONDS: required(seconds(towelCutoffMs(session)), 'CUTOFF_SECONDS'),
-        LOWER_BOUND_SECONDS: required(seconds(towelLowerBoundMs(session, 'competitor')), 'LOWER_BOUND_SECONDS'),
       }
     case 'one_sided_setup_verified_towel':
       {
@@ -709,9 +725,8 @@ function resultLine(session: DemoSession, classified: ClassifiedSessionOutcome):
 
 /**
  * What happened in a V4 bell Round 5 bout that did not complete its contract
- * (towelled or failed). It replaces the authored `setup_incomplete` / one-sided
- * lines, which say the 10,000-client test never ran -- false when the runtime
- * proves a lane reached 10,000. Reads the same canonical lane view-model as every
+ * (towelled or failed). A lane can have reached 10,000 even when the bout
+ * declared no result. Reads the same canonical lane view-model as every
  * other surface. Returns null for verified bouts and every non-bell session so
  * their authored line is used.
  */
@@ -729,7 +744,7 @@ function roundFiveBellIncompleteResult(
     if (!presentation) return `${name} produced no evidence`
     switch (presentation.semantic) {
       case 'verified':
-        return `${name} verified exactly 10,000 held clients at ${presentation.value}`
+        return `${name} reached 10,000 clients at ${presentation.value} and passed the 30-second hold and 64 checks`
       case 'reached_hold_interrupted':
         return `${name} reached 10,000 clients at ${presentation.value}, but the 30-second hold was interrupted by the towel before it verified`
       case 'reached_hold_failed':
@@ -746,7 +761,7 @@ function roundFiveBellIncompleteResult(
   }
 
   return (
-    `${clause('lakebase')}. ${clause('competitor')}. `
+    `No result. ${clause('lakebase')}. ${clause('competitor')}. `
     + 'The bout stopped before both lanes verified, so there is no winner and no margin.'
   )
 }

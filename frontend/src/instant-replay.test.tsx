@@ -535,6 +535,47 @@ describe('replayTape', () => {
 })
 
 describe('InstantReplay', () => {
+  it.each([
+    ['make_schema_change_safely', 'competitor', 'lakebase'],
+    ['recover_deleted_order', 'lakebase', 'competitor'],
+  ] as const)('keeps a declared %s timeout out of the completed proof sequence', (round, stopped, winner) => {
+    const session = verifiedSession(round)
+    session.lanes[stopped] = {
+      ...session.lanes[stopped], state: 'failed', elapsed_ms: 90_000,
+      status: 'Still running at its bound from the bell · stopped there',
+      evidence: { censored: true, lower_bound_ms: 90_000 },
+    }
+    session.comparison = { kind: 'adjudicated_stoppage', winner_lane_id: winner, margin: null }
+    render(<InstantReplay session={session} roundNumber={ROUND_NUMBERS[round]} onClose={() => undefined} />)
+    expect(screen.getByText('Stopped · Partial proof')).toBeVisible()
+    const story = screen.getByLabelText('Play-by-play')
+    expect(story).toHaveTextContent('>90.00s')
+    expect(story).toHaveTextContent(`${session.lanes[winner].name} won the bout.`)
+    fireEvent.click(screen.getByText(/view full evidence/i))
+    expect(screen.getByText('Required proof sequence · Incomplete')).toBeVisible()
+    expect(document.body).not.toHaveTextContent(/write committed and read back in each copy|Each clock stopped only after/)
+  })
+
+  it('shows the Datastream resume request and immediate Spark submission before waiting for delivery', () => {
+    const session = verifiedSession('analyze_live_orders_without_slowing_checkout')
+    session.competitor = {
+      id: 'alloydb_postgres', name: 'AlloyDB for PostgreSQL', short_name: 'AlloyDB', edition: 'GCP',
+    }
+    session.lanes.competitor.name = session.competitor.short_name
+    session.lanes.competitor.evidence = {
+      ...session.lanes.competitor.evidence,
+      stream_started_at: '2026-11-09T20:00:00Z',
+      spark_batch: 'test-batch',
+    }
+    render(<InstantReplay session={session} roundNumber={6} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Play-by-play')).toHaveTextContent(/request a resume and immediately submit the batch/i)
+    const steps = screen.getByLabelText('Exact proof sequence')
+    expect(steps).toHaveTextContent('Datastream.streams.patch(state=RUNNING) → Dataproc.batches.create(<merge job>)')
+    expect(steps).toHaveTextContent('Spark batch test-batch is submitted immediately after the resume request, without waiting for a file.')
+    expect(steps).toHaveTextContent('Stream resume requested 2026-11-09T20:00:00Z')
+    expect(steps).not.toHaveTextContent(/first file lands|stream resumed /i)
+  })
+
   it.each(Object.entries(ROUND_NUMBERS) as Array<[RoundId, number]>)(
     'renders the clean %s replay as a scoreboard, a tape, and one evidence disclosure',
     (roundId, roundNumber) => {

@@ -16,7 +16,7 @@ import { OUTCOME_IDS } from './types'
  * The three files behind "Explain to the room", pinned so a change to what the room
  * is told is a change to this file too, and shows up in review as one.
  */
-export const RESULT_LINES_SHA256 = '2d3b21d62521b8cff29a78de58ef624406ecaa9fca29fac1d6b17439e0f61c58'
+export const RESULT_LINES_SHA256 = '0856699f34b322d9e58445e59e0869da2a3b87cc356143c1607691578fc50431'
 export const ROLE_LINES_SHA256 = 'fdf066e3110869afb3ab6b40d217ad751adc85445c95c81ea96711cd37acc189'
 export const LENS_LINES_SHA256 = 'de8348a12c26062eca9b1f171047fd2361368bec5c6df7df8d5600b45a5636e6'
 
