@@ -2,17 +2,16 @@
 existed: the replication role and that profile must still hold one password, the one the stream
 logs in to r6 with.
 
-Datastream keeps the password a connection profile was made with until the profile is updated, and
-`gcp_lanes_setup.ensure_connection_profile` reuses a profile it finds as it is. So the run that
-resumes the lane must give the role the password the profile holds, or give the profile the role's
-new one, before the stream logs in. Fakes stand in for Google, the r6 cluster and the warehouse;
-nothing leaves the process.
+Datastream keeps the password its source profile was made with. A retry must prove it still has
+that login without changing the role, even when a previous batch produced all the proof data.
+Fakes stand in for Google, the r6 cluster and the warehouse; nothing leaves the process.
 """
 
 from __future__ import annotations
 
 import re
 import stat
+from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -20,13 +19,22 @@ from urllib.parse import parse_qs
 
 import psycopg
 import pytest
-from test_gcp_lanes_setup import PRESENTED_PEM, PROJECT, FakeApi, _lakebase_rounds, full_manifest
+from test_gcp_lanes_setup import (
+    BACKFILL,
+    HISTORY_COMMIT,
+    PRESENTED_PEM,
+    PROJECT,
+    PROOF_START,
+    FakeApi,
+    _lakebase_rounds,
+    full_manifest,
+)
 from test_gcp_lanes_setup import outputs as lane_outputs
 from test_gcp_manifest import datastream_lane, spark_lane
 
 from server import gcp_lanes_setup, lifecycle
 from server.gcp_api import GcpError, Response
-from server.gcp_datastream import StreamControl
+from server.gcp_datastream import StreamControl, wait_for_new_object
 from server.gcp_lanes_setup import ROUND6_REPLICATION_ROLE, GcpLaneSetupError, install_lanes
 from server.gcp_lifecycle import GcpInputs, Generation
 from server.gcp_manifest import GcpSparkLaneSeal
@@ -48,6 +56,7 @@ class R6Cluster:
 
     def __init__(self, admin_login: str) -> None:
         self.passwords: dict[str, str] = {admin_login: ADMIN_PASSWORD}
+        self.role_writes = 0
         self.publication = False
         self.slot = False
 
@@ -79,6 +88,7 @@ class Cursor:
         self._last = text
         role = ROLE_PASSWORD.search(text)
         if role:
+            self._cluster.role_writes += 1
             self._cluster.passwords[ROUND6_REPLICATION_ROLE] = role.group(1)
         elif text.startswith("CREATE PUBLICATION"):
             self._cluster.publication = True
@@ -162,12 +172,6 @@ class Google(FakeApi):
         return "Succeeded", {}
 
 
-def warehouse(profile: str, warehouse_id: str, statement: str, **_: Any) -> dict[str, Any]:
-    # Every statement answers one row: the count of the baseline order in the history.
-    return {"manifest": {"schema": {"columns": [{"name": "n"}]}},
-            "result": {"data_array": [["1"]]}}
-
-
 async def seeded(_manifest: Any, _password: str) -> None:
     return None
 
@@ -186,24 +190,34 @@ def installation(tmp_path: Any, manifest: Any) -> tuple[Any, Generation]:
     return setup, generation
 
 
-@pytest.mark.parametrize("stop", ["destination profile", "proof batch"])
+@pytest.mark.parametrize(("stop", "record"), [
+    ("destination profile", "intact"), ("proof batch", "intact"),
+    ("registration", "intact"), ("grant", "intact"),
+    ("registration", "missing"), ("registration", "blank"), ("registration", "wrong"),
+])
 def test_a_resumed_round_six_lane_leaves_its_role_and_source_profile_one_working_password(
-    tmp_path, monkeypatch, stop: str,
+    tmp_path, monkeypatch, stop: str, record: str,
 ) -> None:
     # The first run makes the source profile, then stops before Round 6 is sealed: before the
-    # stream exists (Google refuses the destination profile once), or after the stream started
-    # (the proof's merge batch fails once). A second run of the installer on the same generation,
-    # against the same Google and the same cluster, must leave one password that logs in.
+    # stream exists, after its only backfill, or after the merge already committed. Retry on
+    # the same generation a day later: no credential drift, no new changes and no second append.
     manifest = _lakebase_rounds(full_manifest())
     cluster = R6Cluster(manifest.gcp.clusters["r6"].admin_login)
     google = Google(cluster)
     setup, generation = installation(tmp_path, manifest)
-    proofs: list[str] = []
+    starts = iter((PROOF_START, PROOF_START + timedelta(days=1)))
+    statements: list[str] = []
 
-    def proof(*_: Any, **__: Any) -> None:
-        proofs.append("proof")
-        if stop == "proof batch" and len(proofs) == 1:
-            raise GcpLaneSetupError("Round 6's merge batch's proof batch ended FAILED")
+    def warehouse(profile: str, warehouse_id: str, statement: str, **_: Any) -> dict[str, Any]:
+        assert HISTORY_COMMIT in google.objects
+        statements.append(statement)
+        if statements.count(statement) == 1 and (
+            (stop == "registration" and statement.startswith("CREATE TABLE"))
+            or (stop == "grant" and statement.startswith("GRANT"))
+        ):
+            raise GcpLaneSetupError(f"{stop} failed")
+        return {"manifest": {"schema": {"columns": [{"name": "n"}]}},
+                "result": {"data_array": [["1"]]}}
 
     async def connect(material: Any, *, autocommit: bool = False) -> Connection:
         cluster.login(material.user, material.password)
@@ -214,13 +228,16 @@ def test_a_resumed_round_six_lane_leaves_its_role_and_source_profile_one_working
     monkeypatch.setattr(gcp_lanes_setup, "seed_lane_clusters", seeded)
     monkeypatch.setattr(gcp_lanes_setup, "ensure_round4_lane",
                         lambda *a, **k: GcpSparkLaneSeal(**spark_lane()))
-    monkeypatch.setattr(gcp_lanes_setup, "prove_batch", proof)
+    monkeypatch.setattr(gcp_lanes_setup, "wait_for_new_object",
+                        partial(wait_for_new_object, bound_seconds=0))
     # The instance's port is never dialed: the certificate it presents verifies itself.
     monkeypatch.setattr(gcp_lanes_setup, "ensure_round6_lane", partial(
         gcp_lanes_setup.ensure_round6_lane, certificate=lambda host, port: PRESENTED_PEM,
-        verifies=lambda host, port, ca: True))
+        verifies=lambda host, port, ca: True, now=lambda: next(starts)))
     if stop == "destination profile":
         google.refused.add(DESTINATION_PROFILE)
+    elif stop == "proof batch":
+        google.batch_state = "FAILED"
     lines: list[str] = []
 
     with pytest.raises(GcpError if stop == "destination profile" else GcpLaneSetupError):
@@ -229,16 +246,51 @@ def test_a_resumed_round_six_lane_leaves_its_role_and_source_profile_one_working
     assert SOURCE_PROFILE in google.profiles
     assert load_manifest(generation.manifest).gcp.round6 is None
     first = google.logins[SOURCE_PROFILE][1]
-    assert google.streams.get(STREAM) == (None if stop == "destination profile" else "RUNNING")
+    assert google.streams.get(STREAM) == (None if stop == "destination profile" else "PAUSED")
+    assert (HISTORY_COMMIT in google.objects) == (stop in ("registration", "grant"))
 
+    if record != "intact":
+        # Both proof artifacts are present. They say nothing about the next stream login.
+        assert google.files == [BACKFILL] and HISTORY_COMMIT in google.objects
+        path = generation.root / gcp_lanes_setup.ROUND6_REPLICATION_PASSWORD_FILE
+        if record == "missing":
+            path.unlink()
+        else:
+            path.write_text(" \n" if record == "blank" else "Wrong-Pw1", encoding="utf-8")
+        before = len(google.calls)
+        error = psycopg.OperationalError if record == "wrong" else GcpLaneSetupError
+        with pytest.raises(error, match="password") as refused:
+            install_lanes(setup, load_manifest(generation.manifest), lane_outputs(),
+                          echo=lines.append, api=google, workspace=object())  # type: ignore[arg-type]
+        assert first not in str(refused.value)
+        assert len(google.calls) == before and google.streams[STREAM] == "PAUSED"
+        assert load_manifest(generation.manifest).gcp.round6 is None
+        assert cluster.role_writes == 1 and google._logs_in(SOURCE_PROFILE)
+        if record == "missing":
+            assert not path.exists()
+        elif record == "blank":
+            assert path.read_text(encoding="utf-8") == " \n"
+        # Restoring the original record lets setup finish without a second backfill.
+        path.write_text(first, encoding="utf-8")
+
+    google.batch_state = "SUCCEEDED"
     sealed = install_lanes(setup, load_manifest(generation.manifest), lane_outputs(),
                            echo=lines.append, api=google, workspace=object())  # type: ignore[arg-type]
     assert sealed.gcp.round6 is not None and sealed.gcp.round6.source_profile == SOURCE_PROFILE
-    # The second run found the source profile and made no other.
+    assert google.files == [BACKFILL]
+    assert [move[1] for call, move in google.calls if call == "stream_state"] == [
+        "RUNNING", "PAUSED"]
+    batches = [body for call, body in google.calls if call == "create_batch"]
+    assert len(batches) == (2 if stop == "proof batch" else 1)
+    assert [text.split()[0] for text in statements[-3:]] == ["CREATE", "SELECT", "GRANT"]
+    if stop in ("registration", "grant"):
+        assert any("REUSE" in line and "Delta commit" in line for line in lines)
+    # Every retry found the source profile and made no other.
     assert [call[1][0] for call in google.calls if call[0] == "create_profile"].count(
         SOURCE_PROFILE) == 1
     username, held = google.logins[SOURCE_PROFILE]
     assert username == ROUND6_REPLICATION_ROLE
+    assert cluster.role_writes == 1
     assert held == cluster.passwords[ROUND6_REPLICATION_ROLE]  # the one password
     # The first bout's resume logs the stream in with it.
     StreamControl(google, sealed.gcp.region, STREAM).resume()  # type: ignore[arg-type]

@@ -17,7 +17,6 @@ import socket
 import ssl
 import struct
 import threading
-import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,7 +25,10 @@ from typing import Any
 
 import pytest
 from test_gcp_api import client, ok, operation
+from test_gcp_lanes_setup import _lakebase_rounds, full_manifest
+from test_gcp_manifest import datastream_lane
 
+from server import gcp_runtime, live_orders
 from server.gcp_api import GcpError, Response
 from server.gcp_datastream import (
     DatastreamLaneError,
@@ -44,8 +46,10 @@ from server.gcp_datastream import (
     wait_for_new_object,
     wait_stream_state,
 )
-from server.gcp_spark import BatchRun
+from server.gcp_spark import ROUND6_MERGE_RUN_SECONDS, BatchRun, SparkLaneError
+from server.gcp_spark_jobs import round6_merge
 from server.live_orders import LiveOrder
+from server.models import CompetitorId
 from server.round6_race import (
     COMPETITOR_LANE,
     LAKEBASE_LANE,
@@ -360,20 +364,22 @@ def test_the_streams_control_pauses_a_reading_stream_and_leaves_a_paused_one_alo
         StreamControl(gone, REGION, "r6-stream").pause()
 
 
-def test_the_streams_first_file_is_the_newest_object_since_the_start() -> None:
+def test_the_streams_first_file_is_an_avro_under_its_own_prefix_since_the_start() -> None:
     since = datetime(2026, 11, 10, 3, 0, tzinfo=UTC)
     older = {"name": "r6/datastream/round6/a.avro", "timeCreated": "2026-11-10T02:59:00Z"}
     newer = {"name": "r6/datastream/round6/b.avro", "timeCreated": "2026-11-10T03:00:24Z"}
     assert new_objects([newer, older], since) == [newer]
-    api, _, _ = client([
-        ("GET", "/b/example-anti-demo-bucket/o?prefix=r6%2Fdatastream%2Fround6",
-         ok({"items": [older]})),
-        ("GET", "/b/example-anti-demo-bucket/o?prefix=r6%2Fdatastream%2Fround6",
+    api, transport, _ = client([
+        ("GET", "/b/example-anti-demo-bucket/o?prefix=r6%2Fdatastream%2Fround6%2F",
+         ok({"items": [older, {**newer, "name": "r6/datastream/round60/other.avro"},
+                       {**newer, "name": "r6/datastream/round6/marker"},
+                       {**newer, "size": "0"}, {**newer, "timeCreated": "unknown"}]})),
+        ("GET", "/b/example-anti-demo-bucket/o?prefix=r6%2Fdatastream%2Fround6%2F",
          ok({"items": [older, newer]})),
     ])
     found = wait_for_new_object(api, "example-anti-demo-bucket", "r6/datastream/round6", since,
                                 sleep=lambda _s: None, clock=lambda: 0.0)
-    assert found["name"].endswith("b.avro")
+    assert found == newer and not transport.script
     assert gs_split("gs://example-anti-demo-bucket/r6/datastream/round6/") == (
         "example-anti-demo-bucket", "r6/datastream/round6")
 
@@ -424,11 +430,19 @@ def test_bucket_policies_and_the_project_number_go_through_the_client() -> None:
 
 # --- The lane through the real engine -------------------------------------------------------------
 
+BELL = datetime(2026, 11, 10, 3, 0, 0, 123456, tzinfo=UTC)
+AVRO_FILES = [
+    ("backfill.avro", int((BELL - timedelta(minutes=1)).timestamp() * 1000)),
+    ("changes.avro", int((BELL + timedelta(seconds=20)).timestamp() * 1000)),
+]
+
 
 class World:
     """The r6 cluster (orders with their commit tick), the stream, and the history they land in."""
 
     def __init__(self) -> None:
+        self.now = BELL
+        self.checkouts_committed = threading.Event()
         self.clock = 0
         self.source: dict[str, tuple[LiveOrder, int]] = {BASELINE.order_id: (BASELINE, 0)}
         self.history: dict[str, tuple[LiveOrder, int]] = {}
@@ -449,6 +463,8 @@ class FakeOrders:
     async def commit(self, order: LiveOrder) -> None:
         self.world.clock += 1
         self.world.source[order.order_id] = (order, self.world.clock)
+        if self.world.clock == 2:
+            self.world.checkouts_committed.set()
 
     async def delete(self, order: LiveOrder) -> None:
         self.world.source.pop(order.order_id, None)
@@ -480,21 +496,22 @@ class FakeHistory:
 
 
 class FakeStream:
-    """`StreamControl`'s verbs: resume is one call that returns at once; pause waits."""
+    """`StreamControl`'s verbs, with an optional barrier before the resume response."""
 
-    def __init__(self, world: World, *, fails: bool = False, resume_delay: float = 0.0) -> None:
+    def __init__(self, world: World, *, fails: bool = False, after_checkouts: bool = False) -> None:
         self.world = world
         self.stream = "r6-stream"
         self.fails = fails
-        # How long the bell's resume call takes in its thread before the batch is submitted.
-        self.resume_delay = resume_delay
+        self.after_checkouts = after_checkouts
 
     def state(self) -> str | None:
         return "FAILED" if self.fails else self.world.stream_state
 
     def resume(self) -> dict[str, Any]:
-        if self.resume_delay:
-            time.sleep(self.resume_delay)
+        if self.after_checkouts:
+            assert self.world.checkouts_committed.wait(timeout=2), "checkouts did not commit"
+            # The stream made the changes file before the client got its response.
+            self.world.now = BELL + timedelta(minutes=1)
         self.world.stream_events.append("resume")
         self.world.stream_state = "RUNNING"
         return {"name": "op"}
@@ -511,20 +528,17 @@ class FakeMergeJob:
     """A merge batch lands the orders committed after the bell once its cold start ends, as long
     as the stream is running."""
 
-    def __init__(self, world: World, *, delay: float = 0.05, ends: str = "SUCCEEDED",
+    def __init__(self, world: World, *, ends: str = "SUCCEEDED",
                  delivers: bool = True) -> None:
         self.world = world
-        self.delay = delay
         self.ends = ends
         self.delivers = delivers
         self.runs: list[dict[str, Any]] = []
         self.parks = 0
 
     def start(self, batch: str, body: dict[str, Any]) -> str:
-        # What the batch will land is what the stream's slot holds: every order committed since
-        # the stream last paused, whether the bell's thread got here before or after the
-        # checkouts committed.
-        self.runs.append({"id": batch, "body": body, "at": time.monotonic(),
+        args = round6_merge.parse_arguments(body["pysparkBatch"]["args"])
+        self.runs.append({"id": batch, "args": args, "reads": 0,
                           "tick": self.world.paused_at, "clock_at_start": self.world.clock,
                           "cancelled": False, "done": False})
         return batch
@@ -532,14 +546,17 @@ class FakeMergeJob:
     def _state(self, run: dict[str, Any]) -> str:
         if run["cancelled"]:
             return "CANCELLED"
-        if time.monotonic() - run["at"] < self.delay:
+        if run["reads"] < 6:  # cold start in verifier reads, not elapsed wall-clock time
             return "RUNNING"
         if (self.ends == "SUCCEEDED" and not run["done"] and self.delivers
                 and self.world.stream_state == "RUNNING"):
-            # The slot held everything committed since the pause, whichever of the bell's calls
-            # (the resume and the batch in their thread, the commits on the loop) ran first.
+            # The slot governs what was captured; the submitted --since governs what Spark
+            # reads. A cutoff taken after resume would miss the replay, even with clock skew.
+            cutoff = round6_merge.since_millis(run["args"].since)
+            files = round6_merge.new_avro_files(AVRO_FILES, cutoff, merged=[])
             for order_id, (order, at) in self.world.source.items():
-                if at > run["tick"]:
+                path = "changes.avro" if at > run["tick"] else "backfill.avro"
+                if path in files:
                     self.world.history[order_id] = (order, at)
             run["done"] = True
         return self.ends
@@ -568,25 +585,27 @@ class WatchedHistory(FakeHistory):
 
     async def holds(self, order: LiveOrder) -> bool:
         for run in self.job.runs:
+            run["reads"] += 1
             self.job._state(run)
         return await super().holds(order)
 
 
-def gcp_lane(**options: Any) -> tuple[Round6DatastreamLane, World, FakeMergeJob]:
+def gcp_lane(*, ends: str = "SUCCEEDED", delivers: bool = True,
+             after_checkouts: bool = False) -> tuple[Round6DatastreamLane, World, FakeMergeJob]:
     world = World()
-    job = FakeMergeJob(world, **{key: value for key, value in options.items()
-                                 if key in ("delay", "ends", "delivers")})
-    stream = FakeStream(world, fails=bool(options.get("stream_fails")),
-                        resume_delay=float(options.get("resume_delay", 0.0)))
-    bodies: list[tuple[datetime, str]] = []
+    job = FakeMergeJob(world, ends=ends, delivers=delivers)
+    stream = FakeStream(world, after_checkouts=after_checkouts)
 
-    def merge_batch(since: datetime, batch: str) -> dict[str, Any]:
-        bodies.append((since, batch))
-        return {"args": ["--since", since.isoformat()]}
+    # Use the App's actual batch builder, without constructing either provider's client.
+    manifest = _lakebase_rounds(full_manifest(round6=datastream_lane()))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(live_orders, "WorkspaceClient", lambda **kw: SimpleNamespace())
+        patch.setattr(gcp_runtime, "app_gcp_client", lambda _manifest: SimpleNamespace())
+        runtime = gcp_runtime.build_gcp_round6_race_engine(manifest, CompetitorId.ALLOYDB_POSTGRES)
 
     lane = Round6DatastreamLane(stream, job, FakeOrders(world),  # type: ignore[arg-type]
-                                WatchedHistory(world, job), merge_batch)
-    world.bodies = bodies  # type: ignore[attr-defined]
+                                WatchedHistory(world, job), runtime.lanes[1]._merge_batch,
+                                now=lambda: world.now)
     return lane, world, job
 
 
@@ -606,6 +625,41 @@ def test_prepare_parks_the_batches_and_pauses_the_stream_and_starts_nothing() ->
     assert world.stream_events == ["pause"] and job.parks == 1 and not job.runs
 
 
+@pytest.mark.parametrize("verb", ["confirm_parked", "park"])
+def test_a_batch_park_failure_does_not_skip_the_pause(monkeypatch, verb) -> None:
+    lane, world, job = gcp_lane()
+    world.stream_state = "RUNNING"
+
+    def refused(_notify: Any) -> None:
+        raise SparkLaneError("cancel refused")
+
+    monkeypatch.setattr(job, "park", refused)
+    with pytest.raises(SparkLaneError, match="cancel refused"):
+        asyncio.run(getattr(lane, verb)(quiet))
+    assert world.stream_events == ["pause"] and world.stream_state == "PAUSED"
+
+
+@pytest.mark.parametrize("cancel_fails", [False, True])
+def test_park_reports_a_pause_failure_even_if_cancel_also_fails(monkeypatch, cancel_fails) -> None:
+    lane, _, job = gcp_lane()
+
+    def cancel(_notify: Any) -> None:
+        raise SparkLaneError("cancel refused")
+
+    def pause(_notify: Any) -> None:
+        raise DatastreamLaneError("pause refused")
+
+    monkeypatch.setattr(lane._stream, "pause", pause)
+    if cancel_fails:
+        monkeypatch.setattr(job, "park", cancel)
+        with pytest.raises(Round6RaceError, match="cancel refused.*pause refused"):
+            asyncio.run(lane.park(quiet))
+    else:
+        with pytest.raises(DatastreamLaneError, match="pause refused"):
+            asyncio.run(lane.park(quiet))
+        assert job.parks == 1
+
+
 def test_a_stream_that_never_started_refuses_to_arm_by_name() -> None:
     lane, world, _ = gcp_lane()
     world.stream_state = "NOT_STARTED"
@@ -614,7 +668,7 @@ def test_a_stream_that_never_started_refuses_to_arm_by_name() -> None:
 
 
 def test_a_bout_resumes_the_stream_submits_one_merge_batch_and_verifies() -> None:
-    lane, world, job = gcp_lane(delay=0.05)
+    lane, world, job = gcp_lane()
     race = engine(FakeLane(LAKEBASE_LANE, "Lakebase"), lane)
 
     result = bout(race)
@@ -622,8 +676,9 @@ def test_a_bout_resumes_the_stream_submits_one_merge_batch_and_verifies() -> Non
     # The stream was already paused between bouts, so Prepare moved nothing; the bell resumed it.
     assert world.stream_events == ["resume"]
     assert len(job.runs) == 1 and job.runs[0]["id"].startswith("adr6-")
-    since, batch = world.bodies[0]  # type: ignore[attr-defined]
-    assert batch == job.runs[0]["id"] and since.tzinfo is not None
+    batch = job.runs[0]["id"]
+    since = datetime.fromisoformat(job.runs[0]["args"].since)
+    assert since == BELL and job.runs[0]["args"].run_seconds == ROUND6_MERGE_RUN_SECONDS
     outcome = result.outcomes[COMPETITOR_LANE]
     assert outcome.verified
     # The keys the room's replay reads.
@@ -639,25 +694,37 @@ def test_the_order_lands_when_the_bells_thread_submits_the_batch_after_both_chec
     the checkout and the guardrail's order; on GitHub's runner the thread got there after both.
     The stream's slot holds everything committed since it paused, so the order lands anyway."""
 
-    lane, world, job = gcp_lane(delay=0.05, resume_delay=0.2)
-    result = bout(engine(FakeLane(LAKEBASE_LANE, "Lakebase"), lane))
+    lane, world, job = gcp_lane(after_checkouts=True)
+    result = bout(engine(FakeLane(LAKEBASE_LANE, "Lakebase"), lane, now=lambda: BELL))
 
     # Both checkouts (the bout's and the guardrail's) committed before the batch was submitted.
     assert job.runs[0]["clock_at_start"] == 2 and job.runs[0]["tick"] == 0
+    assert datetime.fromisoformat(job.runs[0]["args"].since) == result.rung_at < world.now
+    assert set(world.history) == {result.order.order_id, result.guardrail_order.order_id}
     outcome = result.outcomes[COMPETITOR_LANE]
     assert outcome.verified, outcome
     assert result.resolution.verdict is Verdict.WIN and result.resolution.winner == LAKEBASE_LANE
 
 
+def test_a_cutoff_taken_after_the_replay_misses_both_checkouts() -> None:
+    # Negative control: the fake must not deliver just because the slot had the two orders.
+    lane, world, job = gcp_lane(after_checkouts=True)
+    world.now = BELL + timedelta(minutes=1)
+    result = bout(engine(FakeLane(LAKEBASE_LANE, "Lakebase"), lane, now=lambda: BELL))
+    assert datetime.fromisoformat(job.runs[0]["args"].since) == world.now > result.rung_at
+    assert not result.outcomes[COMPETITOR_LANE].verified
+    assert world.history == {}
+
+
 def test_a_failed_batch_is_the_lanes_failure() -> None:
-    lane, _, _ = gcp_lane(delay=0.02, ends="FAILED")
+    lane, _, _ = gcp_lane(ends="FAILED")
     result = bout(engine(FakeLane(LAKEBASE_LANE, "Lakebase"), lane))
     outcome = result.outcomes[COMPETITOR_LANE]
     assert not outcome.verified and outcome.failure == "The Spark batch ended Failed"
 
 
 def test_a_batch_that_succeeded_without_the_order_ends_the_lane_rather_than_censor_it() -> None:
-    lane, _, _ = gcp_lane(delay=0.02, delivers=False)
+    lane, _, _ = gcp_lane(delivers=False)
     result = bout(engine(FakeLane(LAKEBASE_LANE, "Lakebase"), lane))
     outcome = result.outcomes[COMPETITOR_LANE]
     assert not outcome.verified and not outcome.timed_out
@@ -665,7 +732,7 @@ def test_a_batch_that_succeeded_without_the_order_ends_the_lane_rather_than_cens
 
 
 def test_a_failed_stream_is_the_lanes_failure() -> None:
-    lane, world, job = gcp_lane(delay=10.0)
+    lane, world, job = gcp_lane()
     asyncio.run(lane.start())
     assert asyncio.run(lane.failure()) is None
     stream = FakeStream(world, fails=True)

@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +24,7 @@ from test_manifest_v9 import gcp_manifest
 
 from server import gcp_lanes_setup, lifecycle
 from server.gcp_api import Response
+from server.gcp_datastream import wait_for_new_object, wait_stream_state
 from server.gcp_inventory import (
     InventoryScope,
     NamedResource,
@@ -55,6 +58,7 @@ from server.gcp_lanes_setup import (
 from server.gcp_lifecycle import GcpInputs, Generation
 from server.gcp_manifest import AlloyDbEnvironmentSeal, GcpDatastreamLaneSeal, GcpSparkLaneSeal
 from server.gcp_spark import BatchRun, history_location
+from server.gcp_spark_jobs import round6_merge
 from server.gcp_uninstall import remove_lanes
 from server.manifest import save_manifest
 from server.models import RoundId
@@ -65,6 +69,10 @@ BUCKET = "example-anti-demo-bucket"
 PREFIXES = {"r4_source": "r4/source", "r6_history": "r6/history", "change_feed": "r6/change-feed",
             "datastream": "r6/datastream", "runner_archive": "r5/runner",
             "spark_jobs": "spark/jobs", "spark_jars": "spark/jars", "uc_managed": "uc/managed"}
+PROOF_START = datetime(2026, 11, 10, 3, tzinfo=UTC)
+BACKFILL = {"name": "r6/datastream/round6/round6_live_orders/2026/11/10/03/00/a.avro",
+            "timeCreated": "2026-11-10T03:00:24Z", "size": "1234"}
+HISTORY_COMMIT = "r6/history/alloydb/_delta_log/00000000000000000000.json"
 
 
 def output_cluster(key: str, number: int) -> dict[str, Any]:
@@ -99,6 +107,8 @@ class FakeApi:
         self.objects: dict[str, int] = {}
         self.profiles: set[str] = set()
         self.streams: dict[str, str] = {}
+        self.files: list[dict[str, str]] = []
+        self.batch_state = "SUCCEEDED"
         self.policy: dict[str, Any] = {"etag": "e1", "bindings": []}
         self.roots: list[str] = []
 
@@ -151,6 +161,8 @@ class FakeApi:
 
     def set_stream_state(self, region: str, stream: str, state: str) -> dict[str, Any]:
         self.calls.append(("stream_state", (stream, state)))
+        if state == "RUNNING" and self.streams[stream] == "NOT_STARTED":
+            self.files.append(dict(BACKFILL))  # one backfill, never repeated on resume
         self.streams[stream] = state
         return {"name": f"operations/{stream}-{state}"}
 
@@ -158,8 +170,19 @@ class FakeApi:
         return "Succeeded", {}
 
     def list_objects(self, bucket: str, prefix: str, **_: Any) -> list[dict[str, Any]]:
-        return [{"name": f"{prefix}/round6_live_orders/2026/11/10/03/00/a.avro",
-                 "timeCreated": "2999-01-01T00:00:00Z"}]
+        return [item for item in self.files if item["name"].startswith(prefix)]
+
+    def list_batches(self, region: str, *, filter: str) -> list[dict[str, Any]]:
+        self.calls.append(("list_batches", filter))
+        return []
+
+    def create_batch(self, region: str, batch: str, body: dict[str, Any]) -> None:
+        self.calls.append(("create_batch", body))
+        if self.batch_state == "SUCCEEDED":
+            self.objects[HISTORY_COMMIT] = 256
+
+    def get_batch(self, region: str, batch: str) -> dict[str, str]:
+        return {"name": batch, "state": self.batch_state}
 
 
 def test_the_coordinator_gets_the_rounds_and_datastreams_addresses_for_its_apply() -> None:
@@ -500,7 +523,7 @@ PRESENTED_PEM = "-----BEGIN CERTIFICATE-----\nbGVhZg==\n-----END CERTIFICATE----
 ROOT_PEM = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
 
 
-def round6_lane(monkeypatch: pytest.MonkeyPatch, api: FakeApi,
+def round6_lane(monkeypatch: pytest.MonkeyPatch, api: FakeApi, *, baseline_count: int = 1,
                 **seams: Any) -> tuple[GcpDatastreamLaneSeal, list[str]]:
     """`ensure_round6_lane` from its SQL to its seal against the fakes: r6's statements, the
     warehouse and the proof batch are stood in for, and nothing leaves the process. Returns the
@@ -527,17 +550,22 @@ def round6_lane(monkeypatch: pytest.MonkeyPatch, api: FakeApi,
         return Connection()
 
     def warehouse(profile: str, warehouse_id: str, statement: str, **_: Any) -> dict[str, Any]:
-        # Every statement answers one row: the count of the baseline order in the history.
+        api.calls.append(("warehouse", statement))
+        assert HISTORY_COMMIT in api.objects  # no UC registration over an empty LOCATION
         return {"manifest": {"schema": {"columns": [{"name": "n"}]}},
-                "result": {"data_array": [["1"]]}}
+                "result": {"data_array": [[str(baseline_count)]]}}
 
     monkeypatch.setattr(lifecycle, "_connect", connect)
     monkeypatch.setattr(lifecycle, "_sql_statement", warehouse)
-    monkeypatch.setattr(gcp_lanes_setup, "prove_batch", lambda *a, **k: None)
+    monkeypatch.setattr(gcp_lanes_setup, "wait_for_new_object",
+                        partial(wait_for_new_object, bound_seconds=0))
     lines: list[str] = []
+    seams.setdefault("echo", lines.append)
+    seams.setdefault("now", lambda: PROOF_START)
+    seams.setdefault("certificate", lambda host, port: PRESENTED_PEM)
+    seams.setdefault("verifies", lambda host, port, ca: ca == PRESENTED_PEM)
     seal = ensure_round6_lane(api, _lakebase_rounds(full_manifest()),  # type: ignore[arg-type]
-                              outputs(), warehouse_id="w", password="Admin-Pw1",
-                              echo=lines.append, **seams)
+                              outputs(), warehouse_id="w", password="Admin-Pw1", **seams)
     return seal, lines
 
 
@@ -591,12 +619,229 @@ def test_a_run_that_finds_round_sixs_source_profile_reads_no_certificate_and_no_
     api = FakeApi()
     api.profiles.add("r6-src-source")
     api.roots = [ROOT_PEM]
-    _, lines = round6_lane(monkeypatch, api,
+    _, lines = round6_lane(monkeypatch, api, replication_password="Kept-Pw1",
                            certificate=lambda host, port: pytest.fail("a certificate was read"),
                            verifies=lambda host, port, ca: pytest.fail("a CA was tried"))
     assert not [call for call in api.calls if call[0] == "roots"]
     assert list(created_profiles(api)) == ["r6-src-bucket"]  # the destination's alone
     assert not [line for line in lines if "certificate" in line or " CA " in line]
+
+
+@pytest.mark.parametrize("supplied", [{}, {"replication_password": " \n"}])
+def test_direct_setup_cannot_replace_a_profiles_missing_password(monkeypatch, supplied):
+    api = FakeApi()
+    api.profiles.add("r6-src-source")
+    api.streams["r6-src-stream"] = "PAUSED"
+    api.files.append(dict(BACKFILL))
+    api.objects[HISTORY_COMMIT] = 256
+    monkeypatch.setattr(gcp_lanes_setup, "new_role_password",
+                        lambda: pytest.fail("generated a replacement password"))
+    with pytest.raises(GcpLaneSetupError, match="replication password"):
+        round6_lane(monkeypatch, api, **supplied)
+    assert not api.calls
+
+
+def test_first_start_needs_a_fresh_avro_file_and_parks_on_timeout(monkeypatch) -> None:
+    api = FakeApi()
+    api.files.append({**BACKFILL, "name": "r6/datastream/round6/note.txt",
+                      "timeCreated": "2026-11-10T04:00:01Z"})
+    # The only Avro is older than this first start. No proof batch or seal is possible.
+    with pytest.raises(GcpLaneSetupError, match="no new Avro file"):
+        round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1))
+    assert api.streams == {"r6-src-stream": "PAUSED"}
+    assert not any(call == "create_batch" for call, _ in api.calls)
+
+
+@pytest.mark.parametrize("inherited", ["PAUSED", "RUNNING"])
+def test_a_previous_backfill_is_reused_without_starting_the_stream(monkeypatch, inherited) -> None:
+    api = FakeApi()
+    api.streams["r6-src-stream"] = inherited
+    api.files.append(dict(BACKFILL))
+    api.objects["r6/history/alloydb/part-0.parquet"] = 100  # not a Delta commit
+    seal, lines = round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1))
+    assert api.streams[seal.stream] == "PAUSED"
+    assert [move[1] for call, move in api.calls if call == "stream_state"] == (
+        ["PAUSED"] if inherited == "RUNNING" else [])
+    assert any("REUSE" in line and BACKFILL["timeCreated"] in line for line in lines)
+    assert not any("first Avro file" in line for line in lines)
+    [body] = [body for call, body in api.calls if call == "create_batch"]
+    args = round6_merge.parse_arguments(body["pysparkBatch"]["args"])
+    assert args.since == round6_merge.EPOCH and args.run_seconds == 0
+
+
+def test_an_interrupted_start_without_a_backfill_still_resumes(monkeypatch) -> None:
+    api = FakeApi()
+    api.streams["r6-src-stream"] = "PAUSED"
+
+    def files(bucket: str, prefix: str) -> list[dict[str, str]]:
+        return [BACKFILL] if api.streams["r6-src-stream"] == "RUNNING" else []
+
+    monkeypatch.setattr(api, "list_objects", files)
+    round6_lane(monkeypatch, api)
+    assert [move[1] for call, move in api.calls if call == "stream_state"] == [
+        "RUNNING", "PAUSED"]
+    [body] = [body for call, body in api.calls if call == "create_batch"]
+    args = round6_merge.parse_arguments(body["pysparkBatch"]["args"])
+    assert datetime.fromisoformat(args.since) == PROOF_START and args.run_seconds == 0
+
+
+def test_the_previous_batch_can_commit_while_the_retry_is_parking_it(monkeypatch) -> None:
+    api = FakeApi()
+    api.streams["r6-src-stream"] = "PAUSED"
+    api.files.append(dict(BACKFILL))
+
+    def finished(region: str, *, filter: str) -> list[dict[str, Any]]:
+        api.objects[HISTORY_COMMIT] = 256
+        return []
+
+    monkeypatch.setattr(api, "list_batches", finished)
+    round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1))
+    assert not any(call in ("stream_state", "create_batch") for call, _ in api.calls)
+    assert any(call == "warehouse" and text.startswith("SELECT") for call, text in api.calls)
+
+
+def test_an_inherited_running_stream_is_paused_even_if_setup_fails_before_start(monkeypatch):
+    api = FakeApi()
+    api.streams["r6-src-stream"] = "RUNNING"
+
+    def broken(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("upload failed")
+
+    monkeypatch.setattr(api, "upload_object", broken)
+    with pytest.raises(OSError, match="upload failed"):
+        round6_lane(monkeypatch, api)
+    assert api.streams["r6-src-stream"] == "PAUSED"
+
+
+@pytest.fixture
+def start_poll(monkeypatch) -> list[float]:
+    ticks = [0.0]
+
+    def advance(seconds: float) -> None:
+        ticks[0] += seconds
+        assert ticks[0] <= 600, "start reconciliation was not bounded"
+
+    monkeypatch.setattr(gcp_lanes_setup, "wait_stream_state", partial(
+        wait_stream_state, sleep=advance, clock=lambda: ticks[0]))
+    return ticks
+
+
+@pytest.mark.parametrize("settled", ["RUNNING", "PAUSED"])
+def test_an_inherited_start_does_not_trigger_a_second_start(monkeypatch, start_poll, settled):
+    api = FakeApi()
+    api.profiles.add("r6-src-source")
+    api.streams["r6-src-stream"] = settled
+    api.files.append(dict(BACKFILL))
+    api.objects[HISTORY_COMMIT] = 256
+    monkeypatch.setattr(gcp_lanes_setup, "ensure_stream", lambda *args, **kwargs: "STARTING")
+    round6_lane(monkeypatch, api, replication_password="Kept-Pw1",
+                now=lambda: PROOF_START + timedelta(hours=1))
+    assert api.streams["r6-src-stream"] == "PAUSED"
+    assert [move[1] for call, move in api.calls if call == "stream_state"] == (
+        ["PAUSED"] if settled == "RUNNING" else [])
+    assert not any(call == "create_batch" for call, _ in api.calls)
+
+
+@pytest.mark.parametrize(("initial", "lag"), [
+    ("NOT_STARTED", ()), ("NOT_STARTED", ("NOT_STARTED",)),
+    ("NOT_STARTED", ("NOT_STARTED", "STARTING")), ("PAUSED", ("PAUSED", "STARTING")),
+])
+def test_even_a_lost_start_response_is_followed_by_a_pause(
+    monkeypatch, start_poll, initial, lag,
+) -> None:
+    api = FakeApi()
+    api.streams["r6-src-stream"] = initial
+    read = api.get_stream
+    move = api.set_stream_state
+    stale = list(lag)
+    saw_running = False
+
+    def delayed(region: str, stream: str) -> dict[str, Any] | None:
+        nonlocal saw_running
+        if api.streams[stream] == "RUNNING":
+            if stale:
+                return {"state": stale.pop(0)}
+            saw_running = True
+        return read(region, stream)
+
+    def lost(region: str, stream: str, state: str) -> dict[str, Any]:
+        if state == "PAUSED" and not saw_running:
+            raise OSError("cannot pause during startup")
+        op = move(region, stream, state)
+        if state == "RUNNING":
+            raise OSError("lost start")
+        return op
+
+    monkeypatch.setattr(api, "get_stream", delayed)
+    monkeypatch.setattr(api, "set_stream_state", lost)
+    with pytest.raises(OSError, match="lost start") as failed:
+        round6_lane(monkeypatch, api)
+    assert not getattr(failed.value, "__notes__", [])
+    assert bool(start_poll[0]) == bool(lag)
+    assert saw_running and not stale
+    assert api.streams["r6-src-stream"] == "PAUSED"
+    assert [move[1] for call, move in api.calls if call == "stream_state"] == [
+        "RUNNING", "PAUSED"]
+
+
+@pytest.mark.parametrize("lag", ["NOT_STARTED", "PAUSED", "STARTING"])
+def test_an_unresolved_start_is_bounded_and_warns_without_replacing_the_error(
+    monkeypatch, start_poll, lag,
+) -> None:
+    api = FakeApi()
+    api.streams["r6-src-stream"] = "PAUSED" if lag == "PAUSED" else "NOT_STARTED"
+    lines: list[str] = []
+
+    def lost(region: str, stream: str, state: str) -> None:
+        assert state == "RUNNING"
+        api.streams[stream] = lag
+        raise OSError("lost start")
+
+    monkeypatch.setattr(api, "set_stream_state", lost)
+    with pytest.raises(OSError, match="lost start") as failed:
+        round6_lane(monkeypatch, api, echo=lines.append)
+    assert start_poll[0] == gcp_lanes_setup.PROOF_START_RECOVERY_SECONDS
+    [warning] = failed.value.__notes__
+    assert warning in lines and "start" in warning.lower() and "may still be running" in warning
+    assert "r6-src-stream" in warning and lag in warning
+
+
+@pytest.mark.parametrize("batch_state", ["FAILED", "SUCCEEDED"])
+def test_pause_failure_blocks_the_seal_without_hiding_a_proof_failure(monkeypatch, batch_state):
+    api = FakeApi()
+    api.batch_state = batch_state
+    move = api.set_stream_state
+    lines: list[str] = []
+
+    def refused(region: str, stream: str, state: str) -> dict[str, Any]:
+        if state == "PAUSED":
+            raise OSError("pause refused")
+        return move(region, stream, state)
+
+    monkeypatch.setattr(api, "set_stream_state", refused)
+    if batch_state == "SUCCEEDED":
+        with pytest.raises(OSError, match="pause refused"):
+            round6_lane(monkeypatch, api, echo=lines.append)
+    else:
+        with pytest.raises(GcpLaneSetupError, match="ended FAILED") as failed:
+            round6_lane(monkeypatch, api, echo=lines.append)
+        assert "pause refused" in failed.value.__notes__[0]
+    assert any("r6-src-stream" in line and "may still be running" in line for line in lines)
+
+
+@pytest.mark.parametrize("copies", [0, 2])
+def test_a_previous_commit_is_not_evidence_of_one_exact_baseline(monkeypatch, copies):
+    api = FakeApi()
+    api.streams["r6-src-stream"] = "RUNNING"
+    api.files.append(dict(BACKFILL))
+    api.objects[HISTORY_COMMIT] = 256
+    with pytest.raises(GcpLaneSetupError, match="exactly one baseline"):
+        round6_lane(monkeypatch, api, baseline_count=copies)
+    assert api.streams["r6-src-stream"] == "PAUSED"
+    assert not any(call == "create_batch" for call, _ in api.calls)
+    statements = [text for call, text in api.calls if call == "warehouse"]
+    assert statements[0].startswith("CREATE TABLE IF NOT EXISTS")
+    assert "proof_nonce = 'round6-baseline'" in statements[-1]
 
 
 #: The error a Datastream create ended in on 2026-12-09, all that its ``error`` said.

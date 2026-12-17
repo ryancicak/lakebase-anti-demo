@@ -42,6 +42,7 @@ from typing import Any
 from .gcp_api import DATASTREAM, GcpClient
 from .gcp_spark import SparkBatchJob, batch_id
 from .live_orders import LiveOrder
+from .reconcile import GCP_RESUME_COMMAND
 from .round6_adf_lane import History, OrderStore, WarehouseHistory
 from .round6_race import COMPETITOR_LANE, Notify, Round6RaceError
 
@@ -296,15 +297,31 @@ def gs_split(uri: str) -> tuple[str, str]:
 def new_objects(objects: Iterable[Mapping[str, Any]], since: datetime) -> list[dict[str, Any]]:
     """The objects created at or after `since`, oldest first."""
 
-    found = []
+    found: list[tuple[datetime, dict[str, Any]]] = []
     for item in objects:
         created = item.get("timeCreated")
         if not isinstance(created, str):
             continue
-        moment = datetime.fromisoformat(created.replace("Z", "+00:00"))
-        if moment >= since:
-            found.append(dict(item))
-    return sorted(found, key=lambda item: str(item.get("timeCreated")))
+        try:
+            moment = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if moment.tzinfo is not None and moment >= since:
+            found.append((moment, dict(item)))
+    return [item for _, item in sorted(found, key=lambda pair: pair[0])]
+
+
+def first_avro_object(
+    api: GcpClient, bucket: str, prefix: str, since: datetime,
+) -> dict[str, Any] | None:
+    """An input the merge can see. A GCS prefix is a string, not a directory boundary."""
+
+    folder = prefix.rstrip("/") + "/"
+    files = (item for item in api.list_objects(bucket, folder)
+             if isinstance(name := item.get("name"), str) and name.startswith(folder)
+             and name.endswith(".avro") and str(item.get("size")) != "0")
+    candidates = new_objects(files, since)
+    return candidates[0] if candidates else None
 
 
 def wait_for_new_object(
@@ -312,16 +329,15 @@ def wait_for_new_object(
     bound_seconds: float = FILE_WAIT_BOUND_SECONDS, poll_seconds: float = FILE_POLL_SECONDS,
     sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """The first object written under `prefix` since `since` (the installer's proof of a start);
-    the bound raises."""
+    """The first Avro file written under `prefix` since `since`; the bound raises."""
 
     started = clock()
     while True:
-        fresh = new_objects(api.list_objects(bucket, prefix), since)
-        if fresh:
-            return fresh[0]
+        fresh = first_avro_object(api, bucket, prefix, since)
+        if fresh is not None:
+            return fresh
         if clock() - started >= bound_seconds:
-            raise DatastreamLaneError(f"no file landed under gs://{bucket}/{prefix} within "
+            raise DatastreamLaneError(f"no Avro file landed under gs://{bucket}/{prefix} within "
                                       f"{bound_seconds:.0f}s")
         sleep(poll_seconds)
 
@@ -421,15 +437,33 @@ class Round6DatastreamLane:
 
         return say
 
+    async def _park_both(self, notify: Notify) -> str | None:
+        """Neither a failed cancellation nor its wait can keep the stream reading."""
+
+        say = self._threaded_notify(notify)
+        batches, state = await asyncio.gather(
+            asyncio.to_thread(self._job.park, say),
+            asyncio.to_thread(self._stream.pause, say),
+            return_exceptions=True,
+        )
+        if isinstance(batches, BaseException):
+            if isinstance(state, BaseException):
+                raise Round6RaceError(f"Spark park failed: {batches}; Datastream pause failed: "
+                                      f"{state}") from batches
+            raise batches
+        if isinstance(state, BaseException):
+            raise state
+        return state
+
     async def confirm_parked(self, notify: Notify) -> None:
         """Park (Prepare): no batch in flight, the stream paused and healthy."""
 
-        say = self._threaded_notify(notify)
-        await asyncio.to_thread(lambda: self._job.park(say))
-        state = await asyncio.to_thread(lambda: self._stream.pause(say))
+        state = await self._park_both(notify)
         if state == STREAM_NOT_STARTED:
-            raise Round6RaceError("Round 6's Datastream stream has never started, so it has no "
-                                  "replication slot to resume from; run 'antidemo gcp-setup' again")
+            raise Round6RaceError(
+                "Round 6's Datastream stream has never started. Check its installation and "
+                f"resume incomplete setup with '{GCP_RESUME_COMMAND}' in the original checkout."
+            )
 
     async def read_source(self, order_id: str) -> LiveOrder | None:
         return await self._orders.read(order_id)
@@ -477,9 +511,7 @@ class Round6DatastreamLane:
         return f"The Spark batch ended {run.state.capitalize()}"
 
     async def park(self, notify: Notify) -> None:
-        say = self._threaded_notify(notify)
-        await asyncio.to_thread(lambda: self._job.park(say))
-        await asyncio.to_thread(lambda: self._stream.pause(say))
+        await self._park_both(notify)
 
     async def delete(self, order: LiveOrder) -> None:
         await self._orders.delete(order)
@@ -530,6 +562,7 @@ __all__ = [
     "StreamControl",
     "certificate_verifies",
     "destination_profile_body",
+    "first_avro_object",
     "gs_split",
     "new_objects",
     "server_certificate",
