@@ -19,6 +19,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import psycopg
 import pytest
@@ -30,6 +31,8 @@ from server.safe_change import (
     SOURCE_CHECK_TRIES,
     SafeChangeNotArmedError,
     SafeChangePhase,
+    SafeChangeProvider,
+    check_source,
     connection_cut,
 )
 from server.safe_change_live import DataPlaneConnectionRefusedError, PsycopgSafeChangeConnection
@@ -102,6 +105,35 @@ def cut_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 def _state(*, closed: bool = False, broken: bool = False) -> SimpleNamespace:
     return SimpleNamespace(closed=closed, broken=broken)
+
+
+async def test_a_socket_lost_during_cancellation_must_not_restart_the_check() -> None:
+    entered = asyncio.Event()
+    connection = SimpleNamespace(broken=False, close=AsyncMock())
+    connect = AsyncMock(return_value=connection)
+    say = AsyncMock()
+
+    async def check(source):
+        if source.broken:
+            pytest.fail("retried a cancelled source check")
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            source.broken = True
+            raise psycopg.OperationalError("connection closed during cancellation") from None
+
+    task = asyncio.create_task(check_source(
+        connect, check, say=say, provider=SafeChangeProvider.LAKEBASE,
+        round_number=2, lane="lakebase", stage="arm",
+    ))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    connect.assert_awaited_once()
+    connection.close.assert_awaited_once()
+    say.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

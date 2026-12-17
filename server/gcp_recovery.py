@@ -53,6 +53,17 @@ class AlloyDbRecoveryAdapter(AlloyDbSafeChangeAdapter):
     async def inspect_recovery(self, plan: RecoveryPlan) -> ArtifactInspection | None:
         return await self.inspect_artifact(plan)  # type: ignore[arg-type]
 
+    async def source_absent_for_cleanup(self, plan: RecoveryPlan) -> bool:
+        """Only a 404 of the source cluster proves its synthetic row cannot remain.
+
+        A missing primary, an unavailable login or an API error proves nothing.
+        The timed lane still requires the entire source to be present and ready.
+        """
+        self._assert_plan(plan)  # type: ignore[arg-type]
+        return await self._call(
+            self._api.get_cluster, self.config.region, self.config.source_cluster,
+        ) is None
+
     async def wait_recovery_point(
         self, plan: RecoveryPlan, recovery_at: datetime, report
     ) -> Mapping[str, object]:
@@ -81,8 +92,3 @@ class AlloyDbRecoveryAdapter(AlloyDbSafeChangeAdapter):
 
     async def abandon_recovery(self, plan: RecoveryPlan) -> None:
         await self.abandon_isolated(plan)  # type: ignore[arg-type]
-
-    async def settle_pending_mutations(self) -> None:
-        """No mutation journal: every write is found again by deterministic name and labels."""
-
-        return None

@@ -287,6 +287,8 @@ async def check_source[C: SafeChangeSqlConnection, T](
 
     tries = 0
     last = ""
+    task = asyncio.current_task()
+    cancels_on_entry = task.cancelling() if task is not None else 0
 
     def log(last_error: str, outcome: str) -> None:
         LOGGER.warning(
@@ -309,6 +311,11 @@ async def check_source[C: SafeChangeSqlConnection, T](
                 cut = connection_cut(error, connection)
                 last = cut or last
                 await _close_quietly(connection)
+                # psycopg can surface the socket's death as OperationalError
+                # while it is processing a cancellation. Retrying then runs
+                # after the deadline or after the lane has lost its lease.
+                if cut and task is not None and task.cancelling() > cancels_on_entry:
+                    raise asyncio.CancelledError from error
                 if cut is None or tries >= SOURCE_CHECK_TRIES:
                     raise
             else:
@@ -1232,6 +1239,7 @@ class SafeChangeEngine:
                     else "The isolated schema change could not be verified"
                 ),
                 started_ns,
+                elapsed_ns=completed_ns,
                 error=error,
             )
             return SafeChangeLaneResult(

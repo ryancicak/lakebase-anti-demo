@@ -110,6 +110,22 @@ async def test_a_copy_whose_contract_label_names_another_contract_is_not_round_t
     assert (await lane.inspect_recovery(PLAN)).owner == "operator@example.com"
 
 
+@pytest.mark.parametrize("state", ["DELETING", "READY"])
+async def test_an_unowned_copy_is_never_deleted_but_a_delete_in_progress_can_clear(state) -> None:
+    from server.coordination import is_retryable_startup_error
+    from server.safe_change import ArtifactInTransitionError
+
+    api = FakeAlloyDb()
+    lane = adapter(api)
+    api.clusters[COPY] = cluster(COPY, state=state, labels={"anti-demo-contract": "other"})
+    artifact = await lane.inspect_recovery(PLAN)
+    refusal = ArtifactInTransitionError if state == "DELETING" else SafeChangeLiveConfigurationError
+    with pytest.raises(refusal, match="does not own") as raised:
+        await lane.delete_recovery(PLAN, artifact, Reports())
+    assert is_retryable_startup_error(raised.value) is (state == "DELETING")
+    assert not api.delete_force
+
+
 async def test_eligibility_waits_for_nothing_and_says_why() -> None:
     api = FakeAlloyDb()
     evidence = await adapter(api).wait_recovery_point(PLAN, RECOVERY_AT, Reports())

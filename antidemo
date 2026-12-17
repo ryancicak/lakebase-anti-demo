@@ -123,6 +123,15 @@ fi
 [[ -z "${AWS_REGION:-}" && -n "${AWS_DEFAULT_REGION:-}" ]] && export AWS_REGION="$AWS_DEFAULT_REGION"
 [[ -z "${AWS_DEFAULT_REGION:-}" && -n "${AWS_REGION:-}" ]] && export AWS_DEFAULT_REGION="$AWS_REGION"
 
+# This launcher runs the operator's local server, not the deployed App (which starts
+# uvicorn directly). Keep a custom deployment name for setup, but do not pass it as
+# a deployment marker to the local process or any of its background workers.
+if [[ "${1:-}" == "serve" || "${1:-}" == "status" ]] \
+  && [[ -n "${ANTI_DEMO_MANIFEST:-}" && -z "${ANTI_DEMO_MANIFEST_JSON:-}" ]] \
+  && [[ "${ANTI_DEMO_ENV:-}" != "databricks-app" ]]; then
+  unset DATABRICKS_APP_NAME
+fi
+
 # ---------------------------------------------------------------------------
 # Say so when there is nothing to serve the AWS rounds with
 # ---------------------------------------------------------------------------

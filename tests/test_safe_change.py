@@ -471,6 +471,7 @@ async def test_lane_error_is_reported_before_the_other_lane_finishes() -> None:
     assert failures[0].error == "isolated endpoint contract rejected"
     result = await run_task
     assert result.lanes["lakebase"].error == failures[0].error
+    assert failures[0].elapsed_ms == result.lanes["lakebase"].elapsed_ms
     lakebase.connect_isolated = original_connect  # type: ignore[method-assign]
 
 

@@ -521,7 +521,7 @@ def _launcher_environment(env_file_body: str, exported: dict[str, str]) -> dict[
         f"{loader}\n"
         + "".join(
             f'printf "%s=%s\\n" {name} "${{{name}:-}}"\n'
-            for name in (*_CARRIED, _NOT_CARRIED)
+            for name in (*_CARRIED, _NOT_CARRIED, "DATABRICKS_APP_NAME")
         )
     )
     with tempfile.TemporaryDirectory() as directory:
@@ -540,6 +540,14 @@ def _launcher_environment(env_file_body: str, exported: dict[str, str]) -> dict[
     return dict(
         line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
     )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not on PATH")
+def test_local_launcher_does_not_confuse_the_apps_name_with_a_deployed_runtime():
+    local = {"ANTI_DEMO_MANIFEST": "/tmp/fixture/manifest.json", "DATABRICKS_APP_NAME": "my-app"}
+    assert not _launcher_environment("", local)["DATABRICKS_APP_NAME"]
+    for deployed in ({"ANTI_DEMO_ENV": "databricks-app"}, {"ANTI_DEMO_MANIFEST_JSON": "{}"}):
+        assert _launcher_environment("", {**local, **deployed})["DATABRICKS_APP_NAME"] == "my-app"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not on PATH")

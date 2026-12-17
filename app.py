@@ -43,7 +43,7 @@ from server.generation_lock import (
     lock_is_held,
     transitional_status_recovery,
 )
-from server.home_cloud import by_cloud, installation_cloud
+from server.home_cloud import by_cloud, installation_cloud, uses_app_identity
 from server.lease import LeaseKeeper
 from server.lifecycle import (
     OperatorIngressDrift,
@@ -84,6 +84,7 @@ from server.readiness import (
     RecoveryState,
     ShowtimeReadinessGate,
 )
+from server.readiness import round_isolation_config as _round_isolation_config
 from server.reap import (
     AwsOrphanDeleter,
     ReapHealth,
@@ -268,15 +269,6 @@ def _coordination_lakebase_endpoint(manifest: DemoManifest) -> str:
     if sealed is not None:
         return sealed.endpoint_name
     return f"projects/{manifest.databricks.project_id}/branches/coordination/endpoints/primary"
-
-
-def _round_isolation_config(manifest: DemoManifest | None) -> tuple[bool, str]:
-    """Enable independent ring fences only for a fully identified per-round install (v7, v8, v9)."""
-    if manifest is None or manifest.manifest_version not in (7, 8, 9):
-        return False, ""
-    if manifest.installation_id is None:
-        raise InvalidStateError("Manifest v7 is missing its installation identity")
-    return True, manifest.installation_id
 
 
 def _round5_lease_ring_key(manifest: DemoManifest | None) -> str:
@@ -826,8 +818,7 @@ def connection_spike_factory_from_manifest(
             resident_transport = Round5ResidentTransport(control_store, dispatcher)
         workspace = (
             WorkspaceClient()
-            if os.environ.get("ANTI_DEMO_ENV") == "databricks-app"
-            or os.environ.get("DATABRICKS_APP_NAME")
+            if uses_app_identity(os.environ)
             else WorkspaceClient(profile=manifest.databricks.profile)
         )
 
@@ -889,8 +880,7 @@ def connection_spike_factory_from_manifest(
             resident_transport = Round5ResidentTransport(control_store, dispatcher)
         workspace = (
             WorkspaceClient()
-            if os.environ.get("ANTI_DEMO_ENV") == "databricks-app"
-            or os.environ.get("DATABRICKS_APP_NAME")
+            if uses_app_identity(os.environ)
             else WorkspaceClient(profile=manifest.databricks.profile)
         )
 

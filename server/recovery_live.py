@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
+from .home_cloud import by_cloud, installation_cloud
 from .manifest import DemoManifest, load_manifest
 from .models import CompetitorId
 from .recovery import (
@@ -1148,16 +1149,18 @@ def build_recovery_engine(
     *,
     cleanup_only: bool = False,
 ) -> RecoveryEngine:
+    from .azure_runtime import build_azure_recovery_engine
+    from .gcp_runtime import build_gcp_recovery_engine
+
     owned = manifest or load_manifest()
-    if getattr(owned, "gcp", None) is not None:
-        # The GCP edition's adapter is the installer track's (Phase 2 wave 2); named, not AWS's.
-        from .gcp_runtime import build_gcp_recovery_engine
-
-        return build_gcp_recovery_engine(owned, cleanup_only=cleanup_only)
-    if getattr(owned, "azure", None) is not None:
-        from .azure_runtime import build_azure_recovery_engine
-
-        return build_azure_recovery_engine(owned, cleanup_only=cleanup_only)
+    builder = by_cloud(
+        installation_cloud(owned),
+        aws=None,
+        azure=build_azure_recovery_engine,
+        gcp=build_gcp_recovery_engine,
+    )
+    if builder is not None:
+        return builder(owned, cleanup_only=cleanup_only)
     safe_change = build_safe_change_engine(
         owned, cleanup_only=cleanup_only, round_number=3
     )

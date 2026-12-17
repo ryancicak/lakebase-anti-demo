@@ -43,18 +43,13 @@ from .gcp_identity import gcloud_token_source, service_credential_token_source
 from .gcp_manifest import GcpManifest
 from .gcp_recovery import AlloyDbRecoveryAdapter
 from .gcp_safe_change import AlloyDbSafeChangeAdapter, config_from_manifest
+from .home_cloud import uses_app_identity as _app_mode
 from .manifest import DemoManifest
 from .models import CompetitorId
 
 
 class GcpRuntimeError(RuntimeError):
     """The GCP installation can't serve this round, for the reason named."""
-
-
-def _app_mode(env: Mapping[str, str]) -> bool:
-    return env.get("ANTI_DEMO_ENV", "").strip() == "databricks-app" or bool(
-        env.get("DATABRICKS_APP_NAME", "").strip()
-    )
 
 
 def gcp_section(manifest: DemoManifest) -> GcpManifest:

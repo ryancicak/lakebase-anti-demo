@@ -61,6 +61,7 @@ from .safe_change import (
     SafeChangePlan,
     SafeChangeProvider,
     SafeChangeSqlConnection,
+    ownership_refusal,
 )
 from .safe_change_live import (
     _SAFE_CHANGE_MANAGER,
@@ -247,9 +248,10 @@ class AlloyDbSafeChangeAdapter:
         #: read at preflight.
         self._source_network: Mapping[str, Any] | None = None
         self._source_primary: Mapping[str, Any] | None = None
-        #: Restore requests a stopped lane left on their way, each still in its thread, until
-        #: Google answers them (`_send_restore`).
+        # Restore submissions are waited out inside the reset lane's own
+        # timeout. Other writes must also drain before a startup lease is released.
         self._restores_in_flight: set[asyncio.Future[Any]] = set()
+        self._writes_in_flight: set[asyncio.Future[Any]] = set()
 
     # Calls ----------------------------------------------------------------------------------------
 
@@ -283,7 +285,7 @@ class AlloyDbSafeChangeAdapter:
         started = self._clock()
         while True:
             try:
-                return await asyncio.to_thread(function, *args, **kwargs)
+                return await self._submit(self._writes_in_flight, function, *args, **kwargs)
             except GcpError as exc:
                 queued = exc.code == "ABORTED" or _QUEUE_REFUSED.search(str(exc)) is not None
                 if not queued or self._clock() - started >= bound_seconds:
@@ -412,27 +414,26 @@ class AlloyDbSafeChangeAdapter:
     async def inspect_artifact(self, plan: SafeChangePlan) -> ArtifactInspection | None:
         self._assert_plan(plan)
         # The copy reads absent only once no restore request into it is still on its way.
-        await self._settle_restores()
+        await self._settle(self._restores_in_flight, "restore")
+        await self.settle_pending_mutations()
         return await self._read_copy(plan)
 
-    async def _settle_restores(self) -> None:
-        """Wait for the restore requests stopped lanes left on their way, within
-        `request_settle_seconds`.
+    async def settle_pending_mutations(self) -> None:
+        """Drain a cancelled instance create or cluster delete before reusing the copy name."""
 
-        Once a request has answered, a copy Google accepted stands under the copy's name, where the
-        read that follows finds it and cleanup deletes it. A request still unanswered at the bound
-        has an outcome nobody knows yet, so the copy's absence is unproven: cleanup is refused and
-        stays pending, and its next attempt waits again.
-        """
+        await self._settle(self._writes_in_flight, "mutation")
 
-        in_flight = [request for request in self._restores_in_flight if not request.done()]
+    async def _settle(self, pending: set[asyncio.Future[Any]], kind: str) -> None:
+        """A submission with no answer may still land. Never cancel it to prove absence."""
+
+        in_flight = [request for request in pending if not request.done()]
         if not in_flight:
             return
         _answered, unanswered = await asyncio.wait(
             in_flight, timeout=self.config.request_settle_seconds)
         if unanswered:
             raise SafeChangeControlPlaneError(
-                f"{_LABEL} restore request sent before the lane stopped has not answered within "
+                f"{_LABEL} {kind} request sent before the lane stopped has not answered within "
                 f"{self.config.request_settle_seconds:.0f} s; cleanup cannot report the copy gone")
 
     async def _read_copy(self, plan: SafeChangePlan) -> ArtifactInspection | None:
@@ -546,7 +547,10 @@ class AlloyDbSafeChangeAdapter:
         while True:
             asked = point if point is not None else self._now() - timedelta(seconds=lag)
             try:
-                operation = await self._send_restore(plan, asked, cluster_body)
+                operation = await self._submit(
+                    self._restores_in_flight, self._api.restore_cluster,
+                    self.config.region, plan.artifact_id, source_cluster=self.config.source_cluster,
+                    point_in_time=asked, cluster_body=cluster_body)
             except GcpError as exc:
                 # A point AlloyDB refuses before it starts the operation comes back here with the
                 # same codes as one it refuses inside it.
@@ -611,16 +615,9 @@ class AlloyDbSafeChangeAdapter:
                 f"{_LABEL} restore is not a ready copy (state {artifact.state or 'unknown'})")
         return artifact
 
-    async def _send_restore(self, plan: SafeChangePlan, asked: datetime,
-                            cluster_body: Mapping[str, Any]) -> Any:
-        """One restore request, sent from a worker thread by the same `asyncio.to_thread` await.
-
-        Cancelling the lane (a towel, or its bound) cannot stop a request whose thread has begun,
-        and Google may accept it after cleanup's first read of the copy's name. So a request the
-        lane stops waiting for is kept in `_restores_in_flight` until it answers, and cleanup reads
-        the copy only after that (`_settle_restores`). A request whose thread had not begun is
-        never sent.
-        """
+    async def _submit(self, pending: set[asyncio.Future[Any]], function: Callable[..., Any],
+                      *args: Any, **kwargs: Any) -> Any:
+        """Cancel an unsent write or keep its worker tracked until Google answers."""
 
         sent: concurrent.futures.Future[Any] = concurrent.futures.Future()
 
@@ -628,29 +625,26 @@ class AlloyDbSafeChangeAdapter:
             if not sent.set_running_or_notify_cancel():
                 return None  # the lane stopped before this thread began: nothing is sent
             try:
-                operation = self._api.restore_cluster(
-                    self.config.region, plan.artifact_id,
-                    source_cluster=self.config.source_cluster, point_in_time=asked,
-                    cluster_body=cluster_body)
+                operation = function(*args, **kwargs)
             except BaseException as exc:
                 sent.set_exception(exc)
                 raise
             sent.set_result(operation)
             return operation
 
+        def answered(future: asyncio.Future[Any]) -> None:
+            pending.discard(future)
+            if not future.cancelled():
+                future.exception()  # the stopped lane cannot read the refusal
+
         try:
             return await asyncio.to_thread(send)
         except asyncio.CancelledError:
             if not sent.cancel():
                 in_flight = asyncio.wrap_future(sent)
-                self._restores_in_flight.add(in_flight)
-                in_flight.add_done_callback(self._restore_answered)
+                pending.add(in_flight)
+                in_flight.add_done_callback(answered)
             raise
-
-    def _restore_answered(self, in_flight: asyncio.Future[Any]) -> None:
-        self._restores_in_flight.discard(in_flight)
-        if not in_flight.cancelled():
-            in_flight.exception()  # read here: the stopped lane is not there to read a refusal
 
     # Connections ----------------------------------------------------------------------------------
 
@@ -710,6 +704,13 @@ class AlloyDbSafeChangeAdapter:
         if current is None:
             return
         if not current.owner or current.run_id != plan.scope.run_id:
+            if current.state in _BEING_DELETED:
+                # Never delete on conflicting labels. A later read can prove
+                # absence without acting on the foreign object (Round 3 too).
+                raise ownership_refusal(
+                    f"{_LABEL} refused to delete a copy this installation does not own",
+                    current.state,
+                )
             raise SafeChangeLiveConfigurationError(
                 f"{_LABEL} refused to delete a copy this installation does not own")
         deadline = self._clock() + self.config.delete_bound_seconds
@@ -758,8 +759,8 @@ class AlloyDbSafeChangeAdapter:
         if current.state in _BEING_DELETED:
             return
         try:
-            await asyncio.to_thread(self._api.delete_cluster, self.config.region,
-                                    plan.artifact_id, force=True)
+            await self._submit(self._writes_in_flight, self._api.delete_cluster,
+                               self.config.region, plan.artifact_id, force=True)
         except GcpError:
             # Best effort inside a short shield: the next Prepare finds the copy by name and
             # deletes it, and the inventory lists it until then.

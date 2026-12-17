@@ -139,16 +139,25 @@ POOL_MODES = frozenset({"session", "transaction"})
 
 
 class GcpError(RuntimeError):
-    """A Google API call failed in a way the caller cannot fix by waiting.
+    """A Google API call failed after the client's own retry budget.
 
     Its message carries Google's status and message and the resource's own name, never the project
     ID or a bearer token: the operator log quotes this server's messages.
     """
 
-    def __init__(self, message: str, *, status: int | None = None, code: str | None = None) -> None:
+    def __init__(self, message: str, *, status: int | None = None, code: str | None = None,
+                 retry_after: float = 0.0) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
+
+    @property
+    def retry_can_clear(self) -> bool:
+        # The startup gate follows the lane errors' causes. An answered throttle
+        # or service outage, unlike a 400/403, can clear on the next fenced reset.
+        return (self.status in (408, 429) or self.status in _RETRIED_STATUSES
+                or self.code == "GCP_TRANSPORT_NO_RESPONSE")
 
 
 class OperationFailed(GcpError):

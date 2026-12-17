@@ -635,8 +635,9 @@ async def test_the_arms_wake_is_the_apps_own_lakebase_login_verify_full_to_the_s
 
     manifest, postgres = WakeManifest(seal()), Postgres()
     workspace = SimpleNamespace(postgres=postgres)
-    deployed = gcp_lakebase_wake(manifest, environment={"DATABRICKS_APP_NAME": "lad-test-app"},  # type: ignore[arg-type]
-                                 workspace=workspace, connector=connector)
+    deployed = gcp_lakebase_wake(
+        manifest, environment={"ANTI_DEMO_ENV": "databricks-app"},  # type: ignore[arg-type]
+        workspace=workspace, connector=connector)
     assert await deployed._connect() == "connection"
     # The App's own Lakebase login, and no profile: a deployed App has none to name.
     assert asked == [(R5_ENDPOINT, "", APP_CLIENT)]
@@ -647,11 +648,12 @@ async def test_the_arms_wake_is_the_apps_own_lakebase_login_verify_full_to_the_s
         "autocommit": True}]
     # The endpoint's state is the Postgres API's, for the round's own endpoint.
     assert deployed._endpoint_state() == "ACTIVE" and postgres.asked == [R5_ENDPOINT]
-    # On a laptop: the round's own provider, as the operator who owns the project.
-    laptop = gcp_lakebase_wake(manifest, environment={}, workspace=workspace,  # type: ignore[arg-type]
-                               connector=connector)
-    await laptop._connect()
-    assert asked[-1] == (R5_ENDPOINT, "lad-test-profile", "operator@example.com")
+    # A laptop may name the App it installs. That alone must not select the App's identity.
+    for env in ({}, {"DATABRICKS_APP_NAME": "lad-test-app"}):
+        laptop = gcp_lakebase_wake(manifest, environment=env, workspace=workspace,  # type: ignore[arg-type]
+                                   connector=connector)
+        await laptop._connect()
+        assert asked[-1] == (R5_ENDPOINT, "lad-test-profile", "operator@example.com")
 
 
 async def test_the_wake_connects_only_to_the_sealed_host_and_needs_the_apps_identity() -> None:
@@ -673,7 +675,7 @@ async def test_the_wake_connects_only_to_the_sealed_host_and_needs_the_apps_iden
     unsealed = WakeManifest(seal())
     unsealed.round4 = None
     with pytest.raises(ConnectionSpikeLiveConfigurationError, match="App's sealed identity"):
-        gcp_lakebase_wake(unsealed, environment={"DATABRICKS_APP_NAME": "lad-test-app"})  # type: ignore[arg-type]
+        gcp_lakebase_wake(unsealed, environment={"ANTI_DEMO_ENV": "databricks-app"})  # type: ignore[arg-type]
 
 
 def test_the_endpoints_state_is_read_off_the_sdk_or_its_json() -> None:

@@ -354,3 +354,35 @@ async def test_a_request_whose_thread_had_not_begun_is_never_sent_and_never_wait
         api.answer.set()
     assert inspected is None
     assert not api.sent.is_set() and api.restore_points == []
+
+
+async def test_a_cancelled_delete_worker_must_settle_before_reusing_the_copy() -> None:
+    api = FakeAlloyDb()
+    api.clusters[PLAN.artifact_id] = cluster(PLAN.artifact_id)
+    lane = AlloyDbSafeChangeAdapter(
+        CONFIG, api=api, password=lambda: "", connector=source_connector, sleep=_sleep,  # type: ignore[arg-type]
+    )
+    entered, finish = threading.Event(), threading.Event()
+
+    def held_delete(region, name, *, force):
+        entered.set()
+        assert finish.wait(5)
+        api.clusters.pop(name)
+        return None
+
+    api.delete_cluster = held_delete  # type: ignore[method-assign]
+    artifact = await lane.inspect_artifact(PLAN)
+    assert artifact is not None
+    deleting = asyncio.create_task(lane.delete_isolated(PLAN, artifact, Reports()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+        settling = asyncio.create_task(lane.settle_pending_mutations())
+        await asyncio.sleep(0)
+        assert not settling.done() and PLAN.artifact_id in api.clusters
+    finally:
+        finish.set()
+    await asyncio.wait_for(settling, 2)
+    assert await lane.inspect_artifact(PLAN) is None

@@ -17,6 +17,7 @@ edition. Everything here is a fact about where Databricks runs, not about the co
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -99,3 +100,13 @@ def installation_cloud(manifest: object) -> InstallationCloud:
     """The cloud a manifest belongs to; a stand-in without the field is the AWS edition's."""
 
     return getattr(manifest, "cloud", "aws")
+
+
+def uses_app_identity(env: Mapping[str, str]) -> bool:
+    """Select the client's runtime, not the App the operator is installing.
+
+    All three App manifests inject this marker. The Azure and GCP installers
+    also export DATABRICKS_APP_NAME on a laptop, where the profile is required.
+    """
+
+    return env.get("ANTI_DEMO_ENV", "").strip() == "databricks-app"

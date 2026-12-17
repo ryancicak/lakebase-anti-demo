@@ -34,7 +34,7 @@ from .aws_auth import (
     validate_runtime_auth,
 )
 from .bout_limit import BOUT_TIME_LIMIT_SECONDS
-from .home_cloud import LAKEBASE_HOST_PATTERN
+from .home_cloud import LAKEBASE_HOST_PATTERN, by_cloud, installation_cloud
 from .lakebase_connect import connect_through_wake
 from .manifest import DemoManifest, load_manifest
 from .models import CompetitorId
@@ -2855,27 +2855,18 @@ def build_safe_change_engine(
     Only bounded timeout tuning is environment-owned.
     """
 
+    from .azure_runtime import build_azure_safe_change_engine
+    from .gcp_runtime import build_gcp_safe_change_engine
+
     owned = manifest or load_manifest()
-    if getattr(owned, "gcp", None) is not None:
-        # The GCP edition's lanes, on Google's APIs: nothing below is reached, and no boto3 client
-        # made. The adapter is the installer track's (Phase 2 wave 2); the builder says so by name.
-        from .gcp_runtime import build_gcp_safe_change_engine
-
-        return build_gcp_safe_change_engine(
-            owned,
-            cleanup_only=cleanup_only,
-            round_number=round_number,
-            environment=environment,
-            databricks_runner=databricks_runner,
-            connector=connector,
-            sleep=sleep,
-            clock=clock,
-        )
-    if getattr(owned, "azure", None) is not None:
-        # The Azure edition's lanes, on ARM: nothing below is reached, and no boto3 client made.
-        from .azure_runtime import build_azure_safe_change_engine
-
-        return build_azure_safe_change_engine(
+    builder = by_cloud(
+        installation_cloud(owned),
+        aws=None,
+        azure=build_azure_safe_change_engine,
+        gcp=build_gcp_safe_change_engine,
+    )
+    if builder is not None:
+        return builder(
             owned,
             cleanup_only=cleanup_only,
             round_number=round_number,
