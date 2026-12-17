@@ -69,12 +69,8 @@ env:
   # round's seal is incomplete.
   - name: ANTI_DEMO_MANIFEST_JSON
     valueFrom: anti-demo-manifest-json
-  # The GCP edition's one other binding: the clusters' admin password, which Rounds 2 and 3's
-  # restored copies carry over and every AlloyDB lane connects with. The App reaches Google's
-  # APIs through its own Unity Catalog service credential, so no Google key is bound here, and
-  # no AWS or Azure setting exists.
-  - name: ALLOYDB_POSTGRES_ADMIN_PASSWORD
-    valueFrom: alloydb-admin-password
+  # AlloyDB logins are resolved from Secret Manager through the sealed Unity Catalog
+  # service credential. Do not copy the password into the App's environment.
 
 # Runtime target bindings and both Lakebase endpoint names are derived exclusively
 # from the sealed manifest after the injected app identity is verified. User-token

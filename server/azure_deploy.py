@@ -101,8 +101,12 @@ def stage_source(root: Path = PROJECT_ROOT) -> Path:
     shutil.copytree(root, target, ignore=shutil.ignore_patterns(*_STAGE_IGNORE))
     shutil.copy2(root / "app.azure.yaml", target / "app.yaml")
     (target / "app.azure.yaml").unlink()
-    if "AWS_" in (target / "app.yaml").read_text(encoding="utf-8"):
+    (target / "app.gcp.yaml").unlink(missing_ok=True)
+    staged = (target / "app.yaml").read_text(encoding="utf-8")
+    if "AWS_" in staged:
         raise AzureDeployError("the staged app.yaml binds an AWS setting")
+    if any(marker in staged for marker in ("GCP_", "GOOGLE_", "ALLOYDB_")):
+        raise AzureDeployError("the staged app.yaml binds a GCP setting")
     return target
 
 

@@ -48,7 +48,17 @@ def run(tmp_path: Path, env_text: str, *, ambient: dict[str, str] | None = None)
             # The real interpreter: bootstrap reads its inputs with it before the dispatch.
             shim.symlink_to(shutil.which("python3") or "/usr/bin/python3")
             continue
-        shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        if tool == "terraform":
+            shim.write_text(
+                '#!/usr/bin/env bash\n[[ "$*" == "version -json" ]] || exit 1\n'
+                'printf \'{"terraform_version":"%s"}\\n\' "${STUB_TF_VERSION-1.12.0}"\n',
+                encoding="utf-8")
+        elif tool == "jq":
+            shim.write_text(
+                '#!/usr/bin/env python3\nimport json, sys\n'
+                'print(json.load(sys.stdin)["terraform_version"])\n', encoding="utf-8")
+        else:
+            shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         shim.chmod(0o755)
     path = f"{bin_dir}:{_sanitised_system_path(tmp_path, SYSTEM_PATH_DIRS)}"
     assert shutil.which("aws", path=path) is None, "aws must be absent for these runs"
@@ -73,6 +83,13 @@ def test_an_azure_workspace_is_handed_to_the_azure_installer_with_no_aws_tool(tm
     # An ambient AWS setting isn't handed on, and the Azure settings are.
     assert "AWS_PROFILE=" not in handed
     assert "AZURE_SUBSCRIPTION_ID=00000000-1111-2222-3333-444444444444" in handed
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not on PATH")
+def test_azure_refuses_an_old_terraform_before_dispatch(tmp_path):
+    result, calls, _ = run(tmp_path, ENV, ambient={"STUB_TF_VERSION": "1.11.9"})
+    assert result.returncode != 0 and not calls
+    assert "Azure edition requires Terraform >= 1.12" in result.stderr
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not on PATH")

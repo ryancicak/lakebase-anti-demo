@@ -48,8 +48,8 @@ only once the App's `/readyz` reports the ring ready. Until a lane is sealed, Ro
 Lakebase alone, saying so, and Round 5 is not executable.
 
 **The generation directory** (`.anti-demo-gcp/`) holds the manifest, Terraform's state and
-variables, the first provision's identity (read again only while no manifest exists, so a run that
-stopped before Terraform finished resumes with the same names), the `postgres` password (readable
+variables, the first provision's identity (so even a run that stopped before Terraform finished
+resumes with the same names and settings), the `postgres` password (readable
 by this user alone; it reaches AlloyDB and Secret Manager through Terraform's write-only variables
 and is never in state), the App's record, the digest of `infra/gcp`'s files and variables at the
 last apply that finished, and the restore proof's record. `./antidemo gcp-cleanup` acts on exactly
@@ -91,15 +91,15 @@ from .manifest import (
     save_manifest,
 )
 from .models import RoundId
+from .reconcile import GCP_LOSS_GUIDANCE, GCP_RESUME_COMMAND, PRESENCE_MISSING, PRESENCE_PRESENT
 from .targets import ConnectionMaterial
 
 #: The installation's files on the operator's machine (the Azure edition's `.anti-demo-azure/`).
 GENERATION = PROJECT_ROOT / ".anti-demo-gcp"
 TERRAFORM_ROOT = PROJECT_ROOT / "infra" / "gcp"
-#: Every cluster's admin login (AlloyDB's initial user) and the secret-scope key that holds its
-#: password. One password serves every cluster; Rounds 2 and 3's restored copies carry it over.
+INFRA_NAME_PREFIX = "lakebase-anti-demo"
+#: Every cluster's initial user. Rounds 2 and 3's restored copies carry its login over.
 ADMIN_LOGIN = "postgres"
-ADMIN_PASSWORD_SECRET = "alloydb-admin-password"  # at most 30 chars: it names an App resource too
 #: The rounds whose AlloyDB clusters the first apply stands and seals (infra/gcp's `rounds`
 #: variable). Round 1 never has one (design 6.1: AlloyDB has no scale-to-zero); r4, r5 and r6 join
 #: at the second apply, with their lanes (`gcp_lanes_setup.ALL_CLUSTER_ROUNDS`).
@@ -169,7 +169,10 @@ class GcpInputs:
     ttl_hours: float = 72.0
     #: The SQL warehouse Rounds 4 and 6 read through, and the App's name in the workspace.
     warehouse_id: str = ""
-    app_name: str = "lakebase-anti-demo"
+    app_name: str = lifecycle.DEFAULT_APP_NAME
+    #: Explicitly choosing the default name is different from omitting it on resume.
+    app_name_explicit: bool = False
+    name_prefix: str = INFRA_NAME_PREFIX
 
 
 @dataclass(frozen=True)
@@ -198,7 +201,7 @@ class Generation:
 
     @property
     def provision_record(self) -> Path:
-        """The first provision's identity, kept until the manifest exists (`ProvisionRecord`)."""
+        """The first provision's identity and original settings (`ProvisionRecord`)."""
 
         return self.root / "provision.json"
 
@@ -294,7 +297,11 @@ def inputs_from_environment(environ: Mapping[str, str] | None = None) -> GcpInpu
     required = ("DATABRICKS_PROFILE", "GCP_PROJECT")
     missing = [name for name in required if not env.get(name, "").strip()]
     if missing:
-        raise GcpSetupError(f"the GCP installer needs {', '.join(missing)}")
+        raise GcpSetupError(f"the GCP installer needs {', '.join(missing)}. To load the original "
+                            f".env.bootstrap settings, run '{GCP_RESUME_COMMAND}'.")
+    prefix = env.get("TF_VAR_name_prefix", INFRA_NAME_PREFIX)
+    if not re.fullmatch(r"[a-z][a-z0-9-]{1,22}[a-z0-9]", prefix) or "--" in prefix:
+        raise GcpSetupError("TF_VAR_name_prefix is not a valid infra/gcp name prefix")
     # An AWS or Azure value in the env file is refused by bootstrap.sh, which names its line; one
     # the operator's shell exported is never read here, and `GcpSetup.run` drops it.
     # ANTI_DEMO_OPERATOR_IP names the operator's address outright, as on AWS (an address or its
@@ -303,6 +310,7 @@ def inputs_from_environment(environ: Mapping[str, str] | None = None) -> GcpInpu
     operator_cidr = lifecycle._validate_operator_cidr(
         (named if "/" in named else f"{named}/32") if named
         else lifecycle._require_operator_cidr())
+    app_name = env.get("DATABRICKS_APP_NAME", "").strip()
     return GcpInputs(
         databricks_profile=env["DATABRICKS_PROFILE"].strip(),
         project_id=env["GCP_PROJECT"].strip(),
@@ -312,7 +320,9 @@ def inputs_from_environment(environ: Mapping[str, str] | None = None) -> GcpInpu
         policy_labels=parse_policy_labels(env.get("GCP_POLICY_LABELS", "")),
         lease_date_label=env.get("GCP_LEASE_DATE_LABEL", "").strip() or None,
         warehouse_id=env.get("DATABRICKS_WAREHOUSE_ID", "").strip(),
-        app_name=env.get("DATABRICKS_APP_NAME", "").strip() or "lakebase-anti-demo",
+        app_name=app_name or lifecycle.DEFAULT_APP_NAME,
+        app_name_explicit=bool(app_name),
+        name_prefix=prefix,
     )
 
 
@@ -328,8 +338,7 @@ def inputs_from_manifest(manifest: DemoManifest, generation: Generation) -> GcpI
     gcp = _gcp(manifest)
     variables = (json.loads(generation.tfvars.read_text(encoding="utf-8"))
                  if generation.tfvars.exists() else {})
-    record = (json.loads(generation.app_record.read_text(encoding="utf-8"))
-              if generation.app_record.exists() else {})
+    record = _app_record(generation, None)
     return GcpInputs(
         databricks_profile=manifest.databricks.profile,
         project_id=gcp.project_id,
@@ -339,7 +348,8 @@ def inputs_from_manifest(manifest: DemoManifest, generation: Generation) -> GcpI
         policy_labels=dict(gcp.policy_labels),
         lease_date_label=gcp.lease_date_label or variables.get("lease_date_label"),
         warehouse_id=str(getattr(manifest.round4, "warehouse_id", "") or ""),
-        app_name=str(record.get("name") or "lakebase-anti-demo"),
+        app_name=str(record.get("name") or lifecycle.DEFAULT_APP_NAME),
+        name_prefix=variables.get("name_prefix", INFRA_NAME_PREFIX),
     )
 
 
@@ -373,7 +383,7 @@ def operator_principal(
     return account
 
 
-# --- The first provision's identity, kept until the manifest exists ----------------------------
+# --- The first provision's identity ---------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -392,6 +402,10 @@ class ProvisionRecord:
     databricks_egress_cidrs: tuple[str, ...]
     databricks_egress_published_at: int
     automated_backup_start_hour_utc: int
+    # These preflight inputs were absent in older records. Check the manifest and tfvars too.
+    databricks_profile: str = ""
+    project_id: str = ""
+    warehouse_id: str = ""
 
     def write(self, path: Path) -> None:
         values = asdict(self)
@@ -444,10 +458,31 @@ def new_provision_record(
         databricks_egress_cidrs=tuple(cidrs),
         databricks_egress_published_at=published_at,
         automated_backup_start_hour_utc=backup_start_hour(created_at),
+        databricks_profile=inputs.databricks_profile,
+        project_id=inputs.project_id,
+        warehouse_id=inputs.warehouse_id,
     )
 
 
 # --- Terraform -----------------------------------------------------------------------------------
+
+
+def _require_terraform_version() -> None:
+    """Direct gcp-setup and resumed provisions can bypass bootstrap and the cloud preflights."""
+
+    requirement = "the GCP edition requires Terraform >= 1.12"
+    try:
+        result = subprocess.run(["terraform", "version", "-json"], capture_output=True,
+                                text=True, timeout=30, check=False)
+        data = json.loads(result.stdout or "") if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise GcpSetupError(f"{requirement}; could not read its version") from error
+    version = data.get("terraform_version") if isinstance(data, dict) else None
+    release = r"([0-9]+)\.([0-9]+)(?:\.[0-9]+)?(?:\+[0-9A-Za-z.-]+)?"
+    if not isinstance(version, str) or not (match := re.fullmatch(release, version)):
+        raise GcpSetupError(f"{requirement}; could not verify a release version")
+    if (int(match[1]), int(match[2])) < (1, 12):
+        raise GcpSetupError(f"{requirement} (found {version})")
 
 
 def terraform_vars(
@@ -457,8 +492,8 @@ def terraform_vars(
     storage_credential_service_account: str,
     service_credential_service_account: str,
 ) -> dict[str, Any]:
-    """`infra/gcp`'s variables for this installation. Only what isn't a default is written, and
-    never the password: that is `TF_VAR_alloydb_password`, write-only, from the generation."""
+    """Freeze naming inputs before apply so a changed shell can't move backup ownership.
+    Never include the password: that is `TF_VAR_alloydb_password`, write-only."""
 
     values: dict[str, Any] = {
         "project": inputs.project_id,
@@ -466,6 +501,7 @@ def terraform_vars(
         "zone": record.zone,
         "run_id": record.run_id,
         "installation_id": record.installation_id,
+        "name_prefix": inputs.name_prefix,
         "owner": inputs.owner or record.databricks_user,
         "expires_at": _epoch_seconds(record.expires_at),
         "operator_cidr": inputs.operator_cidr,
@@ -660,9 +696,7 @@ def _output(outputs: Mapping[str, Any], name: str) -> Any:
 def password_secret_id(outputs: Mapping[str, Any]) -> str:
     """The Secret Manager secret that holds every cluster's `postgres` password, from `infra/gcp`'s
     `secrets` output (`<installation>-alloydb-password`). This is what the App's Round 2 and 3
-    adapters, the Spark batches and the runners read; `ADMIN_PASSWORD_SECRET` is only the App's
-    secret-scope key for the same value. The two were confused in the first install's seal
-    (2026-11-10), which would have made every restore bout fail to read its password."""
+    adapters, the Spark batches and the runners read."""
 
     secrets_output = _output(outputs, "secrets")
     secret = (secrets_output.get("alloydb_password") or {}) if isinstance(
@@ -702,6 +736,8 @@ def new_manifest(
     """The first manifest, written once Terraform has stood the installation: its identity, the
     Google resources sealed from the outputs, and no round sealed yet."""
 
+    if _output(outputs, "project") != inputs.project_id:
+        raise GcpSetupError("GCP_PROJECT differs from the project Terraform provisioned")
     compact = record.installation_id.replace("-", "")
     round1 = f"anti-demo-{compact}-r1"
     coordination = f"anti-demo-{compact}-coord"
@@ -779,14 +815,15 @@ def seal_lakebase(manifest: DemoManifest) -> None:
 def alloydb_material(
     manifest: DemoManifest, key: str, password: str, *, database: str
 ) -> ConnectionMaterial:
-    """One cluster's admin connection over its public address. `lifecycle._connect` requires TLS
-    and verifies no certificate, which is AlloyDB's direct mode (design decision 3)."""
+    """Use the same TLS and SCRAM requirements as the direct runtime connections."""
 
     seal = _gcp(manifest).clusters[key]
     if not seal.public_ip:
         raise GcpSetupError(f"the {key} cluster has no public address to seed over")
-    return ConnectionMaterial(host=seal.public_ip, port=seal.port, database=database,
-                              user=seal.admin_login, password=password)
+    return ConnectionMaterial(
+        host=seal.public_ip, port=seal.port, database=database,
+        user=seal.admin_login, password=password, require_auth="scram-sha-256",
+    )
 
 
 async def _ensure_alloydb_database(manifest: DemoManifest, key: str, password: str) -> None:
@@ -986,6 +1023,42 @@ def app_made_by_installation(live: Mapping[str, Any], manifest: DemoManifest) ->
     )
 
 
+def _app_record(generation: Generation, requested: str | None) -> dict[str, Any]:
+    """Never replace an unreadable ownership record with a new creation intent."""
+
+    if not generation.app_record.exists():
+        return {}
+    record = lifecycle._read_json_object(generation.app_record) or {}
+    name, client = record.get("name"), record.get("client_id")
+    # Setup and removal must agree on which records prove a completed create
+    # and which still need confirmation from the workspace.
+    pending = (record.get("creation_pending") is True and "client_id" not in record
+               and record.get("created", False) is False)
+    confirmed = (record.get("created") is True and record.get("creation_pending", False) is False
+                 and isinstance(client, str) and re.fullmatch(r"\S+", client))
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
+            or not (pending or confirmed)):
+        raise GcpSetupError("app.json has no unambiguous App ownership record; restore it first")
+    if requested is not None and requested != name:
+        raise GcpSetupError("DATABRICKS_APP_NAME disagrees with app.json; resume with "
+                            f"{name} or omit the setting")
+    return record
+
+
+def _app_not_found(result: subprocess.CompletedProcess[str], name: str) -> bool:
+    """Match the Apps API's absence, not e.g. a CLI profile or workspace 'not found'."""
+
+    detail = f"{result.stderr or ''}\n{result.stdout or ''}".strip()
+    detail = re.sub(r"^Error:\s*", "", detail, flags=re.IGNORECASE)
+    if detail in {"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND"}:
+        return True
+    return bool(re.fullmatch(
+        r"(?:(?:RESOURCE_DOES_NOT_EXIST|NOT_FOUND):\s*)?"
+        rf"(?:App(?: with name)?(?: ['\"`]?{re.escape(name)}['\"`]?)? )?"
+        r"(?:does not exist(?: or is deleted)?|doesn't exist|not found)\.?",
+        detail, re.IGNORECASE))
+
+
 def ensure_app(generation: Generation, profile: str, app_name: str, manifest: DemoManifest, *,
                run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> str:
     """The Databricks App, made by this installation, and its service principal's client ID.
@@ -996,34 +1069,63 @@ def ensure_app(generation: Generation, profile: str, app_name: str, manifest: De
     """
 
     record_path = generation.app_record
-    record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else {}
+    record = _app_record(generation, app_name)
+    expected = {seal.app_service_principal_client_id
+                for seal in (manifest.round4, manifest.round6) if seal is not None}
+    if record.get("client_id"):
+        expected.add(record["client_id"])
+    if len(expected) > 1:
+        raise GcpSetupError("app.json and the round seals disagree on the App client ID")
+
+    def checked_app(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+        try:
+            app = json.loads(result.stdout or "")
+        except ValueError as error:
+            raise GcpSetupError(f"could not read the Databricks App {app_name}") from error
+        if (not isinstance(app, dict) or "error_code" in app
+                or app.get("name", app_name) != app_name):
+            raise GcpSetupError(f"the Apps API did not return the requested App {app_name}")
+        client_id = app.get("service_principal_client_id")
+        if not isinstance(client_id, str) or not re.fullmatch(r"\S+", client_id):
+            raise GcpSetupError(f"Databricks App {app_name} returned no service principal")
+        if expected and client_id not in expected:
+            raise GcpSetupError(f"Databricks App {app_name} has a different client ID from the "
+                                "one this installation recorded")
+        return app
 
     def live_app() -> dict[str, Any] | None:
         found = run(["databricks", "apps", "get", app_name, "-p", profile, "-o", "json"],
                     capture_output=True, text=True, timeout=120, check=False)
-        return json.loads(found.stdout) if found.returncode == 0 else None
+        if found.returncode == 0:
+            return checked_app(found)
+        if _app_not_found(found, app_name):
+            return None
+        detail = lifecycle._redact_databricks_secrets(_tail(found, 3))
+        raise GcpSetupError(f"could not read the Databricks App {app_name}: {detail}")
 
     def adopt(app: Mapping[str, Any]) -> str:
-        client_id = str(app.get("service_principal_client_id") or "")
-        if not client_id:
-            raise GcpSetupError("the new Databricks App returned no service principal")
+        client_id = app["service_principal_client_id"]
         _private(record_path, json.dumps({"name": app_name, "created": True,
                                           "client_id": client_id}) + "\n")
         return client_id
 
     existing = live_app()
     if existing is not None:
-        client_id = str(existing.get("service_principal_client_id") or "")
-        if record.get("name") == app_name and record.get("client_id") == client_id:
-            return client_id
-        if (record.get("name") == app_name and record.get("creation_pending")
-                and app_made_by_installation(existing, manifest)):
+        if record.get("client_id"):
+            return existing["service_principal_client_id"]
+        if record.get("creation_pending") and app_made_by_installation(existing, manifest):
             print(f"ADOPT Databricks App {app_name}: this installation made it, though its "
                   "create didn't confirm", flush=True)
             return adopt(existing)
+        remedy = ("verify the installation's app.json before retrying" if record or expected
+                  else "set DATABRICKS_APP_NAME to another")
         raise GcpSetupError(f"a Databricks App named {app_name} already exists and this "
-                            "installation didn't make it: set DATABRICKS_APP_NAME to another")
-    _private(record_path, json.dumps({"name": app_name, "creation_pending": True}) + "\n")
+                            f"installation didn't make it: {remedy}")
+    if expected:
+        raise GcpSetupError(f"the recorded Databricks App {app_name} is missing; a replacement "
+                            "would have a different client ID")
+    if not record:
+        _private(record_path, json.dumps({"name": app_name, "creation_pending": True}) + "\n")
     print(f"CREATE Databricks App {app_name} (its compute starts now)", flush=True)
     created = run(["databricks", "apps", "create", app_name, "--description", APP_DESCRIPTION,
                    "-p", profile, "-o", "json"],
@@ -1035,7 +1137,7 @@ def ensure_app(generation: Generation, profile: str, app_name: str, manifest: De
                   f"({_tail(created, 8).replace(chr(10), ' | ')})", flush=True)
             return adopt(made)
         raise GcpSetupError(f"could not create the Databricks App {app_name}: {_tail(created, 8)}")
-    return adopt(json.loads(created.stdout))
+    return adopt(checked_app(created))
 
 
 #: Round 4's Delta source as the Spark lane's open-source reader (delta-spark 3.3.2 on Serverless
@@ -1087,6 +1189,10 @@ def unreadable_features(profile: str, warehouse_id: str, table: str) -> tuple[st
                  if f"delta.feature.{feature}" in present)
 
 
+class _FeatureDropRefused(GcpSetupError):
+    """Delta history prevented an ALTER of a feature the source actually carries."""
+
+
 def make_source_readable(
     profile: str, warehouse_id: str, table: str, *,
     echo: Callable[[str], None] = lambda line: print(line, flush=True),
@@ -1094,16 +1200,24 @@ def make_source_readable(
     """Drop each reader feature the Spark lane's open-source Delta reader can't read from Round 4's
     source, Azure's `azure_lanes_setup.make_source_readable` for this lane's reader.
 
-    Returns the features it dropped; none, once the table is readable. A drop Databricks refuses
-    raises, as the statement's own error.
+    Only an ALTER can establish a feature-drop refusal. A failed SHOW or an unrelated ALTER
+    error must reach the caller unchanged, never authorize a reset on resume.
     """
 
     dropped = unreadable_features(profile, warehouse_id, table)
     for feature in dropped:
         echo(f"ALTER Round 4's source: drop {feature}, which the Spark lane's open-source Delta "
              "reader can't read")
-        lifecycle._sql_statement(profile, warehouse_id,
-                                 f"ALTER TABLE {_quoted(table)} DROP FEATURE {feature}")
+        try:
+            lifecycle._sql_statement(profile, warehouse_id,
+                                     f"ALTER TABLE {_quoted(table)} DROP FEATURE {feature}")
+        except RuntimeError as error:
+            if not _drop_refused(str(error)):
+                raise
+            raise _FeatureDropRefused(str(error)) from error
+    if dropped and (remaining := unreadable_features(profile, warehouse_id, table)):
+        raise GcpSetupError(f"Round 4's source still carries {', '.join(remaining)} after ALTER; "
+                            "the reader is not ready. No reset was attempted.")
     return dropped
 
 
@@ -1155,10 +1269,9 @@ def _table_type(table: Any) -> str:
 
 
 def _drop_refused(message: str) -> bool:
-    """Databricks refusing to drop a reader feature while the table's history still carries it
-    (a `DELTA_FEATURE_DROP_...` error, whose remedy names `TRUNCATE HISTORY`)."""
+    """Only a known Delta retention refusal, not a mention of SQL or a failed submission."""
 
-    return "TRUNCATE HISTORY" in message or "DELTA_FEATURE_DROP" in message
+    return "[DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD]" in message
 
 
 def repair_round4_source(
@@ -1181,7 +1294,9 @@ def repair_round4_source(
     - no source and no Round 4 seal: nothing to do; `prepare_round4_source` makes it;
     - an EXTERNAL source that carries no feature of `OPEN_DELTA_UNREADABLE_FEATURES`: nothing;
     - an EXTERNAL source that carries one: the feature is dropped where the table stands;
-    - a MANAGED source (its drop is tried first), or a drop Databricks refuses: Round 4 is reset.
+    - a drop Delta history prevents on an EXTERNAL source: stop without dropping anything;
+      registering the same files again would leave the same unreadable history;
+    - a MANAGED source (its drop is tried first): reset Round 4.
       Its synced table is deleted and waited out, its pipeline checked gone, the source dropped and
       the Round 4 seal cleared and saved, so this run makes the source again as an external table
       and reseals Round 4 on it (`lifecycle._prepare_and_reseal_round4`);
@@ -1191,49 +1306,48 @@ def repair_round4_source(
     database API.
     """
 
+    from databricks.sdk.errors import NotFound
+
     names = lifecycle._round4_names(manifest)
     source = names["source_table"]
-    table = _get_or_none(lambda: workspace.tables.get(source))
-    if table is None:
-        if manifest.round4 is None:
+    sealed = manifest.round4
+    if sealed is not None and (sealed.source_table_full_name != source
+                               or sealed.synced_table_resource_name != names["resource_name"]):
+        raise GcpSetupError("Round 4's source or synced table differs from its seal; not repairing")
+    try:
+        table = workspace.tables.get(source)
+    except NotFound:  # A failed lookup mentioning e.g. a missing profile is not a missing table.
+        if sealed is None:
             return manifest
         echo(f"REPAIR Round 4's source {source} is gone, though Round 4 is sealed on it: a reset "
              "stopped part way; finishing it")
         return _reset_round4(manifest, workspace, names, warehouse_id=warehouse_id,
                              generation=generation, echo=echo, sleep=sleep, clock=clock)
     kind = _table_type(table)
+    if kind not in {"MANAGED", "EXTERNAL"}:
+        raise GcpSetupError(f"Round 4's source {source} has unknown type {kind!r}; not repairing")
     refusal = ""
     try:
         make_source_readable(manifest.databricks.profile, warehouse_id, source, echo=echo)
-    except Exception as error:  # a refused drop, or any other failure: both end in the reset
-        refusal = str(error).strip() or type(error).__name__
-    if kind != "MANAGED" and not refusal:
+    except _FeatureDropRefused as error:
+        if kind == "EXTERNAL":
+            raise GcpSetupError(
+                f"Delta history still requires an unreadable feature on {source}. "
+                "Keep the source and its files. Wait for the retention period to pass and "
+                "retry setup; recreating the table at the same location would not fix it."
+            ) from error
+        refusal = str(error).strip()
+    if kind != "MANAGED":
         return manifest
-    shown = refusal.splitlines()[0][:300] if refusal else ""
-    location = str(getattr(table, "storage_location", "") or "").rstrip("/")
     target = round4_source_location(manifest, outputs)
-    if kind == "MANAGED":
-        why = (f"is a MANAGED table, which this metastore makes catalog-managed and the Spark "
-               f"lane's open-source Delta reader can't read; it is made again as an EXTERNAL table "
-               f"at {target}")
-        if refusal:
-            why += f" (the drop of its unreadable features failed too: {shown})"
-    elif _drop_refused(refusal):
-        why = f"carries a reader feature Databricks won't drop while its history has it ({shown})"
-    else:
-        why = f"carries a reader feature whose drop failed ({shown})"
+    why = (f"is a MANAGED table, which this metastore makes catalog-managed and the Spark "
+           f"lane's open-source Delta reader can't read; it is made again as an EXTERNAL table "
+           f"at {target}")
+    if refusal:
+        why += f" (the drop of its unreadable features failed too: {refusal.splitlines()[0][:300]})"
     echo(f"REPAIR Round 4's source {source} {why}: resetting Round 4")
-    manifest = _reset_round4(manifest, workspace, names, warehouse_id=warehouse_id,
-                             generation=generation, echo=echo, sleep=sleep, clock=clock)
-    if kind != "MANAGED" and location == target:
-        # An external table's files outlive DROP TABLE, and a table made at the same path would
-        # register the same log, features and all.
-        raise GcpSetupError(
-            f"Round 4 is reset, but its source's files at {location} still carry the reader "
-            "features Databricks would not drop, and a source made there again would carry them "
-            f"too. Remove them (gcloud storage rm --recursive '{location}'), then run the same "
-            "command again.")
-    return manifest
+    return _reset_round4(manifest, workspace, names, warehouse_id=warehouse_id,
+                         generation=generation, echo=echo, sleep=sleep, clock=clock)
 
 
 def _reset_round4(
@@ -1358,9 +1472,9 @@ def prove_restore(
             state, detail = "Failed", {"message": str(error)}
         if state == "Succeeded":
             took = clock() - attempt_started
+            _delete_proof(client, gcp.region, proof)
             echo(f"OK    a point-in-time restore of {seal.cluster} works ({took:.0f}s); the "
                  "proof cluster is deleted")
-            _delete_proof(client, gcp.region, proof)
             return took
         last = str((detail or {}).get("message") if isinstance(detail, Mapping) else detail)[:300]
         if clock() - started + RESTORE_PROOF_RETRY_SECONDS >= bound_seconds:
@@ -1384,9 +1498,18 @@ def _malformed_request(message: str) -> bool:
 
 
 def _delete_proof(client: GcpClient, region: str, proof: str) -> None:
+    """A 404 proves absence, including after an operation that failed or timed out."""
+
     operation = client.delete_cluster(region, proof, force=True)
-    if operation is not None:
-        client.wait_operation(ALLOYDB, operation, bound_seconds=RESTORE_OPERATION_BOUND_SECONDS)
+    if operation is None:  # DELETE itself answered 404.
+        return
+    state, detail = client.wait_operation(ALLOYDB, operation,
+                                          bound_seconds=RESTORE_OPERATION_BOUND_SECONDS)
+    if client.get_cluster(region, proof) is not None:
+        message = detail.get("message") if isinstance(detail, Mapping) else None
+        reason = f"{state}: {str(message)[:300]}" if message else state
+        raise GcpSetupError(f"the restore proof cluster {proof} still exists after its delete "
+                            f"({reason}); run the same command again to retry removal")
 
 
 # --- The deployed App's readiness ----------------------------------------------------------------
@@ -1424,13 +1547,20 @@ def verify_readyz(
             status, payload = fetch(f"{url.rstrip('/')}/readyz", token)
         except OSError as error:
             status, payload = 0, {"error": f"{type(error).__name__}: {error}"}
-        if status == 200 and isinstance(payload, Mapping) and payload.get("ring_ready") is True:
-            print("OK    the App reports its ring ready on /readyz", flush=True)
+        # HTTP readiness is deliberately per process. A replica can serve an
+        # unaffected round while a sealed resource needed by another is gone.
+        if isinstance(payload, Mapping) and payload.get("installation_state") == PRESENCE_MISSING:
+            raise GcpSetupError(
+                f"The App reports missing GCP resources on /readyz. {GCP_LOSS_GUIDANCE}"
+            )
+        if (status == 200 and isinstance(payload, Mapping) and payload.get("ring_ready") is True
+                and payload.get("installation_state") == PRESENCE_PRESENT):
+            print("OK    the App reports its ring ready and its GCP resources present", flush=True)
             return dict(payload)
         last = f"HTTP {status}: {str(payload)[:200]}"
         if clock() - started + READYZ_RETRY_SECONDS >= bound_seconds:
-            raise GcpSetupError(f"the App at {url} did not report ring_ready within "
-                                f"{bound_seconds:.0f}s; the last answer was {last}")
+            raise GcpSetupError(f"the App at {url} did not report ring_ready and verified_present "
+                                f"within {bound_seconds:.0f}s; the last answer was {last}")
         sleep(READYZ_RETRY_SECONDS)
 
 
@@ -1495,6 +1625,56 @@ class GcpSetup:
         for name in [name for name in os.environ
                      if name.startswith(("AWS_", "AZURE_", "ARM_"))]:
             del os.environ[name]
+
+    def _resume_identity(self, manifest: DemoManifest | None) -> str | None:
+        """Check the original targets before using the supplied profile or changing anything.
+
+        The same operator can have access to several workspaces. Even before the first round
+        seal, the provision's preflight and any existing Terraform variables bind this run.
+        """
+
+        def require(setting: str, given: str, saved: str) -> None:
+            if given != saved:
+                raise GcpSetupError(f"{setting} differs from this installation's recorded "
+                                    f"setting; resume with {setting}={saved}")
+
+        inputs = self.inputs
+        if manifest is not None:
+            if manifest.cloud != "gcp":
+                raise GcpSetupError(f"{self.generation.manifest} is a {manifest.cloud} "
+                                    "installation's")
+            require("DATABRICKS_PROFILE", inputs.databricks_profile, manifest.databricks.profile)
+            require("GCP_PROJECT", inputs.project_id, _gcp(manifest).project_id)
+            for seal in (manifest.round4, manifest.round6):
+                if seal is not None:
+                    require("DATABRICKS_WAREHOUSE_ID", inputs.warehouse_id, seal.warehouse_id)
+
+        record = None
+        if self.generation.provision_record.exists():
+            record = ProvisionRecord.read(self.generation.provision_record)
+            if manifest and (record.run_id != manifest.run_id
+                             or record.installation_id != manifest.installation_id
+                             or record.databricks_user != manifest.databricks.user):
+                raise GcpSetupError("provision.json and the manifest disagree on the installation")
+            if record.databricks_profile:
+                require("DATABRICKS_PROFILE", inputs.databricks_profile, record.databricks_profile)
+            if record.project_id:
+                require("GCP_PROJECT", inputs.project_id, record.project_id)
+            if record.warehouse_id:
+                require("DATABRICKS_WAREHOUSE_ID", inputs.warehouse_id, record.warehouse_id)
+
+        if self.generation.tfvars.exists():
+            variables = lifecycle._read_json_object(self.generation.tfvars)
+            identity = manifest or record
+            if not variables or not variables.get("project") or identity is None:
+                raise GcpSetupError("cannot match Terraform's variables to this installation")
+            require("GCP_PROJECT", inputs.project_id, variables["project"])
+            for name in ("run_id", "installation_id"):
+                if name in variables and variables[name] != getattr(identity, name):
+                    raise GcpSetupError(f"Terraform's variables name a different {name}")
+        if manifest is not None:
+            return manifest.databricks.user
+        return record.databricks_user if record else None
 
     def _preflight(self, databricks_user: str) -> str:
         """Both preflights (design 8.2), nothing provisioned. Returns the workspace's region.
@@ -1572,17 +1752,17 @@ class GcpSetup:
     def _run_once(self) -> DemoManifest:
         self._scrub_other_clouds()
         os.environ["ANTI_DEMO_MANIFEST"] = str(self.generation.manifest)
+        manifest = (load_manifest(self.generation.manifest)
+                    if self.generation.manifest.exists() else None)
+        expected_user = self._resume_identity(manifest)
+        _require_terraform_version()
         print("CHECK Databricks identity and Lakebase API", flush=True)
         databricks_user = lifecycle._verify_databricks_identity(self.inputs.databricks_profile)
+        if expected_user is not None and expected_user != databricks_user:
+            raise GcpSetupError(f"this installation was set up by {expected_user},"
+                                f" not {databricks_user}")
         password = self._ensure_secrets()
-        if self.generation.manifest.exists():
-            manifest = load_manifest(self.generation.manifest)
-            if manifest.cloud != "gcp":
-                raise GcpSetupError(f"{self.generation.manifest} is a {manifest.cloud} "
-                                    "installation's")
-            if manifest.databricks.user != databricks_user:
-                raise GcpSetupError(f"this installation was set up by {manifest.databricks.user},"
-                                    f" not {databricks_user}")
+        if manifest is not None:
             print(f"RESUME run {manifest.run_id} from {manifest.status}", flush=True)
         else:
             manifest = self._provision(databricks_user, password)
@@ -1605,9 +1785,9 @@ class GcpSetup:
             manifest.status = "ready"
             save_manifest(manifest, self.generation.manifest)
         print(f"READY run {manifest.run_id}: infrastructure, Lakebase and the seeds", flush=True)
-        return self._rounds(manifest, password)
+        return self._rounds(manifest)
 
-    def _rounds(self, manifest: DemoManifest, password: str) -> DemoManifest:
+    def _rounds(self, manifest: DemoManifest) -> DemoManifest:
         """After READY: Unity Catalog, the App, each round's seals, the restore proof, and the
         deploy. Each stage is skipped once its seal is in the manifest (or its record in the
         generation), so a run that stopped resumes at the stage that stopped it."""
@@ -1619,6 +1799,10 @@ class GcpSetup:
         if not self.inputs.warehouse_id:
             raise GcpSetupError("DATABRICKS_WAREHOUSE_ID is required for Rounds 4 and 6")
         profile = self.inputs.databricks_profile
+        requested = self.inputs.app_name
+        if not self.inputs.app_name_explicit and requested == lifecycle.DEFAULT_APP_NAME:
+            requested = None
+        app_name = _app_record(self.generation, requested).get("name", self.inputs.app_name)
         workspace = WorkspaceClient(profile=profile)
         outputs = Terraform(self.generation, self.inputs).outputs()
         if _gcp(manifest).unity_catalog is None:
@@ -1626,7 +1810,7 @@ class GcpSetup:
             save_manifest(manifest, self.generation.manifest)
         sealed_uc = _gcp(manifest).unity_catalog
         assert sealed_uc is not None
-        app_client_id = ensure_app(self.generation, profile, self.inputs.app_name, manifest)
+        app_client_id = ensure_app(self.generation, profile, app_name, manifest)
         os.environ.update({"DATABRICKS_WAREHOUSE_ID": self.inputs.warehouse_id,
                            "DATABRICKS_APP_CLIENT_ID": app_client_id,
                            lifecycle.ROUND4_CATALOG_ENV: sealed_uc.catalog,
@@ -1688,17 +1872,15 @@ class GcpSetup:
             _private(self.generation.restore_proof, json.dumps(
                 {"proven_at": _rfc3339(datetime.now(UTC)), "restore_seconds": round(took, 1)})
                 + "\n")
-        url = deploy(workspace, profile=profile, app_name=self.inputs.app_name,
-                     manifest=manifest, admin_password=password,
-                     principal=manifest.databricks.user)
+        url = deploy(workspace, profile=profile, app_name=app_name,
+                     manifest=manifest, principal=manifest.databricks.user)
         verify_readyz(url, profile)
-        print(f"DEPLOYED {self.inputs.app_name}: {url}", flush=True)
+        print(f"DEPLOYED {app_name}: {url}", flush=True)
         return manifest
 
 
 __all__ = [
     "ADMIN_LOGIN",
-    "ADMIN_PASSWORD_SECRET",
     "GENERATION",
     "OPEN_DELTA_UNREADABLE_FEATURES",
     "ROUND4_SOURCE_PROPERTIES",

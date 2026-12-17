@@ -82,5 +82,6 @@ def test_the_operator_takes_a_token_from_gcloud_and_is_told_to_log_in_when_it_ca
     def refuse(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, 1, stdout="", stderr="not logged in")
 
-    with pytest.raises(GcpError, match="run 'gcloud auth login'"):
+    with pytest.raises(GcpError, match="run 'gcloud auth login'") as failure:
         gcloud_token_source(run=refuse)()
+    assert failure.value.code == "GCLOUD_AUTH_LOGIN_REQUIRED"

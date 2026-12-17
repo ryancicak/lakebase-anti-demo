@@ -12,14 +12,11 @@ import pytest
 import yaml
 from test_manifest_v9 import gcp_manifest
 
-from server import gcp_lifecycle
 from server.gcp_deploy import (
-    ADMIN_PASSWORD_ENV,
-    ADMIN_PASSWORD_SECRET,
     MANIFEST_SECRET,
     GcpDeployError,
     bind_resources,
-    publish_secrets,
+    publish_manifest,
     secret_scope_name,
     stage_source,
 )
@@ -50,33 +47,29 @@ class Apps:
         self.updates.append((name, app))
 
 
-def test_the_scope_holds_the_manifest_and_the_password_and_is_made_once() -> None:
+def test_the_scope_receives_only_the_manifest_and_is_made_once() -> None:
     manifest = gcp_manifest()
     secrets = Secrets()
     workspace = SimpleNamespace(secrets=secrets)
     scope = secret_scope_name("lakebase-anti-demo", manifest.run_id)
     assert scope == "lakebase-anti-demo-gcp-20261109-test"
-    publish_secrets(workspace, scope, manifest, "Sw0rdfish-Aa1-")
-    publish_secrets(workspace, scope, manifest, "Sw0rdfish-Aa1-")
+    publish_manifest(workspace, scope, manifest)
+    publish_manifest(workspace, scope, manifest)
     assert secrets.scopes == [scope]
-    assert secrets.values[(scope, ADMIN_PASSWORD_SECRET)] == "Sw0rdfish-Aa1-"
+    assert set(secrets.values) == {(scope, MANIFEST_SECRET)}
     assert '"cloud":"gcp"' in secrets.values[(scope, MANIFEST_SECRET)]
     assert "aws" not in secrets.values[(scope, MANIFEST_SECRET)].split('"cloud":"gcp"')[0][-20:]
 
 
-def test_the_app_is_bound_to_exactly_the_two_secrets_read_only() -> None:
+def test_the_app_is_bound_only_to_the_manifest_read_only() -> None:
     apps = Apps()
     bind_resources(SimpleNamespace(apps=apps), "lakebase-anti-demo", "scope-x")
     (name, app), = apps.updates
     assert name == "lakebase-anti-demo"
     bound = {(resource.secret.scope, resource.secret.key, resource.secret.permission.value)
              for resource in app.resources}
-    assert bound == {("scope-x", MANIFEST_SECRET, "READ"),
-                     ("scope-x", ADMIN_PASSWORD_SECRET, "READ")}
-
-
-def test_the_password_secret_is_named_once_for_the_installer_and_the_deploy() -> None:
-    assert ADMIN_PASSWORD_SECRET == gcp_lifecycle.ADMIN_PASSWORD_SECRET
+    assert bound == {("scope-x", MANIFEST_SECRET, "READ")}
+    assert [resource.name for resource in app.resources] == [MANIFEST_SECRET]
 
 
 def _tree(tmp_path: Path, app_yaml: str | None = None) -> Path:
@@ -100,9 +93,9 @@ def test_the_staged_source_carries_the_gcp_app_yaml_alone_and_no_local_state(tmp
     staged = stage_source(_tree(tmp_path))
     try:
         text = (staged / "app.yaml").read_text(encoding="utf-8")
-        assert "alloydb-admin-password" in text
-        # The Apps API binds each secret as a resource of the same name, 2 to 30 characters.
-        assert all(len(key) <= 30 for key in (MANIFEST_SECRET, ADMIN_PASSWORD_SECRET))
+        assert "alloydb-admin-password" not in text
+        assert "ALLOYDB_POSTGRES_ADMIN_PASSWORD" not in text
+        assert 2 <= len(MANIFEST_SECRET) <= 30
         assert "AWS_" not in text and "AZURE_" not in text
         assert not (staged / "app.gcp.yaml").exists()
         assert not (staged / "app.azure.yaml").exists()
@@ -131,13 +124,13 @@ def test_an_unbuilt_frontend_is_refused_before_anything_is_staged(tmp_path) -> N
         stage_source(root)
 
 
-def test_the_gcp_app_yaml_binds_the_manifest_and_the_password_and_nothing_else() -> None:
+def test_the_gcp_app_yaml_binds_the_manifest_and_no_password() -> None:
     document = yaml.safe_load((REPO / "app.gcp.yaml").read_text(encoding="utf-8"))
     env = {item["name"]: item for item in document["env"]}
     assert env["ANTI_DEMO_MANIFEST_JSON"]["valueFrom"] == MANIFEST_SECRET
-    assert env[ADMIN_PASSWORD_ENV]["valueFrom"] == ADMIN_PASSWORD_SECRET
+    assert "ALLOYDB_POSTGRES_ADMIN_PASSWORD" not in env
     bound = {name for name, item in env.items() if "valueFrom" in item}
-    assert bound == {"ANTI_DEMO_MANIFEST_JSON", ADMIN_PASSWORD_ENV}
+    assert bound == {"ANTI_DEMO_MANIFEST_JSON"}
     assert not any(name.startswith(("AWS_", "AZURE_", "ARM_", "GOOGLE_")) for name in env)
     assert env["ANTI_DEMO_ENV"]["value"] == "databricks-app"
     # The same command and uv settings as the other editions' App files.

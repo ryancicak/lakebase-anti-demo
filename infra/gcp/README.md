@@ -8,6 +8,10 @@ the clouds allow it.
 Provider: `hashicorp/google` `~> 8.10` (validated against 8.10.0). Terraform 1.12 or later (write-only
 arguments and cross-variable validation).
 
+Use a **dedicated demo project**. The App's service account receives project-wide roles for
+AlloyDB, Compute Engine, Dataproc and Datastream. Additive IAM bindings preserve other grants;
+they do not limit these permissions to resources with the demo's labels.
+
 ## What This Module Builds
 
 - **AlloyDB for PostgreSQL clusters**, one per round in `rounds` (default `r2` and `r3`; `r4`, `r5`
@@ -195,9 +199,9 @@ Every resource that takes labels carries:
 - `owner`: the owner email, label-encoded (`operator@example.com` is written
   `operator_at_example_com`; the `owner_label` output states the value)
 - `managed-by`: `terraform`
-- `expires-at`: the lease, as seconds since the epoch (a label value cannot hold RFC 3339's colons;
-  `server/lease.py` decodes it for the `gcp` cloud only), which the app moves forward while the
-  installation is in use
+- `expires-at`: the lease, as seconds since the epoch (a label value cannot hold RFC 3339's
+  colons). `server/gcp_lease.py` reads it using `server/gcp_manifest.py` and moves it forward
+  while the installation is in use
 - each of `policy_labels`, as given, and the `lease_date_label`, if set, holding the lease's date
 
 Round-scoped resources add `anti-demo-round` (`r2`..`r6`), runner-scoped ones `anti-demo-runner`

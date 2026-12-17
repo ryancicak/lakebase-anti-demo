@@ -1,10 +1,9 @@
 """The GCP edition's App deploy: the AWS deploy's steps (bootstrap.sh), with no AWS or Azure in
 them, the Azure deploy (`server/azure_deploy.py`) one for one.
 
-1. **The secret scope**, the installation's own, holding the sealed manifest and the clusters'
-   admin password. Written through the SDK, so no secret is ever on a command line.
-2. **The App's resources:** those two secrets, READ, which is what lets the App's principal read
-   them and nothing else in the scope.
+1. **The secret scope**, the installation's own. Publish only the sealed manifest.
+2. **The App's resources:** READ on the manifest. The runtime resolves the AlloyDB
+   login directly in Secret Manager; the deploy never receives it.
 3. **The source**, staged with `app.gcp.yaml` as its `app.yaml`, so the App binds no AWS or Azure
    secret and no Google key (design 11.5), and the built frontend. `.gitignore` keeps that out of a
    plain sync, so the sync names it back in (`SYNC_ARGS`), and the workspace is asked that it
@@ -25,12 +24,6 @@ from typing import Any
 from .manifest import PROJECT_ROOT, DemoManifest
 
 MANIFEST_SECRET = "anti-demo-manifest-json"
-#: The clusters' `postgres` password: the secret-scope key (`gcp_lifecycle.ADMIN_PASSWORD_SECRET`
-#: is the same name) and the environment name `app.gcp.yaml` binds it to.
-#: At most 30 characters: the Apps API binds a secret as a resource of the same name and refuses a
-#: longer one ("Name of app resources must be between 2 and 30 characters", run 12, 2026-11-10).
-ADMIN_PASSWORD_SECRET = "alloydb-admin-password"
-ADMIN_PASSWORD_ENV = "ALLOYDB_POSTGRES_ADMIN_PASSWORD"
 #: What a staged tree leaves behind: the repository's own and the installation's local state.
 _STAGE_IGNORE = (".git", ".venv", "node_modules", ".anti-demo*", ".env*", "__pycache__",
                  ".ruff_cache", ".pytest_cache", "*.tfstate*", ".terraform", ".isaac")
@@ -59,17 +52,14 @@ def _run(args: list[str], *, timeout: float = 600) -> subprocess.CompletedProces
     return result
 
 
-def publish_secrets(
-    workspace: Any, scope: str, manifest: DemoManifest, admin_password: str
-) -> None:
+def publish_manifest(workspace: Any, scope: str, manifest: DemoManifest) -> None:
     existing = {item.name for item in workspace.secrets.list_scopes()}
     if scope not in existing:
         print(f"CREATE secret scope {scope}", flush=True)
         workspace.secrets.create_scope(scope)
     workspace.secrets.put_secret(scope, MANIFEST_SECRET,
                                  string_value=manifest.model_dump_json(exclude_none=True))
-    workspace.secrets.put_secret(scope, ADMIN_PASSWORD_SECRET, string_value=admin_password)
-    print(f"OK    the manifest and the clusters' password are in {scope}", flush=True)
+    print(f"OK    the manifest is in {scope}", flush=True)
 
 
 def bind_resources(workspace: Any, app_name: str, scope: str) -> None:
@@ -80,10 +70,9 @@ def bind_resources(workspace: Any, app_name: str, scope: str) -> None:
         AppResourceSecretSecretPermission,
     )
 
-    resources = [AppResource(name=key, secret=AppResourceSecret(
-        scope=scope, key=key, permission=AppResourceSecretSecretPermission.READ))
-        for key in (MANIFEST_SECRET, ADMIN_PASSWORD_SECRET)]
-    workspace.apps.update(app_name, App(name=app_name, resources=resources))
+    manifest = AppResource(name=MANIFEST_SECRET, secret=AppResourceSecret(
+        scope=scope, key=MANIFEST_SECRET, permission=AppResourceSecretSecretPermission.READ))
+    workspace.apps.update(app_name, App(name=app_name, resources=[manifest]))
     print(f"OK    the App's resources are bound to {scope}", flush=True)
 
 
@@ -140,13 +129,12 @@ def deploy(
     profile: str,
     app_name: str,
     manifest: DemoManifest,
-    admin_password: str,
     principal: str,
 ) -> str:
     """Publish, bind, sync and deploy. The App's URL."""
 
     scope = secret_scope_name(app_name, manifest.run_id)
-    publish_secrets(workspace, scope, manifest, admin_password)
+    publish_manifest(workspace, scope, manifest)
     bind_resources(workspace, app_name, scope)
     build_frontend()
     staged = stage_source()

@@ -8622,6 +8622,7 @@ def _setup_connection_timeout(material: ConnectionMaterial, last_failure: str) -
 async def _connect(material: ConnectionMaterial, *, autocommit: bool = False):
     deadline = time.monotonic() + 120
     retry_delays = (2, 4, 8, 10)
+    auth = {"require_auth": material.require_auth} if material.require_auth else {}
     failure_count = 0
     last_failure = ""
 
@@ -8642,6 +8643,7 @@ async def _connect(material: ConnectionMaterial, *, autocommit: bool = False):
                     application_name="lakebase-anti-demo-setup",
                     connect_timeout=max(1, min(15, int(remaining))),
                     autocommit=autocommit,
+                    **auth,
                 )
         except TimeoutError:
             raise RuntimeError(_setup_connection_timeout(material, last_failure)) from None

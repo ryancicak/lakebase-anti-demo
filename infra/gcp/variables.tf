@@ -60,7 +60,7 @@ variable "owner" {
 }
 
 variable "expires_at" {
-  description = "The lease, as seconds since the Unix epoch, recorded on every labeled resource. A label value cannot hold an RFC 3339 timestamp's colons, so this edition's lease is epoch seconds (design decision 13); server/lease.py decodes it for the gcp cloud only. The app moves it while the installation is in use."
+  description = "The lease, as seconds since the Unix epoch, recorded on every labeled resource. A label value cannot hold an RFC 3339 timestamp's colons, so server/gcp_lease.py reads epoch seconds via server/gcp_manifest.py. The app moves the lease while the installation is in use."
   type        = string
 
   validation {
