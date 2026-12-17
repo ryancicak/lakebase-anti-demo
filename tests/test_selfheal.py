@@ -340,7 +340,7 @@ def test_the_deployed_refusal_is_the_aws_sentence_it_always_was(
 
 @pytest.mark.parametrize("cloud, cli, installer", [
     ("azure", "az", "./antidemo azure-setup"),
-    ("gcp", "gcloud", "./antidemo gcp-setup"),
+    ("gcp", "gcloud", "./bootstrap.sh --apply --deploy-app --yes"),
 ])
 def test_the_deployed_refusal_names_the_editions_own_cli_and_installer(
     monkeypatch: pytest.MonkeyPatch, cloud: str, cli: str, installer: str
@@ -351,8 +351,14 @@ def test_the_deployed_refusal_names_the_editions_own_cli_and_installer(
     monkeypatch.delenv("ANTI_DEMO_MANIFEST", raising=False)
     text = selfheal.deployed_refusal(cloud)
     assert f"no terraform, {cli} or databricks binaries" in text
-    assert f"Run '{installer}' from a checkout on the operator's machine." in text
     assert "aws or databricks" not in text and "'./antidemo setup'" not in text
+    if cloud == "gcp":
+        assert f"resume an incomplete setup, run '{installer}'" in text
+        assert "original .env.bootstrap" in text and "does not guarantee" in text
+        assert "Inspect and reconcile the original installation" in text
+        assert "gcp-setup" not in text
+        return
+    assert f"Run '{installer}' from a checkout on the operator's machine." in text
     assert text == selfheal.deployed_refusal("aws").replace(
         "no terraform, aws or", f"no terraform, {cli} or").replace(
         "'./antidemo setup'", f"'{installer}'")
@@ -384,11 +390,74 @@ async def test_the_deployed_gcp_app_tells_its_operator_gcps_own_remedy(
     assert rendered["audience"] == selfheal.AUDIENCE_OPERATOR and rendered["cloud"] == "gcp"
     assert rendered["detail"].startswith("THE SEALED GCP INFRASTRUCTURE COULD NOT BE CHECKED")
     assert rendered["recovery"]["code"] == "deployed"
+    assert rendered["recovery"]["offered"] is False
+    for key in ("usd_per_day", "usd_per_day_basis", "plan", "confirmation_phrase"):
+        assert rendered["recovery"][key] == ""
     for text in (rendered["recovery"]["refusal"], refused.json()["detail"]):
         assert "no terraform, gcloud or databricks binaries" in text
-        assert "Run './antidemo gcp-setup' from a checkout" in text
+        assert "./bootstrap.sh --apply --deploy-app --yes" in text
+        assert "resume an incomplete setup" in text and "gcp-setup" not in text
         assert "aws or databricks" not in text and "'./antidemo setup'" not in text
     assert refused.status_code == 403
+
+
+@pytest.mark.parametrize("with_manager", [False, True])
+async def test_local_gcp_loss_never_quotes_or_launches_the_aws_mutator(
+    installation: Path, monkeypatch: pytest.MonkeyPatch, with_manager: bool
+) -> None:
+    from test_manifest_v9 import gcp_manifest
+
+    manifest = gcp_manifest()
+    save_manifest(manifest, installation)
+    forced = _presence(
+        monkeypatch, InstallationPresence(PRESENCE_MISSING, sealed=9, absent=2, cloud="gcp")
+    )
+
+    def not_aws(*_args, **_kwargs):
+        pytest.fail("a GCP installation consulted the AWS recovery path")
+
+    for name in ("daily_cost_usd", "recovery_plan", "latest_attempt", "spawn_recovery"):
+        monkeypatch.setattr(selfheal, name, not_aws)
+
+    app = FastAPI()
+    app.include_router(router)
+    if with_manager:
+        app.state.run_manager = type("RunManager", (), {"cloud": "gcp"})()
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://anti-demo.test") as client:
+        rendered = (await client.get("/api/installation")).json()
+        refused = await client.post("/api/installation/recover", json={"confirm": ""})
+
+    assert rendered["state"] == PRESENCE_MISSING and rendered["cloud"] == "gcp"
+    recovery = rendered["recovery"]
+    assert recovery["offered"] is False and recovery["code"] == "manual_recovery"
+    assert recovery["attempts_allowed"] == 0 and rendered["attempt"] is None
+    for key in ("usd_per_day", "usd_per_day_basis", "plan", "confirmation_phrase"):
+        assert recovery[key] == ""
+    assert "AWS" not in json.dumps(rendered) and "antidemo setup" not in json.dumps(rendered)
+    assert "Inspect and reconcile the original installation" in recovery["refusal"]
+    assert refused.status_code == 409 and refused.json()["detail"] == recovery["refusal"]
+    assert forced == ([False] if with_manager else [False, True])
+    assert not selfheal.recovery_paths().journal.exists()
+
+
+def test_gcp_resume_advice_is_for_an_interrupted_setup_only(
+    installation: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_manifest_v9 import gcp_manifest
+
+    save_manifest(gcp_manifest(status="seeding"), installation)
+    state = selfheal.manifest_state()
+    assert "./bootstrap.sh --apply --deploy-app --yes" in state.transitional_recovery
+    assert "original .env.bootstrap" in state.transitional_recovery
+    assert "./antidemo" not in state.transitional_recovery
+    # A re-read GCP manifest also rules out acting on another edition's cached verdict.
+    monkeypatch.setattr(selfheal, "daily_cost_usd", lambda: pytest.fail("quoted AWS"))
+    assert not selfheal.build_offer(GONE, state).offered
+    with generation_lock.hold_generation(installation, "installer"):
+        assert not selfheal.manifest_state().transitional_recovery
+    save_manifest(gcp_manifest(), installation)
+    assert not selfheal.manifest_state().transitional_recovery
 
 
 # ---------------------------------------------------------------------------

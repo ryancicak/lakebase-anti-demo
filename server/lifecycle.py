@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
 
@@ -107,6 +107,10 @@ from .targets import (
     TargetNotArmedError,
     lakebase_region_from_host,
 )
+
+if TYPE_CHECKING:
+    from .gcp_inventory import SealedResident
+    from .gcp_manifest import RoundKey
 
 AWS_INFRA_DIR = PROJECT_ROOT / "infra" / "aws"
 BASE_SCHEMA_PATHS = (
@@ -1309,10 +1313,12 @@ _INSTALLATION_PRESENCE: tuple[float, InstallationPresence | None, Reconciliation
 )
 
 
-def reset_installation_presence_cache() -> None:
-    """Forget the cached verdict. For tests, and after a repair."""
+def reset_installation_presence_cache(*, rechecking: bool = False) -> None:
+    """Expire the sweep. A recheck must not briefly reopen a round with a known GCP loss."""
     global _INSTALLATION_PRESENCE
-    _INSTALLATION_PRESENCE = (0.0, None, None)
+    last = _INSTALLATION_PRESENCE[1]
+    retain = rechecking and last is not None and last.round_scoped
+    _INSTALLATION_PRESENCE = (0.0, last if retain else None, None)
 
 
 def _observe_installation_presence(
@@ -1401,6 +1407,60 @@ def _observe_azure_presence(
     return presence, None, INSTALLATION_PRESENCE_TTL_SECONDS
 
 
+def _gcp_affected_rounds(
+    manifest: DemoManifest, absent: Sequence[SealedResident]
+) -> frozenset[RoundId]:
+    """Resolve losses against the same seals the lanes use, while the sweep has both.
+
+    Round 1 never calls Google. Rounds 2 and 3 restore into the source network, not the
+    runners' and Spark batches' subnet. The latter lanes can be absent from an older seal.
+    """
+    gcp = manifest.gcp
+    assert gcp is not None
+    kinds = {item.kind for item in absent}
+    accounts = {item.name for item in absent if item.kind == "service_account"}
+    # A primary belongs to its parent cluster; its short name alone is not an identity.
+    clusters = {
+        item.name if item.kind == "cluster" else item.cluster
+        for item in absent if item.kind in {"cluster", "instance"}
+    }
+
+    def lost_database(key: RoundKey) -> bool:
+        seal = gcp.clusters.get(key)
+        return seal is not None and (seal.cluster in clusters or "network" in kinds)
+
+    affected: set[RoundId] = set()
+    if lost_database("r2"):
+        affected.add(RoundId.MAKE_SCHEMA_CHANGE_SAFELY)
+    if lost_database("r3"):
+        affected.add(RoundId.RECOVER_DELETED_ORDER)
+
+    # Spark and its inputs are needed only by a sealed opponent. The installation's own
+    # Unity Catalog tables also use the bucket, even when Lakebase races alone.
+    spark_inputs_missing = bool(kinds & {"network", "subnetwork", "bucket"})
+    if gcp.round4 is not None and (
+        lost_database("r4") or spark_inputs_missing or gcp.round4.spark_service_account in accounts
+    ):
+        affected.add(RoundId.PUT_MODEL_SCORE_IN_APP)
+    if gcp.round6 is not None and (
+        lost_database("r6") or spark_inputs_missing or gcp.spark_service_account in accounts
+    ):
+        affected.add(RoundId.ANALYZE_LIVE_ORDERS)
+    if "bucket" in kinds and gcp.unity_catalog is not None:
+        if manifest.round4 is not None:
+            affected.add(RoundId.PUT_MODEL_SCORE_IN_APP)
+        if manifest.round6 is not None:
+            affected.add(RoundId.ANALYZE_LIVE_ORDERS)
+
+    runners = manifest.round5_gcp
+    if runners is not None and (
+        runners.cluster in clusters or runners.runner_service_account in accounts
+        or kinds & {"network", "subnetwork", "vm", "topic"}
+    ):
+        affected.add(RoundId.SURVIVE_CONNECTION_SPIKE)
+    return frozenset(affected)
+
+
 def _observe_gcp_presence(
     manifest: DemoManifest,
 ) -> tuple[InstallationPresence, ReconciliationReport | None, float]:
@@ -1415,7 +1475,7 @@ def _observe_gcp_presence(
     names what failed, as the AWS sweep's does.
     """
 
-    from .gcp_inventory import SealedResident, absent_residents, sealed_residents
+    from .gcp_inventory import absent_residents, sealed_residents
     from .gcp_runtime import app_gcp_client
 
     residents: tuple[SealedResident, ...] = ()
@@ -1423,6 +1483,7 @@ def _observe_gcp_presence(
         residents = sealed_residents(manifest)
         api = app_gcp_client(manifest)
         absent = absent_residents(api, manifest)
+        affected = _gcp_affected_rounds(manifest, absent) if absent else frozenset()
         # The PSA reserved range counts once Compute's own list shows it. The manifest seals its
         # range, not its name, so it is never absent: a refused list only leaves it out.
         residents = sealed_residents(manifest, api)
@@ -1439,7 +1500,9 @@ def _observe_gcp_presence(
             INSTALLATION_PRESENCE_FAILURE_TTL_SECONDS,
         )
     state = PRESENCE_MISSING if absent else PRESENCE_PRESENT
-    presence = InstallationPresence(state, sealed=len(residents), absent=len(absent), cloud="gcp")
+    presence = InstallationPresence(
+        state, sealed=len(residents), absent=len(absent), cloud="gcp", affected_rounds=affected
+    )
     return presence, None, INSTALLATION_PRESENCE_TTL_SECONDS
 
 
@@ -1507,8 +1570,8 @@ def installation_presence_check(manifest: DemoManifest | None = None) -> Check:
     account is advisory on the same reasoning that makes a handled restart
     advisory: `antidemo status` is run precisely when credentials have lapsed, and
     failing the command because it could not look would make it useless in the
-    situation it exists for. A confirmed absence is the opposite case -- it will
-    not fix itself and no round can run -- so it fails like a supervisor give-up.
+    situation it exists for. A confirmed absence needs attention even if other
+    rounds can still run, so it fails like a supervisor give-up.
     """
     presence = installation_presence(manifest=manifest)
     if presence.state == PRESENCE_MISSING:

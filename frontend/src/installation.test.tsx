@@ -321,7 +321,7 @@ describe('the deployed app, read by its own operator', () => {
           'RECOVERY CANNOT RUN HERE. This is the deployed Databricks App, and its '
           + 'inability to re-create anything is physical rather than a policy: it has no '
           + 'Terraform state, no terraform, gcloud or databricks binaries, and no manifest '
-          + "path at all. Run './antidemo gcp-setup' from a checkout on the operator's machine.",
+          + "path at all. To resume an incomplete setup, run './bootstrap.sh --apply --deploy-app --yes' from the original checkout.",
       },
     }))
     render(<InstallationBanner />)
@@ -331,7 +331,7 @@ describe('the deployed app, read by its own operator', () => {
     await user.click(screen.getByText('Show the operator diagnosis'))
     const diagnosis = screen.getByText(/RECOVERY CANNOT RUN HERE/)
     expect(diagnosis.textContent).toContain('no terraform, gcloud or databricks binaries')
-    expect(diagnosis.textContent).toContain("Run './antidemo gcp-setup'")
+    expect(diagnosis.textContent).toContain('./bootstrap.sh --apply --deploy-app --yes')
     expect(diagnosis.textContent).not.toMatch(/aws or databricks|'\.\/antidemo setup'/)
   })
 
@@ -516,7 +516,24 @@ it('names the GCP edition’s project, sign-in and engine when the server says s
   expect(copy?.instead).toContain('gcloud auth login')
   expect(copy?.instead).not.toContain('az login')
   expect(copy?.instead).not.toContain('aws sso login')
+  expect(copy?.instead).not.toContain('the recovery control will appear')
   expect(`${copy?.title} ${copy?.lede} ${copy?.instead}`).not.toMatch(/\b(AWS|Azure|IAM)\b/)
+})
+
+it('reports a partial GCP loss without declaring every round lost or offering a paid repair', async () => {
+  const refusal = 'Inspect the original installation before trying again.'
+  stubApi(gone({
+    cloud: 'gcp',
+    absent_resources: 1,
+    recovery: { ...status().recovery, code: 'manual_recovery', refusal },
+  }))
+  render(<InstallationBanner />)
+  const lede = await screen.findByText(/Google Cloud project was read and 1 of 7/)
+  expect(lede.textContent).toContain('round-select screen')
+  expect(lede.textContent).not.toContain('Every round')
+  expect(screen.getByText(refusal)).toBeInTheDocument()
+  expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+  expect(screen.getAllByRole('button')).toHaveLength(1)
 })
 
 it('reads a server that predates the cloud field as the AWS edition', () => {

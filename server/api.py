@@ -16,7 +16,8 @@ from sse_starlette.sse import EventSourceResponse
 from . import round_availability, selfheal
 from .aws_credential_probe import effective_credential_verdict
 from .catalog import catalog
-from .lifecycle import cached_installation_report, deployed_aws_posture
+from .home_cloud import by_cloud
+from .lifecycle import cached_installation_report, deployed_aws_posture, last_installation_presence
 from .manager import (
     _LOST_RING_STILL_STOPPING,
     AmbiguousRingQueryError,
@@ -43,7 +44,12 @@ from .models import (
     SessionSnapshot,
 )
 from .receipts import ReceiptsResponse, current_installation, load_receipts_async
-from .reconcile import presence_from_report
+from .reconcile import (
+    PRESENCE_NEVER_CHECKED,
+    PRESENCE_UNVERIFIED,
+    InstallationPresence,
+    presence_from_report,
+)
 from .version import build_info
 
 SESSION_STREAM_ROTATE_SECONDS = 240.0
@@ -203,6 +209,16 @@ def _storage_checking(run_manager: object) -> frozenset[RoundId]:
     return checking if isinstance(checking, frozenset) else frozenset()
 
 
+def _catalog_presence(cloud: str) -> InstallationPresence:
+    """GCP has no AWS drift report. Use the last completed sweep, even during a refresh."""
+    if by_cloud(cloud, aws=False, azure=False, gcp=True):
+        last = last_installation_presence()
+        if last is not None and last.cloud == cloud:
+            return last
+        return InstallationPresence(PRESENCE_NEVER_CHECKED, cloud=cloud)
+    return presence_from_report(cached_installation_report())
+
+
 def _availability_signals(request: Request) -> round_availability.AvailabilitySignals:
     """Collect the cached live state the round-select screen has to respect.
 
@@ -211,10 +227,8 @@ def _availability_signals(request: Request) -> round_availability.AvailabilitySi
     variables, `effective_credential_verdict()` reads two cached verdicts off
     `app.state` and is documented as issuing nothing, `deployed_aws_posture()` is
     at most one manifest read per five minutes and opens no socket, and
-    `cached_installation_report()` is the deliberately non-probing accessor -- it
-    returns the last sweep or None and never refreshes, which is what keeps three
-    paginated describes off the demo's critical path. The catalog must stay as
-    fast as it was before it started telling the truth.
+    `_catalog_presence()` reads only the cached report or verdict. No inventory
+    sweep starts or blocks the catalog, even after the cache's TTL has elapsed.
 
     Read off `app.state` rather than through the manager on purpose: these are
     the same objects `/readyz` reads, so the two surfaces cannot drift apart by
@@ -251,7 +265,7 @@ def _availability_signals(request: Request) -> round_availability.AvailabilitySi
     posture = deployed_aws_posture()
     signals = round_availability.AvailabilitySignals(
         credentials=verdict,
-        presence=presence_from_report(cached_installation_report()),
+        presence=_catalog_presence(_installation_cloud(request)),
         deployed=selfheal.deployed(),
         deployed_aws_path_sealed=posture.egress_sealed,
         round5_runtime_role_sealed=posture.runtime_role_sealed,
@@ -857,7 +871,7 @@ def _offer_view(offer: selfheal.RecoveryOffer) -> RecoveryOfferView:
         refusal=offer.refusal,
         confirmation_phrase=offer.confirmation_phrase,
         usd_per_day=offer.usd_per_day,
-        usd_per_day_basis=selfheal.COST_BASIS,
+        usd_per_day_basis=selfheal.COST_BASIS if offer.usd_per_day else "",
         plan=offer.plan,
         attempts_in_window=offer.attempts_in_window,
         attempts_allowed=offer.attempts_allowed,
@@ -935,20 +949,16 @@ def _for_viewer(view: InstallationView) -> InstallationView:
     )
 
 
-def _installation_cloud(request: Request) -> str:
-    """The installation's cloud, as the run manager was built for it.
-
-    A test app or a process that has no run manager yet reads as the AWS edition, the
-    pre-field shape; the frontend treats an absent or "aws" cloud the same way.
-    """
-    return getattr(getattr(request.app.state, "run_manager", None), "cloud", "aws")
+def _installation_cloud(request: Request, *, fallback: str = "aws") -> str:
+    """The installation's cloud, falling back to the sweep's when no manager exists yet."""
+    return getattr(getattr(request.app.state, "run_manager", None), "cloud", fallback)
 
 
 @router.get("/installation", response_model=InstallationView)
 async def get_installation(request: Request, recheck: bool = False) -> InstallationView:
-    """Whether the sealed AWS infrastructure is still there, and what may be done.
+    """Whether the sealed infrastructure is still there, and what may be done.
 
-    `recheck=true` drops the cached verdict and sweeps the account live. It is
+    `recheck=true` expires the cached verdict and sweeps the account live. It is
     what the "Check the account now" control calls, and it is the only way an
     operator can turn `never_checked` into an answer without waiting.
 
@@ -961,10 +971,17 @@ async def get_installation(request: Request, recheck: bool = False) -> Installat
     """
     presence, age = await selfheal.observe_presence(force=recheck)
     state = selfheal.manifest_state()
+    cloud = _installation_cloud(request, fallback=state.cloud or presence.cloud)
+    if cloud != presence.cloud:
+        # An unreadable manifest can leave the sweep with its default cloud. It is not
+        # evidence for this installation, least of all a reason to offer a paid repair.
+        presence = InstallationPresence(
+            PRESENCE_UNVERIFIED, cloud=cloud, reason="the sweep did not check this cloud"
+        )
     held, holder = selfheal.mutation_in_progress()
     offer = selfheal.build_offer(presence, state)
     view = InstallationView(
-        cloud=_installation_cloud(request),
+        cloud=cloud,
         state=presence.state,
         detail=presence.detail,
         sealed_resources=presence.sealed,
@@ -975,11 +992,11 @@ async def get_installation(request: Request, recheck: bool = False) -> Installat
         deployed=selfheal.deployed(),
         manifest_status=state.status,
         manifest_run_id=state.run_id,
-        transitional_recovery=state.transitional_recovery,
+        transitional_recovery=state.transitional_recovery if state.cloud == cloud else "",
         mutation_in_progress=held,
         mutation_holder=holder,
         recovery=_offer_view(offer),
-        attempt=_attempt_view(_latest_attempt()),
+        attempt=_attempt_view(_latest_attempt()) if offer.attempts_allowed else None,
     )
     if selfheal.audience_for(caller_email(request)) == selfheal.AUDIENCE_VIEWER:
         return _for_viewer(view)
@@ -1039,6 +1056,11 @@ async def recover_installation(
     )
     if denial:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=denial)
+    if selfheal.requires_manual_recovery(_installation_cloud(request)):
+        # A live sweep cannot authorize the AWS mutator here. Leave the cached verdict intact.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=selfheal.GCP_MANUAL_REFUSAL
+        )
     try:
         selfheal.recovery_paths()
     except (RuntimeError, OSError, ValueError) as exc:

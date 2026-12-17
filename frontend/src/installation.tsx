@@ -62,7 +62,7 @@ const CLOUD_WORDS: Record<InstallationCloudName, CloudWords> = {
   },
   gcp: {
     account: 'Google Cloud project',
-    gone: 'THE SEALED GOOGLE CLOUD INFRASTRUCTURE IS GONE',
+    gone: 'GOOGLE CLOUD RESOURCES ARE MISSING',
     engines: 'AlloyDB',
     refresh: 'Refresh this installation’s Google sign-in; with the Google Cloud CLI that is:\n\n    gcloud auth login\n',
     principals: 'its service accounts',
@@ -126,14 +126,14 @@ export function bannerCopy(status: InstallationStatus): BannerCopy | null {
   return {
     ...copy,
     title: 'BACKSTAGE · FOR THE OPERATOR',
-    lede: deployedLede(status),
+    lede: inventoryLede(status),
     instead: status.recovery.refusal || copy.instead,
     quiet: true,
   }
 }
 
 /**
- * One line for the deployed operator: what was checked, and where the audience's
+ * One line for the operator: what was checked, and where the audience's
  * question is answered.
  *
  * It reports this surface's own reading and stops. It deliberately does not say
@@ -141,7 +141,7 @@ export function bannerCopy(status: InstallationStatus): BannerCopy | null {
  * round-select screen, and a second surface restating it is exactly how the two
  * come to disagree.
  */
-function deployedLede(status: InstallationStatus): string {
+function inventoryLede(status: InstallationStatus): string {
   const card = 'Which rounds can run tonight is decided on the round-select screen, not here.'
   switch (status.state) {
     case 'verified_missing':
@@ -166,6 +166,14 @@ function presenceCopy(status: InstallationStatus): BannerCopy | null {
   }
   switch (status.state) {
     case 'verified_missing':
+      if (status.cloud === 'gcp') {
+        return {
+          tone: 'gone',
+          title: cloudWords(status).gone,
+          lede: inventoryLede(status),
+          instead: status.recovery.refusal || 'Check the affected rounds against the original installation. Automatic recovery is unavailable on Google Cloud.',
+        }
+      }
       return {
         tone: 'gone',
         title: cloudWords(status).gone,
@@ -201,7 +209,7 @@ function presenceCopy(status: InstallationStatus): BannerCopy | null {
           + 'confirmed absence. Where such a sweep exists that makes this the '
           + 'likeliest way a genuine loss shows up — and it still is not proof of '
           + 'one. If the resources really are gone, the first sweep that succeeds '
-          + 'will say so and the recovery control will appear.',
+          + (status.cloud === 'gcp' ? 'will say so. Recovery is manual.' : 'will say so and the recovery control will appear.'),
       }
     case 'never_checked':
       return {
@@ -392,7 +400,7 @@ export function InstallationBanner() {
             single-flight guard is the real one; this stops the control being
             drawn at all while an installer is in flight, so nobody presses a
             button whose only outcome would be a refusal and a corpse in the log. */}
-        {status.state === 'verified_missing' && status.recovery.offered && !running && (
+        {status.state === 'verified_missing' && status.cloud !== 'gcp' && status.recovery.offered && !running && (
           <Confirm status={status} onDone={() => { void read(false) }} />
         )}
       </div>

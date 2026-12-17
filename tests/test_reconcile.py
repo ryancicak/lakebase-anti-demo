@@ -545,22 +545,25 @@ def test_the_presence_sentences_are_each_installations_own_clouds() -> None:
         "re-creates them from inside the server, by design."
     )
     assert InstallationPresence(PRESENCE_MISSING, sealed=9, absent=2) == gone("aws")
-    assert gone("gcp").detail == (
-        "THE SEALED GCP INFRASTRUCTURE IS GONE: the project was read and 2 of 9 sealed resources "
-        "are absent from it. Every round that connects to AlloyDB for PostgreSQL will fail until "
-        "they are re-created. Run './antidemo gcp-setup', which re-applies Terraform and reseeds. "
-        "Nothing re-creates them from inside the server, by design."
-    )
-    assert gone("gcp").capabilities == (
-        "every round backed by AlloyDB for PostgreSQL -- 2 of 9 sealed GCP resources are absent "
-        "from the project, so there is nothing for those rounds to connect to",
-    )
+    detail = gone("gcp").detail
+    assert "GCP" in detail and "project is missing 2 of 9" in detail
+    assert "Inspect and reconcile the original installation" in detail
+    assert "before trying again" in detail
+    assert "resume an incomplete setup" in detail
+    assert "./bootstrap.sh --apply --deploy-app --yes" in detail
+    assert "original .env.bootstrap" in detail and "does not guarantee" in detail
+    assert "gcp-setup" not in detail and "re-applies Terraform and reseeds" not in detail
+    # A count alone does not identify any particular lost capability.
+    assert gone("gcp").capabilities == ()
     assert "the resource group was read" in gone("azure").detail
     assert "Run './antidemo azure-setup'" in gone("azure").detail
     blind = InstallationPresence(PRESENCE_UNVERIFIED, sealed=9, reason="why", cloud="gcp")
     assert blind.detail.startswith("THE SEALED GCP INFRASTRUCTURE COULD NOT BE CHECKED: why.")
     assert "the project was never read" in blind.detail
     assert [installation_repair_command(cloud) for cloud in ("aws", "azure", "gcp")] == [
-        INSTALLATION_REPAIR_COMMAND, "./antidemo azure-setup", "./antidemo gcp-setup"]
+        INSTALLATION_REPAIR_COMMAND,
+        "./antidemo azure-setup",
+        "./bootstrap.sh --apply --deploy-app --yes",
+    ]
     with pytest.raises(ValueError, match="unknown installation cloud"):
         installation_repair_command("oci")

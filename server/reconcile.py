@@ -31,6 +31,7 @@ from decimal import Decimal
 from .cost_model import AURORA_MAX_ACU, RateCard
 from .home_cloud import by_cloud
 from .manifest import DemoManifest
+from .models import RoundId
 from .pricing import rds_instance_hour_usd
 
 HOURS_PER_DAY = Decimal(24)
@@ -400,19 +401,28 @@ class ReconciliationReport:
         return tuple(lines)
 
 
-#: The command that re-creates a swept installation.
+#: The command that re-creates a swept AWS installation.
 INSTALLATION_REPAIR_COMMAND = "./antidemo setup"
+GCP_RESUME_COMMAND = "./bootstrap.sh --apply --deploy-app --yes"
+GCP_RESUME_GUIDANCE = (
+    f"To resume an incomplete setup, run '{GCP_RESUME_COMMAND}' from the original checkout "
+    "with the original .env.bootstrap file. The installer can skip completed Terraform and "
+    "seeding steps. A rerun does not guarantee restoration of resources lost after setup."
+)
+GCP_LOSS_GUIDANCE = (
+    "Inspect and reconcile the original installation against its manifest and Terraform "
+    "state before trying again."
+)
 
 
 def installation_repair_command(cloud: str) -> str:
-    """`INSTALLATION_REPAIR_COMMAND` in the installation's own edition: each cloud's installer
-    re-applies its Terraform and reseeds."""
+    """The edition's setup entry point. On GCP this is for resuming incomplete setup only."""
 
     return by_cloud(
         cloud,
         aws=INSTALLATION_REPAIR_COMMAND,
         azure="./antidemo azure-setup",
-        gcp="./antidemo gcp-setup",
+        gcp=GCP_RESUME_COMMAND,
     )
 
 
@@ -452,9 +462,23 @@ class InstallationPresence:
     #: The installation's cloud, which names what was swept: AWS's account, Azure's group, or
     #: GCP's project.
     cloud: str = "aws"
+    #: Only the GCP sweep resolves absent residents to their dependent rounds. Never infer
+    #: that a round is affected from a count, or send the residents' identifiers to the card.
+    affected_rounds: frozenset[RoundId] = frozenset()
+
+    @property
+    def round_scoped(self) -> bool:
+        return by_cloud(self.cloud, aws=False, azure=False, gcp=True)
+
+    @property
+    def _affected_round_names(self) -> tuple[str, ...]:
+        return tuple(
+            f"Round {number}" for number, round_id in enumerate(RoundId, start=1)
+            if round_id in self.affected_rounds
+        )
 
     def _words(self) -> tuple[str, str, str, str]:
-        """(cloud, its databases, where they live, the repair command), in the cloud's names."""
+        """(cloud, its databases, where they live, the setup command), in the cloud's names."""
 
         cloud, databases, where = by_cloud(
             self.cloud,
@@ -478,6 +502,14 @@ class InstallationPresence:
 
         cloud, databases, where, repair = self._words()
         if self.state == PRESENCE_MISSING:
+            if self.round_scoped:
+                rounds = ", ".join(self._affected_round_names)
+                scope = f" Affected: {rounds}." if rounds else ""
+                return (
+                    f"MISSING GCP RESOURCES: the project is missing {self.absent} of {self.sealed} "
+                    f"sealed resources for this {databases} installation.{scope} "
+                    f"{GCP_LOSS_GUIDANCE} {GCP_RESUME_GUIDANCE}"
+                )
             return (
                 f"THE SEALED {cloud.upper()} INFRASTRUCTURE IS GONE: the {where} was read and "
                 f"{self.absent} of {self.sealed} sealed resources are absent from it. "
@@ -509,6 +541,11 @@ class InstallationPresence:
 
         if self.state != PRESENCE_MISSING:
             return ()
+        if self.round_scoped:
+            return tuple(
+                f"{name}: a required resource is missing from the GCP project"
+                for name in self._affected_round_names
+            )
         cloud, databases, where, _repair = self._words()
         return (
             f"every round backed by {databases} -- {self.absent} of {self.sealed} "

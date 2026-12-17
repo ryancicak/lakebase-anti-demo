@@ -639,7 +639,8 @@ def assert_gcp_words(presence: Any) -> None:
     text = " ".join((presence.detail, *presence.capabilities))
     assert "GCP" in text and "project" in text
     if presence.state == PRESENCE_MISSING:
-        assert "AlloyDB for PostgreSQL" in text and "Run './antidemo gcp-setup'" in text
+        assert "AlloyDB for PostgreSQL" in text and "reconcile the original installation" in text
+        assert "gcp-setup" not in text and "Every round" not in text
     found = [word for word in OTHER_PRESENCE_WORDS if word in text]
     assert not found, found
 
@@ -675,9 +676,11 @@ def test_a_cluster_gone_from_alloydbs_own_list_is_missing_and_named(monkeypatch)
     manifest = round5_sealed()
     presence, _report, ttl = sweep(monkeypatch, manifest, FakeGoogle(manifest, gone=("r3-src",)))
     assert (presence.state, presence.sealed, presence.absent) == (PRESENCE_MISSING, 15, 2)
-    assert presence.detail.startswith(
-        "THE SEALED GCP INFRASTRUCTURE IS GONE: the project was read and 2 of 15 sealed resources "
-        "are absent from it.")
+    assert "2 of 15 sealed resources" in presence.detail and "Affected: Round 3." in presence.detail
+    assert presence.affected_rounds == {RoundId.RECOVER_DELETED_ORDER}
+    assert presence.capabilities == (
+        "Round 3: a required resource is missing from the GCP project",
+    )
     assert_gcp_words(presence)
     assert ttl == lifecycle.INSTALLATION_PRESENCE_TTL_SECONDS
     # Named: the cluster, and the primary that went with it, which is not asked for.
@@ -796,7 +799,8 @@ def test_the_deployed_apps_cached_sweep_is_gcps_not_awss(monkeypatch) -> None:
     presence = asyncio.run(lifecycle.installation_presence_async())
     assert (presence.state, presence.sealed, presence.cloud) == (PRESENCE_PRESENT, 9, "gcp")
     assert "auth_mode" not in presence.detail and "AWS" not in presence.detail
-    # The catalog's drift hook reads AWS's reconciliation report, which a GCP sweep has none of.
+    # The cost disclosure's drift hook still has no AWS report. The catalog reads the verdict.
     assert lifecycle.cached_installation_report() is None
+    assert lifecycle.last_installation_presence() is presence
     check = lifecycle.installation_presence_check(manifest)
     assert check.ok and not check.advisory and check.detail == presence.detail

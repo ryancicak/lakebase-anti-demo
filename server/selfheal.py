@@ -59,15 +59,18 @@ from .generation_lock import (
     read_holder,
     transitional_status_recovery,
 )
-from .home_cloud import by_cloud
+from .home_cloud import by_cloud, installation_cloud
 from .lifecycle import (
     INSTALLATION_PRESENCE_TTL_SECONDS,
     installation_presence_async,
+    last_installation_presence,
     reset_installation_presence_cache,
 )
 from .manifest import load_manifest, manifest_path
 from .process_registry import state_dir_from_environ
 from .reconcile import (
+    GCP_LOSS_GUIDANCE,
+    GCP_RESUME_GUIDANCE,
     INSTALLATION_REPAIR_COMMAND,
     PRESENCE_MISSING,
     PRESENCE_NEVER_CHECKED,
@@ -215,6 +218,16 @@ def audience_for(caller_email: str | None) -> str:
 
 RECOVERY_OFFERED = "offered"
 
+GCP_MANUAL_REFUSAL = (
+    "Automatic recovery is not available on GCP. For a confirmed loss: "
+    f"{GCP_LOSS_GUIDANCE} {GCP_RESUME_GUIDANCE}"
+)
+
+
+def requires_manual_recovery(cloud: str) -> bool:
+    return by_cloud(cloud, aws=False, azure=False, gcp=True)
+
+
 def deployed_state_directory() -> str:
     """Name this installation's state directory, or describe it when unknown.
 
@@ -253,6 +266,12 @@ def deployed_refusal(cloud: str = "aws") -> str:
     sentence is the one it always was.
     """
     cli = by_cloud(cloud, aws="aws", azure="az", gcp="gcloud")
+    guidance = (
+        GCP_MANUAL_REFUSAL
+        if requires_manual_recovery(cloud)
+        else f"Run '{installation_repair_command(cloud)}' from a checkout on the operator's "
+        "machine. This screen will notice when it finishes."
+    )
     return (
         "RECOVERY CANNOT RUN HERE. This is the deployed Databricks App, and its "
         "inability to re-create anything is physical rather than a policy: it "
@@ -260,9 +279,7 @@ def deployed_refusal(cloud: str = "aws") -> str:
         f"{deployed_state_directory()}), no terraform, {cli} or databricks "
         "binaries, and no manifest path at all -- the manifest arrives as a "
         "secret environment variable -- so it cannot even take the mutation "
-        f"lock that guards a mutation. Run '{installation_repair_command(cloud)}' from "
-        "a checkout on the operator's machine. This screen will notice when it "
-        "finishes."
+        f"lock that guards a mutation. {guidance}"
     )
 
 REFUSAL_UNVERIFIED_HEAD = (
@@ -704,20 +721,26 @@ async def observe_presence(*, force: bool = False) -> tuple[InstallationPresence
     staleness costs a needless sweep; understating it would authorise a spend on
     a stale verdict.
 
-    ``force=True`` drops the shared cache first, so the answer is a live read
+    ``force=True`` expires the shared cache first, so the answer is a live read
     taken now. That is what D9a's second condition means by "just confirmed",
     and it is the only mode the spend path uses.
     """
     global _OBSERVED
     if force:
-        reset_installation_presence_cache()
+        reset_installation_presence_cache(rechecking=True)
         presence = await installation_presence_async()
         _OBSERVED = (time.monotonic(), presence)
         return presence, 0.0
     stamped_at, cached = _OBSERVED
     moment = time.monotonic()
     if cached is not None and moment - stamped_at < INSTALLATION_PRESENCE_TTL_SECONDS:
-        return cached, moment - stamped_at
+        if not cached.round_scoped:
+            return cached, moment - stamped_at
+        # The catalog may already have a newer verdict from /readyz. Retain the older
+        # timestamp rather than claiming that this request measured its age.
+        last = last_installation_presence()
+        if last is not None and last.cloud == cached.cloud:
+            return last, moment - stamped_at
     presence = await installation_presence_async()
     _OBSERVED = (moment, presence)
     return presence, 0.0
@@ -737,6 +760,7 @@ class ManifestState:
     run_id: str = ""
     transitional_recovery: str = ""
     unreadable: str = ""
+    cloud: str | None = None
 
 
 def manifest_state() -> ManifestState:
@@ -757,14 +781,23 @@ def manifest_state() -> ManifestState:
         manifest = load_manifest(path)
     except Exception as exc:
         return ManifestState(exists=True, unreadable=f"{type(exc).__name__}")
+    cloud = installation_cloud(manifest)
     recovery = ""
     with contextlib.suppress(RuntimeError, OSError, ValueError):
-        recovery = transitional_status_recovery(manifest.status, manifest_path=path) or ""
+        if requires_manual_recovery(cloud):
+            # The shared recovery sentence prescribes the AWS installer on an abandoned run.
+            if manifest.status in TRANSITIONAL_STATUSES and not lock_is_held(
+                generation_lock_path(path)
+            ):
+                recovery = GCP_RESUME_GUIDANCE
+        else:
+            recovery = transitional_status_recovery(manifest.status, manifest_path=path) or ""
     return ManifestState(
         exists=True,
         status=manifest.status,
         run_id=manifest.run_id,
         transitional_recovery=recovery,
+        cloud=cloud,
     )
 
 
@@ -1188,6 +1221,7 @@ def _cli(argv: list[str] | None = None) -> int:
 #: decision that could disagree with the first.
 CODE_OFFERED = "offered"
 CODE_DEPLOYED = "deployed"
+CODE_MANUAL_RECOVERY = "manual_recovery"
 CODE_UNVERIFIED = "unverified"
 CODE_NEVER_CHECKED = "never_checked"
 CODE_PRESENT = "present"
@@ -1235,6 +1269,22 @@ def build_offer(
     -- and, more to the point, can never fail to appear for a reason the
     endpoint would allow.
     """
+    # The detached mutator, its plan and its quote are all for `antidemo setup`.
+    # Neither a cached sweep nor a re-read manifest may send a GCP install down that path.
+    if requires_manual_recovery(presence.cloud) or (
+        state.cloud is not None and requires_manual_recovery(state.cloud)
+    ):
+        hosted = deployed()
+        return RecoveryOffer(
+            offered=False,
+            code=CODE_DEPLOYED if hosted else CODE_MANUAL_RECOVERY,
+            refusal=deployed_refusal("gcp") if hosted else GCP_MANUAL_REFUSAL,
+            confirmation_phrase="",
+            usd_per_day="",
+            plan="",
+            attempts_in_window=0,
+            attempts_allowed=0,
+        )
     usd = _money(daily_cost_usd())
     plan = recovery_plan(state)
 

@@ -56,6 +56,7 @@ export type InstallationState =
 export type RecoveryCode =
   | 'offered'
   | 'deployed'
+  | 'manual_recovery'
   | 'unverified'
   | 'never_checked'
   | 'present'
