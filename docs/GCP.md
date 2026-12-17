@@ -22,8 +22,11 @@ in its inputs. The Azure edition is [docs/AZURE.md](AZURE.md).
 - **One Google account, signed in twice as the same person:** `gcloud auth login`, the installer's
   Google identity, and `gcloud auth application-default login`, the credentials Terraform uses. No
   service-account key is used anywhere.
-- **A Google Cloud project that already exists and is ACTIVE.** The installation never creates or
-  deletes it. In it:
+- **A dedicated, ACTIVE Google Cloud project for this demo.** Do not install alongside production
+  or unrelated workloads. The App's service account has project-wide AlloyDB Admin, Compute
+  Instance Admin, Dataproc Editor and Datastream Admin roles. Run labels limit what the demo
+  tries to change, not what IAM permits. The installer neither creates nor deletes the project
+  and cannot verify that it is dedicated. In it:
   - **The APIs:** AlloyDB, Compute Engine, Service Networking, Cloud Storage, Secret Manager,
     Pub/Sub, Datastream, Dataproc, Cloud Asset, IAM, Cloud Resource Manager and Service Usage. The
     installer enables any that are off when the account may; otherwise it names the
@@ -114,8 +117,10 @@ zone is sealed with the installation the first time it runs.
 ./bootstrap.sh --apply --deploy-app --yes
 ```
 
-It hands the run to `./antidemo gcp-setup`, which resumes from wherever a stopped run left off;
-after a transient error it resumes by itself, up to twice. It asks no question: once both
+Use that same command with the original checkout and `.env.bootstrap` to resume an incomplete
+install. The wrapper loads the settings for `./antidemo gcp-setup` and checks for Terraform
+1.12 or newer before provisioning. After a transient error the installer retries up to twice.
+It asks no question: once both
 preflights pass, it builds. State, Terraform's variables, the clusters' admin password and the App's record
 are kept in `.anti-demo-gcp/`, which is gitignored. In order, it:
 
@@ -125,7 +130,9 @@ are kept in `.anti-demo-gcp/`, which is gitignored. In order, it:
    it on and waits for it, then goes on.
 2. **Seals the installation's identity:** its run and installation IDs, region and zone, the
    signed-in `gcloud` account, the Databricks user, the region's published Databricks egress, and the hour of the
-   clusters' first automated backup. A later run as another Databricks user stops.
+   clusters' first automated backup. A later run must match the original Databricks profile,
+   user, warehouse and Google project. Omit the App name to reuse the one in `app.json`;
+   a conflicting name or service principal stops setup.
 3. **Makes the two Unity Catalog credentials** first, a storage credential and the App's service
    credential, because Terraform grants roles to the service accounts Databricks generates for
    them.
@@ -146,7 +153,9 @@ are kept in `.anti-demo-gcp/`, which is gitignored. In order, it:
    - Round 6: the source table, a replication role, a publication and a `pgoutput` slot on its
      cluster, Datastream's two connection profiles and its stream, one start and its first file,
      one merge batch into the Delta history, the history registered in Unity Catalog, and the
-     stream paused;
+     stream paused. A failed proof also attempts to pause the stream. A retry can reuse the
+     run's Avro backfill or a committed Delta write, but must still verify the baseline row
+     exactly once. Keep the original replication-password file with the generation;
    - Round 5: both runners installed through their instance metadata, each lane's database roles,
      the managed pool proved off at rest from the competitor's runner, the bell's pool update
      validated by AlloyDB without running it, and each lane's control secret in Secret Manager. A
@@ -155,16 +164,18 @@ are kept in `.anti-demo-gcp/`, which is gitignored. In order, it:
 10. **Proves a point-in-time restore works** before Rounds 2 and 3 are offered. A new cluster has
     no point to restore to until its first automated backup has run, so the installer schedules
     that backup for the next whole hour, restores a copy of Round 2's cluster until one works, and
-    deletes it. This can wait up to about an hour and a quarter after the install begins.
+    confirms the proof cluster is gone before recording success. This can wait up to about
+    an hour and a quarter after the install begins.
 11. **Deploys the App** with `app.gcp.yaml`, which binds no AWS or Azure setting and no Google key,
-    and waits for its `/readyz` to report the ring ready.
+    and waits for `/readyz` to report both `ring_ready` and `installation_state=verified_present`.
 
 **The App holds no Google secret.** It reaches Google's APIs through a Unity Catalog service
 credential, whose Databricks-generated service account holds the roles `infra/gcp` grants it, and
-only the App's service principal holds `ACCESS` on that credential. The App's secret scope holds the
-sealed manifest and the clusters' admin password. That password, one for every cluster, reaches
-AlloyDB and Secret Manager through Terraform's write-only arguments and is never in Terraform's
-state.
+only the App's service principal holds `ACCESS` on that credential. Deploy publishes and binds
+only the sealed manifest. The App reads the database login from Google Secret Manager. It is
+not copied into the App's environment. An older installation can still have an unused password
+entry in its Databricks scope until the scope is removed. Terraform uses write-only arguments
+for the database password and does not keep it in state.
 
 ## What it creates in the project
 
@@ -243,8 +254,11 @@ take no labels, and removal finds them by name.
   off before the bell. The bell's one instance update turns it on and raises its client limit to
   10,100 in the same call; Azure's needed two parameter changes. The pool answers on the instance's
   private address alone, and the App has no route there. So the gate (one exact transaction
-  committed through the pool) runs on the competitor lane's runner, and its round trip rides inside
-  AlloyDB's clock; that lane's 10,000 clients dial the same private address from its runner. Each
+  committed through the pool) runs on the competitor lane's runner. That probe closes and is
+  not one of the 10,000 clients. The runner releases those clients only after the probe commits,
+  AlloyDB's operation succeeds and the instance confirms the configured limit. The reply's
+  round trip, including any throttling, is on AlloyDB's clock. The App paces guest-attribute
+  reads per VM and accepts only the current request's reply. Each
   lane owns a distinct `c3-highcpu-8` runner. AlloyDB's smallest production primary has
   16 GiB, four times Lakebase's memory. Direct connections, a self-managed PgBouncer, the AlloyDB Auth
   Proxy and application pooling were not compared.
@@ -253,8 +267,8 @@ take no labels, and removal finds them by name.
   host don't count as activity for that timer; only queries on its direct host do. Left alone, the
   endpoint could suspend mid-ramp and cut every pooled client the lane held. So the arm wakes it,
   untimed, and keeps one connection open to its direct host, with a `SELECT 1` every 15 seconds,
-  until the bout's cleanup lets it go or 30 minutes pass. The lanes' clocks time only connections
-  through the pooled host and the pool. The runner's wait for Lakebase to answer before a lane rung
+  until the bout's cleanup lets it go or 30 minutes pass. Both databases start warm. The hold
+  connection is separate from the measured pooled clients. The runner's wait for Lakebase to answer before a lane rung
   30 seconds or more after its arm lets its clients go, which AWS and Azure have
   ([ROUND5_10K_PROTOCOL.md](ROUND5_10K_PROTOCOL.md#lakebase-lane)), is switched off here because of
   this hold. The installer also fixes the endpoint at 2 CU, its minimum equal to its maximum, rather
@@ -281,8 +295,9 @@ take no labels, and removal finds them by name.
   AlloyDB's `postgres` is not a superuser, and writes each change as a file in the bucket. A Spark
   batch merges the files into a Delta table that Unity Catalog reads as an external table. The
   stream, its two connection profiles, the publication and the slot are installed once and
-  standing; the stream is paused between bouts. The bell resumes the stream and submits the batch,
-  and AlloyDB's clock contains both starts. Lakebase's change feed is built into the database and
+  standing; the stream is paused between bouts. The bell requests resume and immediately submits
+  the batch, without waiting for the stream's first file. AlloyDB's clock contains both starts.
+  Lakebase's change feed is built into the database and
   always on, so its side has nothing to start. Each history keeps its own shape: Lakebase's feed
   writes a change type and LSN, and the AlloyDB lane writes the order as Datastream captured it.
   The claim is the order's delivery, not identical tables.
@@ -341,7 +356,8 @@ It removes, in this order:
   bucket stands: Round 6's cleanup first checks the round's seal, and that check reads Round 6's
   history from the bucket;
 - `infra/gcp`, while the Databricks-generated accounts its IAM bindings name still exist;
-- the run's AlloyDB backups, which Google keeps after their clusters are gone;
+- the run's AlloyDB backups, including unlabeled continuous backups of clusters created by
+  an interrupted lane apply before they were written to the manifest;
 - the seven Lakebase projects;
 - the Unity Catalog objects: the catalog, the external locations and both credentials;
 - the secret scope.
@@ -350,7 +366,9 @@ It then proves ALL GONE: nothing in the project carries the run's ID or one of i
 IAM binding names its service accounts, and no Databricks object named for it survives, allowing up
 to five minutes for Cloud Asset's index to catch up. Only then does it archive `.anti-demo-gcp/`, as
 `.anti-demo-gcp.removed-<time>`; the record is never deleted. The project stays: it was never the
-installation's.
+installation's. Cleanup checks Round 4's pipeline, repair job and notebook folder even when
+the Lakebase project is already absent. Unsealed objects and ownership conflicts require
+operator verification; an inconclusive read is not proof of deletion.
 
 - **It needs no settings exported.** It removes the installation sealed in `.anti-demo-gcp/`, with
   the project and profile that installation sealed. It works as the signed-in operator, so both
@@ -363,15 +381,19 @@ installation's.
   installation's record; without `--yes` it prints the list and removes nothing.
 - **It removes an installation whose install stopped before it finished**, even one that stopped
   before its first `terraform apply` completed and so has no manifest yet: it then removes what
-  Terraform's state and the run's record in `.anti-demo-gcp/` name, reading the Databricks profile
-  from `.env.bootstrap` as the installer did.
+  Terraform's state and the run's record in `.anti-demo-gcp/` name. Older provision records
+  without a profile or project may still need the original `.env.bootstrap` file.
 
 ## Troubleshooting
 
-The preflight prints one line per check, `OK` or `FAIL`, and every `FAIL` names its remedy on the
-next line. Nothing is built until every check passes. The Change Data Feed preview is never a
-`FAIL`: once every other check has passed, an off preview is a `WAIT` that names the step, and the
-run goes on by itself when the preview is on. The remedies:
+Resuming an incomplete install is different from repairing resources lost after setup. The
+installer can skip completed apply and seeding steps. If `/readyz` reports `verified_missing`,
+check the affected rounds against the original manifest and Terraform state before retrying.
+An `unverified` read is not evidence that any resource is gone.
+
+The preflight prints one line per check, `OK` or `FAIL`, and names the remedy for failures.
+Once every other check passes, a confirmed off Change Data Feed preview produces a `WAIT`;
+the run continues when the preview is on. An unreadable preview check stops setup. The remedies:
 
 | Check | What to do |
 | --- | --- |

@@ -855,8 +855,8 @@ def _all_gone() -> list[tuple[str, str, Any]]:
 
 
 def _cli(answers: dict[str, tuple[int, str, str]] | None = None):
-    """A fake `databricks` CLI: the first answer whose fragment is in the command, else "does not
-    exist". Records every command."""
+    """A fake `databricks` CLI: the first matching answer, else an empty job list or an absent
+    resource. Records every command."""
 
     commands: list[list[str]] = []
 
@@ -866,6 +866,11 @@ def _cli(answers: dict[str, tuple[int, str, str]] | None = None):
         for fragment, (code, out, err) in (answers or {}).items():
             if fragment in asked:
                 return subprocess.CompletedProcess(command, code, out, err)
+        if command[1:3] == ["apps", "get"]:
+            return subprocess.CompletedProcess(
+                command, 1, "", f"Error: App with name {command[3]} does not exist or is deleted.")
+        if "/api/2.1/jobs/list?name=" in asked:
+            return subprocess.CompletedProcess(command, 0, '{"jobs": []}', "")
         return subprocess.CompletedProcess(command, 1, "", "Error: RESOURCE_DOES_NOT_EXIST: no")
 
     return run, commands
@@ -1084,6 +1089,65 @@ def test_this_installations_app_still_standing_is_left(tmp_path: Path) -> None:
     assert code == 1 and "LEFT  databricks_app lakebase-anti-demo-rc (present)" in lines
 
 
+@pytest.mark.parametrize("answer", [
+    (0, "{}", ""), (0, "null", ""), (0, "[]", ""), (0, "not-json", ""),
+    (0, '{"service_principal_client_id":42}', ""),
+    (0, '{"name":"another-app","service_principal_client_id":"another"}', ""),
+    (1, "", "App with name another-app does not exist or is deleted."),
+    (1, "", "App does not exist or you do not have permission."),
+    (1, "", "Error: profile not found"),
+])
+def test_an_unverified_app_is_never_excluded_as_someone_elses(tmp_path, answer):
+    run, _ = _cli({"apps get": answer})
+    census = gone.Census()
+    gone.databricks_census(_plan(tmp_path), census, run=run)
+    code, lines = gone.report(census)
+    assert code == 2 and any(line.startswith("UNKNOWN databricks_app ") for line in lines)
+
+
+@pytest.mark.parametrize("record", [None, "{", "[]", "{}", "mismatch"])
+def test_missing_or_inconsistent_app_record_after_sealing_is_unknown(tmp_path, record):
+    from test_gcp_uninstall import sealed_rounds_manifest
+
+    root = _removed(tmp_path)
+    if record is None:
+        (root / "app.json").unlink()
+    elif record != "mismatch":
+        (root / "app.json").write_text(record)
+    plan = gone.plan_from_manifest(sealed_rounds_manifest(), root)
+    api, _, _ = client(_all_gone())
+    code, lines = gone.report(gone.count(api, plan, run=_cli()[0]))
+    assert code == 2
+    assert any(line.startswith("UNKNOWN the App identity in app.json") for line in lines)
+
+
+def test_a_pre_app_archive_can_still_prove_absence(tmp_path):
+    root = _removed(tmp_path)
+    (root / "app.json").unlink()
+    plan = gone.plan_from_manifest(gcp_manifest(), root)
+    api, _, _ = client(_all_gone())
+    assert gone.count(api, plan, run=_cli()[0]).gone
+
+
+@pytest.mark.parametrize(("message", "code"), [
+    ("Job 123 does not exist.", 0),
+    ("Job 1234 does not exist.", 2),
+    ("Job 123 does not exist or is not visible.", 2),
+])
+def test_the_job_absence_must_be_unambiguous_and_for_the_sealed_id(tmp_path, message, code):
+    from test_gcp_uninstall import sealed_rounds_manifest
+
+    root = _removed(tmp_path, record={"name": "demo", "created": True, "client_id": "app-client"})
+    manifest = sealed_rounds_manifest()
+    manifest.round4.source_repair_job_id = "123"
+    api, _, _ = client(_all_gone())
+    run, _ = _cli({"jobs/get?job_id=123": (1, "", message)})
+    census = gone.count(api, gone.plan_from_manifest(manifest, root), run=run)
+    assert gone.report(census)[0] == code
+    if code:
+        assert any("round4_repair_jobs 123" in line for line in census.unknown)
+
+
 def test_a_corrupt_state_makes_the_whole_check_unknown(tmp_path: Path) -> None:
     root = _removed(tmp_path, backup="{ not json")
     plan = gone.plan_from_manifest(gcp_manifest(), root)
@@ -1197,6 +1261,21 @@ def test_the_code_that_reads_a_generation_is_its_own_checkouts_while_it_has_one(
     (tmp_path / "server" / "gcp_inventory.py").write_text("", encoding="utf-8")
     assert gone.code_root(root) == tmp_path
     assert gone.code_root(None) == gone.REPO
+
+
+@pytest.mark.parametrize("helper", ["check_cluster_state", "round4_objects", "read_app_record"])
+def test_an_incompatible_checkout_exits_unknown_before_any_live_reads(
+    tmp_path, monkeypatch, capsys, helper,
+):
+    from server import gcp_uninstall
+
+    archive = _removed(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.delattr(gcp_uninstall, helper)
+    monkeypatch.setattr(gone, "gcp_client", lambda *_: pytest.fail("live read"))
+    assert gone.main([str(archive)]) == 2
+    out = capsys.readouterr().out
+    assert "UNKNOWN incompatible GCP checkout" in out and helper in out and "ALL GONE" not in out
 
 
 # --- alloydb_postgres wherever azure_postgres is ----------------------------------------------

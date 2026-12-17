@@ -17,7 +17,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from databricks.sdk.errors import NotFound
+from databricks.sdk.errors import BadRequest, NotFound, PermissionDenied
+from databricks.sdk.service.jobs import JobPermissions
 from test_gcp_api import PROJECT, REGION, client, error, ok, operation
 from test_gcp_manifest import cluster
 from test_gcp_manifest import manifest as gcp_section
@@ -84,12 +85,21 @@ def _absent(*_args: Any, **_kwargs: Any) -> Any:
     raise Missing("does not exist")
 
 
+def _no_round4(method: str, path: str) -> Any:
+    assert method == "GET"
+    if path.startswith("/api/2.1/jobs/list?name="):
+        return {"jobs": []}
+    raise NotFound(path)
+
+
 class Workspace:
     """Nothing in Unity Catalog, no secret scope, no App source: the state before a first install's
     Databricks side, and after an uninstall's."""
 
     def __init__(self) -> None:
         self.deleted: list[str] = []
+        self.api_client = SimpleNamespace(do=_no_round4)
+        self.jobs = SimpleNamespace(get_permissions=_absent)
         for name in ("catalogs", "external_locations", "storage_credentials", "credentials",
                      "secrets", "workspace"):
             setattr(self, name, type(name, (), {
@@ -353,7 +363,62 @@ def test_a_copy_still_being_restored_is_deleted_once_alloydb_will_queue_it() -> 
 
 
 def test_a_backup_is_the_runs_by_its_label_or_by_the_name_of_one_of_its_clusters() -> None:
-    assert run_clusters(gcp_manifest()) == {"r2-src", "r3-src", *PROOFS, R2_COPY, R3_COPY}
+    # The union includes Terraform's exact IDs even before the second apply reseals the manifest.
+    # Both fixtures have the same installation ID and eight-character run stem.
+    assert run_clusters(gcp_manifest()) == {
+        "r2-src", "r3-src", *PROOFS, R2_COPY, R3_COPY, *TERRAFORM_CLUSTERS.values(),
+    }
+
+
+@pytest.mark.parametrize("prefix", ["team", "long-project-name", "exampleteam-demo"])
+def test_the_first_seal_recovers_an_unrecorded_terraform_prefix_even_after_destroy(
+    tmp_path, monkeypatch, prefix,
+):
+    from test_gcp_release_bar import gone
+
+    # Replace only the prefix on Terraform's evaluated names, including a truncation at '-'.
+    def renamed(name):
+        return prefix[:12] + name[len(INFRA_NAME_PREFIX[:12]):]
+
+    name = renamed(TERRAFORM_INSTALLATION_NAME)
+    ids = {key: renamed(value) for key, value in TERRAFORM_CLUSTERS.items()}
+    manifest = gcp_manifest(gcp=gcp_section(
+        network=name, bucket=name,
+        clusters={"r2": cluster(ids["r2"], 2), "r3": cluster(ids["r3"], 3)}))
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, manifest, projects_stand=False)
+    generation.tfvars.write_text(json.dumps({"run_id": RUN, "installation_id": INSTALLATION,
+                                              "region": REGION, "project": PROJECT}))
+    generation.state.write_text(json.dumps({"resources": [
+        _resource("google_alloydb_cluster", {"cluster_id": ids["r6"],
+                                              "id": f"{HOME}/clusters/{ids['r6']}"}),
+    ]}))
+    monkeypatch.setenv("TF_VAR_name_prefix", "unrelated")
+    GcpUninstall(INPUTS, generation).run(yes=False)
+    assert not order
+    generation.state.write_text('{"resources":[]}')
+    plan = gone.plan_from_manifest(manifest, generation.root)
+    assert not plan.problems
+    assert set(ids.values()) <= plan.clusters == run_clusters(manifest)
+    assert plan.clusters.isdisjoint(TERRAFORM_CLUSTERS.values())
+    generation.tfvars.write_text('{"name_prefix":"unrelated"}')
+    with pytest.raises(GcpSetupError, match="name_prefix"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert not order and gone.plan_from_manifest(manifest, generation.root).problems
+
+
+def test_current_environment_and_state_alone_cannot_authorize_another_prefix(
+    tmp_path, monkeypatch,
+):
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, gcp_manifest(),
+                                          projects_stand=False)
+    monkeypatch.setenv("TF_VAR_name_prefix", "other")
+    name = infra_cluster_names(RUN, INSTALLATION, name_prefix="other")["r6"]
+    generation.state.write_text(json.dumps({"resources": [
+        _resource("google_alloydb_cluster", {"cluster_id": name}),
+    ]}))
+    with pytest.raises(GcpSetupError, match="ownership cannot be verified"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert not order
 
 
 def _deleted(name: str) -> list[tuple[str, str, Response]]:
@@ -546,11 +611,24 @@ def _removal_fakes(tmp_path, monkeypatch, manifest, *, projects_stand: bool) -> 
     _record(generation, name="lakebase-anti-demo", created=True, client_id="app-client")
     order: list[str] = []
     workspace = Workspace()
+    if manifest.round4:
+        workspace.jobs.get_permissions = lambda job_id: _job_permissions(
+            job_id, manifest.round4.setup_principal)
+
+    deleted = False
 
     def databricks(_profile: str, *args: str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal deleted
+        assert _profile == manifest.databricks.profile
+        assert args[0] == "apps" and args[1] in ("get", "delete")
         order.append(f"app {args[1]}")
-        return subprocess.CompletedProcess(
-            list(args), 0, json.dumps({"service_principal_client_id": "app-client"}), "")
+        if deleted:
+            assert args[1] == "get"
+            return subprocess.CompletedProcess(
+                list(args), 1, "", f"Error: App with name {args[2]} does not exist or is deleted.")
+        deleted = args[1] == "delete"
+        app = {"name": args[2], "service_principal_client_id": "app-client"}
+        return subprocess.CompletedProcess(list(args), 0, json.dumps(app), "")
 
     def copies(_api: Any, _manifest: Any, **_kwargs: Any) -> list[str]:
         order.append("copies")
@@ -579,7 +657,7 @@ def _removal_fakes(tmp_path, monkeypatch, manifest, *, projects_stand: bool) -> 
     monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda **_k: workspace)
     monkeypatch.setattr(gcp_uninstall, "gcp_client", lambda _inputs, _manifest: object())
     monkeypatch.setattr(gcp_uninstall, "inventory", lambda _api, _scope: [])
-    monkeypatch.setattr(gcp_uninstall, "run_backups", lambda _api, _manifest: [])
+    monkeypatch.setattr(gcp_uninstall, "run_backups", lambda _api, _manifest, *, clusters: [])
     monkeypatch.setattr(gcp_uninstall, "_databricks", databricks)
     monkeypatch.setattr(gcp_uninstall, "delete_copies", copies)
     monkeypatch.setattr(gcp_uninstall, "remove_lanes", lanes)
@@ -600,7 +678,8 @@ def test_an_uninstall_removes_in_dependency_order_and_archives_the_generation(
     # Terraform (while the accounts its bindings name exist), the backups once no cluster stands
     # to take another, then the rest of the Databricks side. No round sealed here, so no round's
     # Databricks objects go before Terraform: see the sealed installation's test below.
-    assert order == ["app get", "app delete", "copies", "lanes", "destroy", "backups"]
+    assert order == ["app get", "app delete", "app get", "copies", "lanes", "destroy", "backups",
+                     "app get"]
     assert report.removed[:6] == ["Databricks App lakebase-anti-demo", f"AlloyDB copy {R2_COPY}",
                                   "Spark batch adr4-example", "the per-bout leftovers",
                                   "infra/gcp", "AlloyDB backup automated-bkp-example"]
@@ -734,13 +813,15 @@ def test_an_app_whose_create_never_confirmed_is_removed_only_on_the_installers_p
     # The proof is the installer's (`gcp_lifecycle.app_made_by_installation`); without it the App
     # is left alone, never guessed to be ours.
     monkeypatch.delattr(gcp_uninstall.gcp_lifecycle, "app_made_by_installation", raising=False)
-    assert uninstall._app(manifest) is None
+    with pytest.raises(GcpSetupError, match="pending create cannot be verified"):
+        uninstall._app(manifest)
     monkeypatch.setattr(gcp_uninstall.gcp_lifecycle, "app_made_by_installation",
                         lambda _live, _manifest: True, raising=False)
     assert uninstall._app(manifest) == ("lakebase-anti-demo", "app-client")
     monkeypatch.setattr(gcp_uninstall.gcp_lifecycle, "app_made_by_installation",
                         lambda _live, _manifest: False, raising=False)
-    assert uninstall._app(manifest) is None
+    with pytest.raises(GcpSetupError, match="pending create cannot be verified"):
+        uninstall._app(manifest)
     # A confirmed record needs no proof.
     _record(generation, name="lakebase-anti-demo", created=True, client_id="app-client")
     assert uninstall._app(manifest) == ("lakebase-anti-demo", "app-client")
@@ -763,9 +844,166 @@ def sealed_rounds_manifest() -> Any:
     base = gcp_manifest()
     lakebase4 = base.round_lakebase(4)
     round4 = _round5_round4_resources().model_copy(update={
+        "app_service_principal_client_id": "app-client",
         "project_uid": lakebase4.project_uid, "branch_uid": lakebase4.branch_uid,
         "branch": lakebase4.branch_name, "endpoint_name": lakebase4.endpoint_name})
-    return gcp_manifest(round4=round4, round6=_v7_round6(base.round_lakebase(6)))
+    round6 = _v7_round6(base.round_lakebase(6)).model_copy(update={
+        "app_service_principal_client_id": "app-client"})
+    return gcp_manifest(round4=round4, round6=round6)
+
+
+def _job_permissions(job_id: str, owner: str, **grant: Any) -> JobPermissions:
+    field = "user_name" if "@" in owner else "service_principal_name"
+    return JobPermissions.from_dict({
+        "object_id": f"/jobs/{job_id}", "object_type": "job",
+        "access_control_list": [
+            {field: owner, "all_permissions": [{"permission_level": "IS_OWNER", **grant}]},
+            {"service_principal_name": "app-client",
+             "all_permissions": [{"permission_level": "CAN_MANAGE_RUN"}]},
+        ],
+    })
+
+
+def _repair_job(manifest, workspace):
+    from server import lifecycle
+
+    seal = manifest.round4
+    seal.source_repair_job_id = "123"
+    manifest.databricks.user = seal.setup_principal
+    name, notebook = lifecycle.round4_source_repair_identity(manifest)
+    field = "user_name" if "@" in seal.setup_principal else "service_principal_name"
+    body = {
+        "job_id": 123, "creator_user_name": seal.setup_principal,
+        "run_as_user_name": seal.setup_principal,
+        "settings": {
+            "name": name, "run_as": {field: seal.setup_principal}, "max_concurrent_runs": 1,
+            "tasks": [{"task_key": "repair_exact_round4_source",
+                       "notebook_task": {"notebook_path": notebook, "source": "WORKSPACE"}}],
+        },
+    }
+    item = gcp_uninstall.round4_objects(manifest)[1]
+    workspace.api_client.do = lambda method, path: (
+        body if path == item.path else _no_round4(method, path))
+    return item, body
+
+
+@pytest.mark.parametrize("error", [
+    BadRequest("Job 123 not found or no permission"),
+    BadRequest("Job 1234 does not exist"),
+    NotFound("Job 1234 does not exist"),
+    NotFound("Job 123 not found or hidden"),
+    NotFound("Job 123 does not exist or you do not have access."),
+    NotFound("No API found for GET /api/2.1/jobs/get"),
+    PermissionDenied("Job 123 not found"),
+])
+def test_an_ambiguous_job_answer_cannot_authorize_teardown(tmp_path, monkeypatch, error):
+    manifest = sealed_rounds_manifest()
+    manifest.round4.source_repair_job_id = "123"
+    generation, order, workspace = _removal_fakes(tmp_path, monkeypatch, manifest,
+                                                  projects_stand=False)
+
+    def lookup(method, path):
+        if path == "/api/2.1/jobs/get?job_id=123":
+            raise error
+        return _no_round4(method, path)
+
+    workspace.api_client.do = lookup
+    with pytest.raises(GcpSetupError, match="Could not verify Round 4 repair job 123"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert not order and generation.manifest.exists()
+
+
+def test_a_deleted_jobs_exact_400_is_absence():
+    manifest = sealed_rounds_manifest()
+    manifest.round4.source_repair_job_id = "123"
+    workspace = Workspace()
+
+    def lookup(method, path):
+        if path == "/api/2.1/jobs/get?job_id=123":
+            raise BadRequest("Job 123 does not exist.")
+        return _no_round4(method, path)
+
+    workspace.api_client.do = lookup
+    assert not gcp_uninstall._round4_standing(workspace, gcp_uninstall.round4_objects(manifest))
+
+
+@pytest.mark.parametrize("principal", ["operator@example.com", "setup-application-id"])
+def test_the_sealed_repair_job_needs_its_current_user_or_service_principal_owner(principal):
+    workspace = Workspace()
+    manifest = sealed_rounds_manifest()
+    manifest.round4.setup_principal = principal
+    item, body = _repair_job(manifest, workspace)
+    workspace.jobs.get_permissions = lambda job_id: _job_permissions(job_id, principal)
+    gcp_uninstall._verify_round4_workspace(manifest, workspace, {item: body})
+    # Legacy reads omit the explicit run_as block or both defaulted fields.
+    del body["settings"]["run_as"]
+    gcp_uninstall._verify_round4_workspace(manifest, workspace, {item: body})
+    del body["run_as_user_name"]
+    del body["settings"]["tasks"][0]["notebook_task"]["source"]
+    gcp_uninstall._verify_round4_workspace(manifest, workspace, {item: body})
+
+
+@pytest.mark.parametrize("drift", [
+    "transferred", "manage-only", "inherited", "two-owners", "wrong-job", "unreadable",
+    "explicit-run-as", "effective-run-as", "git", "parameters", "partial",
+])
+def test_repair_job_drift_stops_before_any_delete(tmp_path, monkeypatch, drift):
+    manifest = sealed_rounds_manifest()
+    manifest.round4.source_repair_job_id = "123"
+    principal = manifest.databricks.user = manifest.round4.setup_principal
+    generation, order, workspace = _removal_fakes(tmp_path, monkeypatch, manifest,
+                                                  projects_stand=False)
+    _, body = _repair_job(manifest, workspace)
+    other = "someone@example.com"
+
+    def permissions(job_id):
+        assert job_id == "123"
+        if drift == "unreadable":
+            raise NotFound("No permission to see job 123")
+        grant = {"permission_level": "CAN_MANAGE"} if drift == "manage-only" else {}
+        acl = _job_permissions("456" if drift == "wrong-job" else job_id,
+                               other if drift == "transferred" else principal,
+                               inherited=drift == "inherited", **grant)
+        if drift == "two-owners":
+            acl.access_control_list.append(_job_permissions(job_id, other).access_control_list[0])
+        return acl
+
+    workspace.jobs.get_permissions = permissions
+    if drift == "explicit-run-as":
+        body["settings"]["run_as"] = {"user_name": other}
+    elif drift == "effective-run-as":
+        body["run_as_user_name"] = other
+    elif drift == "git":
+        body["settings"]["tasks"][0]["notebook_task"]["source"] = "GIT"
+    elif drift == "parameters":
+        body["settings"]["parameters"] = [{"name": "another"}]
+    elif drift == "partial":
+        body["next_page_token"] = "another-page"
+    with pytest.raises(GcpSetupError, match="Round 4 repair job"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert not order and generation.manifest.exists()
+
+
+def test_a_job_transferred_during_the_sync_delete_is_not_deleted(tmp_path, monkeypatch):
+    manifest = sealed_rounds_manifest()
+    manifest.round4.source_repair_job_id = "123"
+    manifest.databricks.user = manifest.round4.setup_principal
+    generation, order, workspace = _removal_fakes(tmp_path, monkeypatch, manifest,
+                                                  projects_stand=False)
+    _repair_job(manifest, workspace)
+    monkeypatch.setattr("server.lifecycle._inspect_round4_for_cleanup", lambda _: ())
+    monkeypatch.setattr("server.lifecycle._run", lambda *a, **kw: pytest.fail("unsafe delete"))
+
+    def sync_only(candidate, inventory):
+        assert not candidate.round4.source_repair_job_id
+        assert manifest.round4.source_repair_job_id == "123"
+        order.append("sync")
+        workspace.jobs.get_permissions = lambda job_id: _job_permissions(job_id, "new@example.com")
+
+    monkeypatch.setattr("server.lifecycle._delete_round4_resources", sync_only)
+    with pytest.raises(GcpSetupError, match="repair job owner"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert "sync" in order and "destroy" not in order and generation.manifest.exists()
 
 
 class SealedWorkspace:
@@ -824,6 +1062,7 @@ class SealedWorkspace:
         self.storage_credentials = SimpleNamespace(get=get, delete=delete)
         self.credentials = SimpleNamespace(get_credential=get, delete_credential=delete)
         self.secrets = SimpleNamespace(list_secrets=get, delete_scope=delete)
+        self.api_client = SimpleNamespace(do=_no_round4)
         self.workspace = SimpleNamespace(get_status=_absent)
         self.postgres = SimpleNamespace(
             delete_cdf_config=delete_config,
@@ -906,7 +1145,7 @@ def test_each_rounds_databricks_objects_go_while_the_bucket_stands_and_the_rest_
     report = GcpUninstall(INPUTS, generation).run(yes=True)
     names = uc_object_names(manifest)
     assert order == [
-        "app get", "app delete", "copies", "lanes",
+        "app get", "app delete", "app get", "copies", "lanes",
         # Round 6's cleanup, its seal verified while the bucket stands, then Round 4's.
         f"delete {manifest.round6.cdf_config_name}", f"delete {workspace.schema}",
         f"delete {workspace.source}", "round4 inspect", "round4 delete",
@@ -916,7 +1155,7 @@ def test_each_rounds_databricks_objects_go_while_the_bucket_stands_and_the_rest_
         *(f"project {project}" for project in PROJECTS),
         f"delete {names['catalog']}", f"delete {names['app_service_credential']}",
         *(f"delete {location}" for location in names["external_locations"].values()),
-        f"delete {names['storage_credential']}", f"delete {SCOPE}",
+        f"delete {names['storage_credential']}", f"delete {SCOPE}", "app get",
     ]
     assert report.removed[3:7] == ["the per-bout leftovers", "Round 6's change feed and schemas",
                                    "Round 4's synced table, pipeline and schemas", "infra/gcp"]
@@ -943,7 +1182,7 @@ def test_a_removal_run_again_past_a_round6_seal_it_cant_verify_needs_the_token(
         f"it again as ./antidemo gcp-cleanup --yes --force-round6 {RUN}: that prints everything "
         "it will destroy first, and every ownership check still applies.")
     # Refused at Round 6's gate: nothing of Round 6's, Round 4's or Terraform's went, nor the rest.
-    assert order == ["app get", "app delete", "copies", "lanes"]
+    assert order == ["app get", "app delete", "app get", "copies", "lanes"]
     assert generation.manifest.exists()
 
     capsys.readouterr()
@@ -1043,7 +1282,7 @@ DELETE_LISTED_BACKUPS = gcp_uninstall.delete_listed_backups
 
 def _stopped_record() -> ProvisionRecord:
     return new_provision_record(
-        INPUTS, databricks_user="operator@example.com", principal="operator@example.com",
+        STOPPED_INPUTS, databricks_user="operator@example.com", principal="operator@example.com",
         region=REGION, egress=(("198.51.100.0/24",), 1_790_000_000), run_id=STOPPED_RUN,
         installation_id=INSTALLATION, now=datetime(2026, 1, 1, tzinfo=UTC))
 
@@ -1427,8 +1666,7 @@ def test_the_names_a_stopped_run_is_found_by_are_the_ones_terraform_gives_it() -
         NamedResource("service_account", RUNNER_ACCOUNT),
         NamedResource("service_account", SPARK_ACCOUNT),
     )
-    # The prefix and the NAT addresses' count the installer never sets, and every round locals.tf
-    # names a cluster for.
+    # The default prefix and NAT address count, and every round locals.tf names a cluster for.
     variables = _terraform_text("variables.tf")
     prefix = re.search(r'variable "name_prefix" \{.*?default = "([^"]+)"', variables)
     assert prefix is not None and prefix.group(1) == INFRA_NAME_PREFIX
@@ -1519,10 +1757,30 @@ def _env_file(tmp_path: Path, text: str) -> dict[str, str]:
     return {"ANTI_DEMO_ENV_FILE": str(path)}
 
 
+def _legacy_stopped(tmp_path: Path, *, variables: bool = True) -> Generation:
+    generation = _stopped(tmp_path, variables=variables)
+    record = json.loads(generation.provision_record.read_text())
+    for field in ("databricks_profile", "project_id", "warehouse_id"):
+        del record[field]
+    generation.provision_record.write_text(json.dumps(record))
+    return generation
+
+
+def test_a_new_provision_uses_its_recorded_targets_even_without_tfvars(tmp_path) -> None:
+    generation = _stopped(tmp_path, variables=False)
+    changed = _env_file(tmp_path, "DATABRICKS_PROFILE=other\nGCP_PROJECT=other-project\n")
+    inputs = inputs_from_provision_record(generation, changed)
+    assert inputs.databricks_profile == STOPPED_INPUTS.databricks_profile
+    assert inputs.project_id == STOPPED_INPUTS.project_id
+    generation.tfvars.write_text(json.dumps({"project": "other-project"}))
+    with pytest.raises(GcpSetupError, match="project differs from provision.json"):
+        inputs_from_provision_record(generation, changed)
+
+
 def test_with_no_manifest_the_settings_come_from_the_generation_then_where_the_installer_got_them(
     tmp_path,
 ) -> None:
-    generation = _stopped(tmp_path)
+    generation = _legacy_stopped(tmp_path)
     # The project is Terraform's own, where its state is, whatever is exported since.
     environ = {**_env_file(tmp_path, 'export DATABRICKS_PROFILE="anti-demo-gcp-test"\n'
                                      "GCP_PROJECT=another-project  # moved since\n"),
@@ -1543,7 +1801,7 @@ def test_with_no_manifest_the_settings_come_from_the_generation_then_where_the_i
 
 
 def test_with_no_manifest_a_setting_in_neither_place_is_named_and_nothing_is_read(tmp_path) -> None:
-    generation = _stopped(tmp_path, variables=False)
+    generation = _legacy_stopped(tmp_path, variables=False)
     environ = {"ANTI_DEMO_ENV_FILE": str(tmp_path / "absent.env")}
     with pytest.raises(GcpSetupError, match="holds DATABRICKS_PROFILE and GCP_PROJECT, which the "
                                             "manifest would have sealed: set them in"):
@@ -1589,8 +1847,8 @@ def test_the_command_removes_a_stopped_run_with_the_settings_launched_from_its_f
     tmp_path, monkeypatch, capsys,
 ) -> None:
     # `./antidemo` carries no installation setting out of .env.bootstrap, and nothing in the
-    # generation holds the profile: launched from the installation's folder, the command reads it.
-    generation = _stopped(tmp_path, variables=False)
+    # legacy generation holds the profile, so the command reads it from the installation's folder.
+    generation = _legacy_stopped(tmp_path, variables=False)
     for name in ("DATABRICKS_PROFILE", "GCP_PROJECT", "DATABRICKS_APP_NAME"):
         monkeypatch.delenv(name, raising=False)
     env = _env_file(tmp_path, f"DATABRICKS_PROFILE=anti-demo-gcp-test\nGCP_PROJECT={PROJECT}\n")

@@ -42,8 +42,8 @@ It asks again, one read at a time, for everything the uninstall's own ALL GONE a
   counts as gone.
 * Databricks, through the profile: the App (one of that name whose service principal isn't the one
   the installation recorded is someone else's, and isn't counted), the seven Lakebase projects, the
-  Unity Catalog catalog, its external locations, the storage and service credentials, and the
-  secret scope.
+  Unity Catalog catalog, its external locations, the storage and service credentials, the secret
+  scope, and Round 4's pipeline, repair job and workspace folder, even without a project.
 
 A resource whose delete is still running still stands, so `--wait` (by default the uninstall's own
 five minutes) counts everything again until nothing is left or the bound passes. A read that fails
@@ -112,12 +112,13 @@ _KIND_OF: Mapping[str, str] = {
     "custom_role": "custom_roles",
 }
 GOOGLE_KINDS = tuple(dict.fromkeys(_KIND_OF.values()))
+_ROUND4_KINDS = {
+    "pipeline": "round4_pipelines", "synced table": "round4_synced_tables",
+    "repair job": "round4_repair_jobs", "repair folder": "round4_repair_folders",
+}
 DATABRICKS_KINDS = ("databricks_app", "lakebase_projects", "uc_catalogs", "uc_external_locations",
-                    "uc_storage_credentials", "uc_service_credentials", "secret_scopes")
-#: What the Databricks CLI says, in any of its words, about an object that isn't there (the
-#: uninstall's `_absent` markers).
-_ABSENT_MARKERS = ("notfound", "not found", "does not exist", "doesn't exist",
-                   "resourcedoesnotexist", "resource_does_not_exist")
+                    "uc_storage_credentials", "uc_service_credentials", "secret_scopes",
+                    *_ROUND4_KINDS.values())
 
 
 def kind_of(inventory_type: str) -> str:
@@ -185,6 +186,7 @@ class DatabricksNames:
     storage_credential: str
     service_credential: str
     secret_scope: str
+    round4: tuple[Any, ...]  # gcp_uninstall.Round4Object
 
 
 @dataclass(frozen=True)
@@ -233,7 +235,12 @@ def databricks_names(manifest: Any | None, *, run_id: str, app: str,
     """The uninstall's names: sealed where the installation got that far, else derived from the
     run ID as `gcp_uninstall.uc_object_names` derives them for an install that stopped early."""
 
-    from server.gcp_uninstall import _project_ids, secret_scope_name, uc_object_names
+    from server.gcp_uninstall import (
+        _project_ids,
+        round4_objects,
+        secret_scope_name,
+        uc_object_names,
+    )
 
     unsealed = SimpleNamespace(gcp=SimpleNamespace(unity_catalog=None), run_id=run_id)
     uc = uc_object_names(manifest if manifest is not None else unsealed)
@@ -244,7 +251,8 @@ def databricks_names(manifest: Any | None, *, run_id: str, app: str,
         external_locations=tuple(str(name) for name in dict(uc["external_locations"]).values()),
         storage_credential=str(uc["storage_credential"]),
         service_credential=str(uc["app_service_credential"]),
-        secret_scope=secret_scope_name(app, run_id))
+        secret_scope=secret_scope_name(app, run_id),
+        round4=round4_objects(manifest) if manifest is not None else ())
 
 
 def plan_from_manifest(
@@ -254,21 +262,38 @@ def plan_from_manifest(
     """What to ask for, from a generation's manifest, App record and Terraform states."""
 
     from server.gcp_inventory import copy_names, named_from_state, scope_of
-    from server.gcp_uninstall import run_clusters
+    from server.gcp_lifecycle import GcpSetupError, Generation
+    from server.gcp_uninstall import (
+        check_cluster_state,
+        generation_variables,
+        read_app_record,
+        run_clusters,
+        state_backup,
+    )
 
     # The manifest's own names first, then each state's: `scope_of` reads one state, and the
     # destroy left the one that names everything as the backup.
-    scope = scope_of(manifest)
-    named = {(item.kind, item.name): item for item in scope.named}
     roles: list[str] = []
     sources = ["manifest"]
     problems: list[str] = []
-    for path in (generation / "terraform.tfstate", generation / "terraform.tfstate.backup"):
-        if not path.is_file():
+    files = Generation(generation)
+    try:
+        clusters = run_clusters(manifest, variables=generation_variables(files))
+        if files.tfvars.exists():
+            sources.append(files.tfvars.name)
+    except (OSError, GcpSetupError) as error:
+        problems.append(f"the cluster names in {files.tfvars.name} ({type(error).__name__})")
+        clusters = run_clusters(manifest)
+    scope = scope_of(manifest, clusters=clusters)
+    named = {(item.kind, item.name): item for item in scope.named}
+    for path in (files.state, state_backup(files)):
+        if not path.exists():
             continue
         try:
+            check_cluster_state(path, run_id=manifest.run_id, project=manifest.gcp.project_id,
+                                region=scope.region, clusters=clusters)
             items, found_roles = named_from_state(path), roles_from_state(path)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, GcpSetupError) as error:
             problems.append(f"the names in {path.name} ({type(error).__name__})")
             continue
         sources.append(path.name)
@@ -278,10 +303,13 @@ def plan_from_manifest(
     run = run_id or manifest.run_id
     scope = replace(scope, run_id=run, copies=copy_names(run), named=tuple(named.values()),
                     region=region or scope.region)
-    record_path = generation / "app.json"
-    record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
+    try:
+        record = read_app_record(manifest, files)
+    except (OSError, GcpSetupError) as error:
+        problems.append(f"the App identity in {files.app_record.name} ({error})")
+        record = {}
     if record:
-        sources.append(record_path.name)
+        sources.append(files.app_record.name)
     app_name = app or str(record.get("name") or DEFAULT_APP)
     recorded_client = (str(record["client_id"]) if record.get("client_id")
                        and record.get("name") == app_name else None)
@@ -289,7 +317,7 @@ def plan_from_manifest(
         run_id=run, project=project or manifest.gcp.project_id, scope=scope,
         names=databricks_names(manifest, run_id=run, app=app_name, app_client_id=recorded_client),
         profile=profile or manifest.databricks.profile, roles=tuple(roles), named_known=True,
-        sources=tuple(sources), problems=tuple(problems), clusters=run_clusters(manifest))
+        sources=tuple(sources), problems=tuple(problems), clusters=clusters)
 
 
 def plan_from_run_id(run_id: str, *, project: str, region: str, profile: str | None,
@@ -455,8 +483,13 @@ def google_census(api: Any, plan: GonePlan, census: Census) -> None:
 def databricks_read(
     profile: str, args: Sequence[str], *,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    allow_absent: bool = True,
+    job_id: str | None = None,
 ) -> tuple[str, Any]:
     """("present", its JSON or None), ("gone", None) or ("unknown", why) for one CLI read."""
+
+    from server.gcp_lifecycle import _app_not_found
+    from server.gcp_uninstall import databricks_absent
 
     try:
         result = run(["databricks", *args, "-p", profile, "-o", "json"], capture_output=True,
@@ -469,7 +502,9 @@ def databricks_read(
             return "present", json.loads(result.stdout or "null")
         except ValueError:
             return "present", None
-    if any(marker in text.casefold() for marker in _ABSENT_MARKERS):
+    is_app = len(args) == 3 and tuple(args[:2]) == ("apps", "get")
+    absent = _app_not_found(result, args[2]) if is_app else databricks_absent(text, job_id=job_id)
+    if allow_absent and absent:
         return "gone", None
     return "unknown", (text.splitlines()[-1][:200] if text else f"exit {result.returncode}")
 
@@ -479,6 +514,8 @@ def databricks_census(
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
     """The Databricks half, through the profile, by the uninstall's names."""
+
+    from server.gcp_uninstall import app_client_id
 
     names = plan.names
     if plan.profile is None:
@@ -495,8 +532,11 @@ def databricks_census(
             census.add(kind, name, "present")
 
     def the_installations(live: Any) -> bool:
-        client = str((live or {}).get("service_principal_client_id") or "")
-        if names.app_client_id is None or client in ("", names.app_client_id):
+        ok, client = census.read(f"databricks_app {names.app}",
+                                 lambda: app_client_id(names.app, live))
+        if not ok:
+            return False
+        if names.app_client_id is None or client == names.app_client_id:
             return True
         census.notes.append(f"a Databricks App named {names.app} stands, but its service "
                             "principal isn't the one this installation recorded: not counted")
@@ -507,6 +547,20 @@ def databricks_census(
         census.unknown.append("the Lakebase projects (no manifest names them)")
     for project in names.projects or ():
         check("lakebase_projects", project, ["postgres", "get-project", f"projects/{project}"])
+    for item in names.round4:
+        kind = _ROUND4_KINDS[item.kind]
+        job_id = item.name if item.kind == "repair job" and item.sealed else None
+        state, payload = databricks_read(profile, ["api", "get", item.path], run=run,
+                                         allow_absent=not item.job_search, job_id=job_id)
+        if state == "unknown":
+            census.unknown.append(f"{kind} {item.name} ({payload})")
+        elif state == "present":
+            _, present = census.read(f"{kind} {item.name}",
+                                     lambda item=item, data=payload: item.present(data))
+            if present and item.job_search:
+                census.unknown.append(f"{kind} {item.name} (unsealed job; ownership unknown)")
+            elif present:
+                census.add(kind, item.name, "present")
     uc = "/api/2.1/unity-catalog"
     check("uc_catalogs", names.catalog, ["api", "get", f"{uc}/catalogs/{names.catalog}"])
     for location in names.external_locations:
@@ -605,7 +659,19 @@ def main(argv: list[str] | None = None) -> int:
     except LookupError as missing:
         print(missing)
         return 2
-    sys.path.insert(0, str(code_root(generation)))
+    root = code_root(generation)
+    sys.path.insert(0, str(root))
+    try:
+        return _check_target(args, manifest_path, generation)
+    except ImportError as error:
+        # TARGET can be a checkout older than this script. Do not silently switch to
+        # another version's inventory rules or report success over a partial census.
+        print(f"UNKNOWN incompatible GCP checkout at {root}: required helper unavailable: {error}")
+        return 2
+
+
+def _check_target(args: argparse.Namespace, manifest_path: Path | None,
+                  generation: Path | None) -> int:
     from server.gcp_uninstall import ALL_GONE_POLL_SECONDS, ALL_GONE_SETTLE_SECONDS
     from server.manifest import load_manifest
 

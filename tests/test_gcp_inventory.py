@@ -232,6 +232,23 @@ def test_a_project_with_nothing_of_the_runs_is_all_gone() -> None:
     assert standing == [] and all_gone(standing)
 
 
+def test_teardown_finds_an_unlabeled_restore_proof_and_an_unsealed_stream_by_name() -> None:
+    from server.gcp_uninstall import run_clusters
+
+    manifest = full_install()
+    assert manifest.gcp.round6 is None
+    scope = scope_of(manifest, clusters=run_clusters(manifest))
+    assert {item for item in scope.named if item.kind in ("stream", "connection_profile")} == {
+        NamedResource("stream", "r6-src-stream", "us-west1"),
+        NamedResource("connection_profile", "r6-src-source", "us-west1"),
+        NamedResource("connection_profile", "r6-src-bucket", "us-west1"),
+    }
+    assert classify([
+        {"name": f"projects/{PROJECT}/locations/us-west1/clusters/r2-src-proof"},
+        {"name": f"projects/{PROJECT}/locations/us-west1/clusters/unrelated-proof"},
+    ], scope) == [Standing("r2-src-proof", CLUSTER_TYPE, "cluster name")]
+
+
 # The App's presence check ----------------------------------------------------------------------
 
 

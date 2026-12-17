@@ -35,9 +35,11 @@ from test_gcp_uninstall import (
     _first_apply_state,
     _record,
     _removal_fakes,
+    _sealed_removal,
     _stopped,
     _unsealed_fakes,
     backup,
+    sealed_rounds_manifest,
 )
 from test_manifest_v9 import gcp_manifest
 
@@ -61,6 +63,9 @@ NO_ANSWER = {
     "network": (f'Error: Get "https://example.cloud.databricks.com/api/2.0/apps/{APP}": dial tcp: '
                 "lookup example.cloud.databricks.com: i/o timeout"),
     "permission": "Error: PERMISSION_DENIED: User does not have CAN_VIEW permission on this app.",
+    "ambiguous": f"Error: App {APP} does not exist or you do not have permission.",
+    "profile": "Error: configuration profile not found",
+    "different": "Error: App with name another-app does not exist or is deleted.",
     "unavailable": "Error: TEMPORARILY_UNAVAILABLE: The service is temporarily unavailable.",
     "login": "Error: default auth: databricks-cli: cannot get access token: the refresh token is "
              "invalid",
@@ -113,7 +118,7 @@ def test_an_app_read_that_fails_but_not_as_absent_stops_the_removal_and_archives
     order.clear()
     monkeypatch.setattr(gcp_uninstall, "_databricks", _cli(order, (1, "", NOT_THERE)))
     report = GcpUninstall(INPUTS, generation).run(yes=True)
-    assert order == ["app get", "copies", "lanes", "destroy", "backups"]
+    assert order == ["app get", "copies", "lanes", "destroy", "backups", "app get"]
     assert report.survivors == [] and _archived(tmp_path)
 
 
@@ -139,9 +144,134 @@ def test_an_app_whose_create_never_confirmed_is_not_called_absent_on_a_read_that
     order.clear()
     monkeypatch.setattr(gcp_uninstall, "_databricks", _cli(order, (1, "", NOT_THERE)))
     report = GcpUninstall(INPUTS, generation).run(yes=True)
-    assert order == ["app get", "copies", "lanes", "destroy", "backups"]
+    assert order == ["app get", "copies", "lanes", "destroy", "backups", "app get"]
     assert not [line for line in (*report.found, *report.removed) if "Databricks App" in line]
     assert _archived(tmp_path)
+
+
+LIVE = (0, json.dumps({"name": APP, "service_principal_client_id": "app-client"}), "")
+MISSING = (1, "", NOT_THERE)
+
+
+def _app_replies(monkeypatch, order, *replies):
+    reads = iter(replies)
+
+    def cli(profile, *args):
+        assert args[0] == "apps" and args[2] == APP
+        answer = next(reads) if args[1] == "get" else (0, "", "")
+        return _cli(order, answer)(profile, *args)
+
+    monkeypatch.setattr(gcp_uninstall, "_databricks", cli)
+
+
+@pytest.mark.parametrize("answer", [
+    LIVE, (1, "", NO_ANSWER["ambiguous"]), (0, "null", ""), (0, "{}", ""), (0, "invalid", ""),
+    (0, json.dumps({"name": "other", "service_principal_client_id": "app-client"}), ""),
+    (0, json.dumps({"name": APP, "service_principal_client_id": "replacement"}), ""),
+])
+def test_app_delete_must_be_confirmed_before_removing_even_its_source(
+    tmp_path, monkeypatch, answer,
+) -> None:
+    generation, order, workspace = _removal_fakes(tmp_path, monkeypatch, gcp_manifest(),
+                                                  projects_stand=False)
+    workspace.workspace.get_status = lambda *_: pytest.fail("source cleanup started")
+    _app_replies(monkeypatch, order, LIVE, answer)
+    with pytest.raises(GcpSetupError, match="Databricks App"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert order == ["app get", "app delete", "app get"]
+    assert generation.manifest.exists() and not _archived(tmp_path)
+
+
+@pytest.mark.parametrize("pending", [True, False])
+@pytest.mark.parametrize("final", [LIVE, (1, "", NO_ANSWER["profile"])])
+def test_the_app_is_checked_again_at_all_gone_even_after_an_earlier_404(
+    tmp_path, monkeypatch, capsys, pending, final,
+) -> None:
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, gcp_manifest(),
+                                          projects_stand=False)
+    if pending:
+        _record(generation, name=APP, creation_pending=True)
+    _app_replies(monkeypatch, order, *([MISSING] if pending else [LIVE, MISSING]), final)
+    with pytest.raises(GcpSetupError, match="not ALL GONE|could not read the Databricks App"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert order[-2:] == ["backups", "app get"]
+    out = capsys.readouterr().out
+    if final == LIVE:
+        assert f"SURVIVES Databricks App {APP}" in out
+    assert "ALL GONE:" not in out and generation.manifest.exists() and not _archived(tmp_path)
+
+
+@pytest.mark.parametrize("record", [
+    "{", "null", "[]", "{}",
+    '{"name":"demo","client_id":"app-client"}',
+    '{"name":"demo","created":true}',
+    '{"name":"demo","created":"true","client_id":"app-client"}',
+    '{"name":"../demo","created":true,"client_id":"app-client"}',
+    '{"name":"demo","created":true,"client_id":"   "}',
+    '{"name":"demo","created":true,"client_id":"app-client","creation_pending":true}',
+])
+def test_a_malformed_app_record_stops_even_before_any_round_is_sealed(
+    tmp_path, monkeypatch, record,
+) -> None:
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, gcp_manifest(),
+                                          projects_stand=False)
+    generation.app_record.write_text(record)
+    with pytest.raises(GcpSetupError, match="app.json"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert not order and generation.app_record.read_text() == record
+
+
+@pytest.mark.parametrize("seal", ["round4", "round6", "both"])
+@pytest.mark.parametrize("record", ["missing", "pending", "mismatch"])
+def test_all_sealed_app_principals_must_match_the_create_record(
+    tmp_path, monkeypatch, seal, record,
+) -> None:
+    manifest = sealed_rounds_manifest()
+    if seal == "round4":
+        manifest.round6 = None
+    elif seal == "round6":
+        manifest.round4 = None
+    if record == "mismatch":
+        if manifest.round6:
+            manifest.round6 = manifest.round6.model_copy(
+                update={"app_service_principal_client_id": "other"})
+        else:
+            manifest.round4.app_service_principal_client_id = "other"
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, manifest, projects_stand=False)
+    if record == "missing":
+        generation.app_record.unlink()
+    elif record == "pending":
+        _record(generation, name=APP, creation_pending=True)
+    with pytest.raises(GcpSetupError, match="app.json"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert not order and generation.manifest.exists()
+
+
+def test_no_app_record_before_sealing_never_targets_a_default_app(tmp_path, monkeypatch):
+    generation, order, _ = _removal_fakes(tmp_path, monkeypatch, gcp_manifest(),
+                                          projects_stand=False)
+    generation.app_record.unlink()
+    _app_replies(monkeypatch, order)
+    report = GcpUninstall(INPUTS, generation).run(yes=True)
+    assert order == ["copies", "lanes", "destroy", "backups"]
+    assert not report.survivors and _archived(tmp_path)
+
+
+def test_a_missing_live_app_with_its_original_record_is_a_safe_retry(tmp_path, monkeypatch):
+    generation, order, _ = _sealed_removal(tmp_path, monkeypatch, sealed_rounds_manifest())
+    _app_replies(monkeypatch, order, MISSING, MISSING)
+    report = GcpUninstall(INPUTS, generation).run(yes=True)
+    assert order[0] == order[-1] == "app get" and "app delete" not in order
+    assert not any("Databricks App" in item for item in report.removed)
+    assert not report.survivors and _archived(tmp_path)
+
+
+def test_the_live_app_must_still_have_the_recorded_client(tmp_path, monkeypatch):
+    generation, order, _ = _sealed_removal(tmp_path, monkeypatch, sealed_rounds_manifest())
+    _app_replies(monkeypatch, order, (0, '{"service_principal_client_id":"other"}', ""))
+    with pytest.raises(GcpSetupError, match="isn't the one this installation made"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert order == ["app get"] and generation.manifest.exists()
 
 
 # --- The backups ----------------------------------------------------------------------------------

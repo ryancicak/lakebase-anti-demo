@@ -144,6 +144,8 @@ class InventoryScope:
     #: stands. ALL GONE asks; the App's presence check doesn't: the peering is not a resident it
     #: counts, and infra/gcp/iam.tf binds the App no Service Networking role to read it with.
     peering: bool = True
+    #: Teardown also knows the exact IDs a partial apply or a restore proof could have left.
+    clusters: frozenset[str] = frozenset()
 
 
 def copy_names(installation: DemoManifest | str) -> frozenset[str]:
@@ -186,6 +188,8 @@ def classify(results: Iterable[Mapping[str, Any]], scope: InventoryScope) -> lis
             found.append(Standing(name, kind, "run label", full_name))
         elif kind == CLUSTER_TYPE and name in scope.copies:
             found.append(Standing(name, kind, "copy name", full_name))
+        elif kind == CLUSTER_TYPE and name in scope.clusters:
+            found.append(Standing(name, kind, "cluster name", full_name))
     return found
 
 
@@ -234,7 +238,10 @@ def sealed_names(gcp: Any) -> tuple[NamedResource, ...]:
     )
 
 
-def scope_of(manifest: DemoManifest, state_path: Path | None = None) -> InventoryScope:
+def scope_of(
+    manifest: DemoManifest, state_path: Path | None = None, *,
+    clusters: frozenset[str] = frozenset(),
+) -> InventoryScope:
     """The inventory's scope for `manifest`: the manifest's own names, plus Terraform's state when
     the generation has one."""
 
@@ -251,7 +258,7 @@ def scope_of(manifest: DemoManifest, state_path: Path | None = None) -> Inventor
             gcp.runner_service_account, gcp.spark_service_account, gcp.app_service_account,
             gcp.storage_credential_service_account)))
     return InventoryScope(run_id=manifest.run_id, region=gcp.region, copies=copy_names(manifest),
-                          named=tuple(named.values()), members=members,
+                          named=tuple(named.values()), members=members, clusters=clusters,
                           lanes=getattr(gcp, "round4", None) is not None
                           or getattr(gcp, "round6", None) is not None)
 
@@ -281,16 +288,28 @@ def _read_named(api: GcpClient, item: NamedResource, region: str) -> dict[str, A
     raise ValueError(f"no reader for a {item.kind}")
 
 
-def lane_resources(gcp: Any) -> list[NamedResource]:
-    """Round 6's Datastream stream and connection profiles, by the names the lane sealed: Cloud
-    Asset indexes them, but a stream a bout just resumed is read by name, never waited for."""
+def round6_names(gcp: Any) -> tuple[str, str, str] | None:
+    """The very same three names for deletion and verification, even if setup stopped after
+    creating the profiles or stream but before sealing the lane (`ensure_round6_lane`)."""
 
     seal = getattr(gcp, "round6", None)
-    if seal is None:
+    if seal is not None:
+        return seal.stream, seal.source_profile, seal.destination_profile
+    cluster = gcp.clusters.get("r6")
+    if cluster is None:
+        return None
+    return f"{cluster.cluster}-stream", f"{cluster.cluster}-source", f"{cluster.cluster}-bucket"
+
+
+def lane_resources(gcp: Any) -> list[NamedResource]:
+    """Round 6's Datastream resources, read directly without waiting for Cloud Asset's index."""
+
+    names = round6_names(gcp)
+    if names is None:
         return []
-    return [NamedResource("stream", seal.stream, gcp.region),
-            NamedResource("connection_profile", seal.source_profile, gcp.region),
-            NamedResource("connection_profile", seal.destination_profile, gcp.region)]
+    stream, *profiles = names
+    return [NamedResource("stream", stream, gcp.region),
+            *(NamedResource("connection_profile", profile, gcp.region) for profile in profiles)]
 
 
 def active_batches(api: GcpClient, scope: InventoryScope) -> list[Standing]:
@@ -536,6 +555,7 @@ __all__ = [
     "inventory",
     "named_from_state",
     "presence_scope",
+    "round6_names",
     "run_global_addresses",
     "run_label_filter",
     "scope_of",
