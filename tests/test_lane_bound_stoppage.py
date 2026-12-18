@@ -14,6 +14,7 @@ import asyncio
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
@@ -57,9 +58,11 @@ from server.safe_change_live import (
 from tests.test_manager import (
     FakeModelScoreEngine,
     FakeSafeChangeEngine,
+    sealed_receipt,
     verified_round_four,
     wait_for_cooldown,
     wait_for_state,
+    wait_for_towel,
 )
 from tests.test_recovery import build_engine as build_recovery_engine
 from tests.test_safe_change import make_engine as make_safe_change_engine
@@ -133,6 +136,156 @@ async def test_round3_a_timeout_inside_a_lane_is_an_error_not_its_bound() -> Non
 
     assert result.lanes["competitor"].timed_out is False
     assert result.lanes["competitor"].error == "connect timed out"
+
+
+def hold_connection_close(adapter, method, release, *, failure=None):
+    """Stop a real engine inside its SQL teardown, after the last read."""
+    connect = getattr(adapter, method)
+    closing = asyncio.Event()
+
+    async def connect_and_hold(*args):
+        connection = await connect(*args)
+        close = connection.close
+
+        async def blocked_close():
+            closing.set()
+            await release.wait()
+            await close()
+
+        async def failed_read(*_):
+            if failure == "provider":
+                raise TimeoutError("provider request failed")
+            await asyncio.Event().wait()  # the lane's own bound must fire
+
+        connection.close = blocked_close
+        if failure:
+            connection.fetch_one = failed_read
+        return connection
+
+    setattr(adapter, method, connect_and_hold)
+    return closing
+
+
+async def test_round2_a_stuck_close_cannot_turn_a_provider_error_into_a_timeout() -> None:
+    engine, _, aurora, _ = make_safe_change_engine(cancel_teardown_timeout_seconds=0.02)
+    arm = await engine.arm(CompetitorId.AURORA_SERVERLESS_V2)
+    closing = hold_connection_close(aurora, "connect_isolated", asyncio.Event(), failure="provider")
+    result = await asyncio.wait_for(engine.run(arm), timeout=2)
+    assert closing.is_set()
+    assert result.lanes["competitor"].error == "provider request failed"
+    assert not result.lanes["competitor"].timed_out
+
+
+async def start_timed_bout(manager, round_id):
+    created = await manager.create(SessionCreate(
+        competitor=CompetitorId.AURORA_SERVERLESS_V2,
+        primary_persona="software_engineer",
+        corners=[Corner.SIMPLICITY],
+        round_id=round_id,
+    ))
+    await manager.start_arm(created.id)
+    await wait_for_state(manager, created.id, SessionState.ARMED)
+    await manager.start_run(created.id)
+    return created.id
+
+
+@pytest.mark.parametrize("tick_ns", [10_000, 10_000_000], ids=["tie", "measured"])
+async def test_recovery_towel_after_both_proofs_seals_the_normal_ruling(tick_ns) -> None:
+    engine, _, aurora, _, _ = build_recovery_engine()
+    clock = count(1_000_000_000, tick_ns).__next__
+    engine._clock_ns = clock
+    manager = RunManager(recovery_factory=lambda: engine, clock_ns=clock)
+    release = asyncio.Event()
+    closing = hold_connection_close(aurora, "connect_recovery", release)
+    try:
+        session_id = await start_timed_bout(manager, RoundId.RECOVER_DELETED_ORDER)
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        live = await manager.get(session_id)
+        assert live.state == SessionState.RUNNING
+        assert all(lane.state == LaneState.VERIFIED for lane in live.lanes.values())
+        gap = live.lanes["competitor"].elapsed_ms - live.lanes["lakebase"].elapsed_ms
+        tied = tick_ns == 10_000
+        assert 0 < gap < 5 if tied else gap >= 5
+        accepted = await manager.start_towel(session_id)
+        assert accepted.towel.retains_normal_result
+        assert accepted.comparison.kind == (ComparisonKind.TIE if tied else ComparisonKind.MEASURED)
+        release.set()
+        await wait_for_towel(manager, session_id, "ready")
+        receipt = await sealed_receipt(session_id)
+        assert receipt.sealing_event == "towel_finished"
+        assert receipt.outcome == "declared"
+        assert receipt.comparison_kind == accepted.comparison.kind
+        assert receipt.winner_lane_id == (None if tied else "lakebase")
+        assert receipt.margin_ms == (None if tied else gap)
+    finally:
+        release.set()
+        await manager.close()
+
+
+@pytest.mark.parametrize("round_id", [
+    RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER,
+])
+@pytest.mark.parametrize("failures", [
+    {"competitor": "timeout"},
+    {"competitor": "provider"},
+    {"lakebase": "timeout", "competitor": "timeout"},
+    {"lakebase": "provider", "competitor": "timeout"},
+])
+async def test_towel_during_sql_close_keeps_only_real_timeout_floors(round_id, failures) -> None:
+    clock = count(1_000_000_000, 10_000_000).__next__
+    if round_id == RoundId.RECOVER_DELETED_ORDER:
+        engine, lakebase, aurora, _, _ = build_recovery_engine()
+        manager = RunManager(recovery_factory=lambda: engine, clock_ns=clock)
+        method = "connect_recovery"
+    else:
+        engine, lakebase, aurora, _ = make_safe_change_engine()
+        manager = RunManager(safe_change_factory=lambda: engine, clock_ns=clock)
+        method = "connect_isolated"
+    engine._clock_ns = clock
+    engine.run_timeout_seconds = 0.1
+    release = asyncio.Event()
+    adapters = {"lakebase": lakebase, "competitor": aurora}
+    closing = [
+        hold_connection_close(adapters[key], method, release, failure=cause)
+        for key, cause in failures.items()
+    ]
+    try:
+        session_id = await start_timed_bout(manager, round_id)
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in closing)), timeout=2)
+        live = await manager.get(session_id)
+        assert live.state == SessionState.RUNNING
+        floors = {}
+        for key, cause in failures.items():
+            lane = live.lanes[key]
+            assert lane.state == LaneState.FAILED and lane.elapsed_ms > 0
+            if cause == "timeout":
+                floors[key] = lane.elapsed_ms
+                assert lane.evidence["lower_bound_ms"] == lane.elapsed_ms
+                assert any(
+                    event.event == "lane_update" and event.payload.get("lane_id") == key
+                    and "session" in event.payload
+                    and event.payload["session"]["lanes"][key]["evidence"] == lane.evidence
+                    for event in manager._records[session_id].event_log.events
+                )
+            else:
+                assert not lane.evidence and lane.error == "provider request failed"
+        stopped = await manager.start_towel(session_id)
+        assert stopped.towel.active_lane is None
+        assert stopped.towel.censored_lower_bounds_ms == floors
+        assert all(floor < stopped.towel.cutoff_ms for floor in floors.values())
+        winner = "lakebase" if failures == {"competitor": "timeout"} else None
+        assert stopped.comparison.winner_lane_id == winner
+        release.set()
+        await wait_for_towel(manager, session_id, "ready")
+        receipt = await sealed_receipt(session_id)
+        assert receipt.margin_ms is None and receipt.winner_lane_id == winner
+        for key in failures:
+            lane = receipt.lakebase if key == "lakebase" else receipt.opponent_lane
+            assert lane.ms == floors.get(key)
+            assert lane.timed_out == lane.lower_bound == (key in floors)
+    finally:
+        release.set()
+        await manager.close()
 
 
 # --- Round 2's verdict ----------------------------------------------------------------------------
@@ -409,6 +562,28 @@ async def test_round3_a_lane_that_errored_still_fails_the_bout() -> None:
 
     assert failed.comparison is None
     assert failed.failure == "One or more recovered orders could not be verified."
+
+
+@pytest.mark.parametrize("finish,engine_type", [
+    (finish_round2, BoundSafeChangeEngine), (finish_round3, BoundRecoveryEngine),
+])
+@pytest.mark.parametrize("other", ["timed_out", "errored"])
+async def test_natural_no_winner_keeps_each_lane_deadline(finish, engine_type, other) -> None:
+    # These doubles carry the deadline only on the result, not on progress.
+    manager, session_id, failed = await finish(
+        engine_type(lakebase="timed_out", competitor=other), SessionState.FAILED
+    )
+    try:
+        assert failed.comparison is None
+        receipt = await sealed_receipt(session_id)
+        assert receipt.outcome == "stopped_short" and receipt.has_measurements
+        assert receipt.margin_ms is None and receipt.winner_lane_id is None
+        assert receipt.lakebase.timed_out and receipt.lakebase.lower_bound
+        assert receipt.lakebase.ms == FLOOR_MS
+        assert receipt.opponent_lane.ms == (FLOOR_MS if other == "timed_out" else None)
+        assert receipt.opponent_lane.timed_out == (other == "timed_out")
+    finally:
+        await manager.close()
 
 
 # --- Rounds 4 and 6 show the same floor ---------------------------------------------------------

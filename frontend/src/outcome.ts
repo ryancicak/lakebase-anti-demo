@@ -58,6 +58,27 @@ export interface ContractComparison {
   marginMs: number | null
 }
 
+/** Legacy verified pairs without a structured ruling. Matches SessionSnapshot.elapsed_comparison. */
+export function elapsedComparison(
+  roundId: RoundId,
+  lakebaseMs: number,
+  competitorMs: number,
+  marginMs: number | null = null,
+): ContractComparison {
+  const delta = Math.abs(competitorMs - lakebaseMs)
+  const timed = roundId === 'wake_idle_app'
+    || roundId === 'make_schema_change_safely'
+    || roundId === 'recover_deleted_order'
+  if (delta === 0 || (timed && delta < 5)) {
+    return { kind: 'tie', winnerLaneId: null, marginMs: null }
+  }
+  return {
+    kind: 'measured',
+    winnerLaneId: lakebaseMs < competitorMs ? 'lakebase' : 'competitor',
+    marginMs: Math.abs(marginMs ?? delta),
+  }
+}
+
 export interface RoundContractInput {
   roundId: RoundId
   evidence: ClassifiedEvidence
@@ -249,6 +270,7 @@ function baseDecision(
     && input.comparison?.kind === 'adjudicated_stoppage'
     && input.comparison.winnerLaneId === evidence.exactLane
     && input.comparison.marginMs === null
+    && (!input.towelled || evidence.laneShape === 'exact_and_censored_lower_bound')
   const towelStoppedOther = input.towelled && input.comparison === null
     && evidence.laneShape === 'exact_and_censored_lower_bound'
   if (evidence.exactLane && (adjudicated || towelStoppedOther)) {
@@ -297,6 +319,7 @@ export function resolveRoundContract(input: RoundContractInput): RoundContractDe
   const scorecardEligible = input.terminal && (
     input.recordNoEvidence === true
     || input.evidence.laneShape !== 'neither_verified'
+    || input.evidence.lowerBoundLane !== null
     || input.evidence.shape === 'guardrail_failure'
     || cleanupFailed
   )

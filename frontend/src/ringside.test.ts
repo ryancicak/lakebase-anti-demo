@@ -1005,6 +1005,85 @@ describe('one generic evidence classifier with six round contracts', () => {
 
   describe.each(['make_schema_change_safely', 'recover_deleted_order'] as const)('%s', (roundId) => {
     const roundNumber = roundId === 'make_schema_change_safely' ? 2 : 3
+
+    it('keeps a sub-5ms clock pair tied on the live receipt and scorecard', () => {
+      const session = verifiedSession(roundId)
+      session.comparison = null
+      session.remembered_result = null
+      for (const gap of [-5, -4.99, 0, 4.99, 5]) {
+        session.lanes.competitor.elapsed_ms = 1_234 + gap
+        const tied = Math.abs(gap) < 5
+        const winner = tied ? 'tie' : gap < 0 ? 'competitor' : 'lakebase'
+        const margin = tied ? null : 5
+        expect(classifyOutcome(session)).toMatchObject({
+          status: 'declared_comparison', formalWinner: winner, marginMs: margin,
+        })
+        expect(receiptPresentation(session, 'round').winner).toBe(winner)
+        expect(scorecardEntry(session)).toMatchObject({ formal_winner: winner, margin_ms: margin })
+      }
+    })
+
+    it('retains a late towel ruling without reviving a failed pair', () => {
+      const session = verifiedSession(roundId)
+      session.state = 'towelled'
+      session.towel = {
+        state: 'ready', requested_at: session.updated_at, retains_normal_result: true,
+        restore_started: false, cleanup_failure: null,
+      }
+      expect(classifyOutcome(session)).toMatchObject({
+        status: 'declared_comparison', formalWinner: 'lakebase', marginMs: 4_444,
+      })
+      session.lanes.competitor.elapsed_ms = 1_236
+      session.comparison = { kind: 'tie', margin: null }
+      expect(classifyOutcome(session)).toMatchObject({ formalWinner: 'tie', marginMs: null })
+      session.state = 'failed'
+      expect(classifyOutcome(session)).toMatchObject({ formalWinner: null, marginMs: null })
+    })
+
+    it('keeps both timeout floors and refuses to award a towel over a provider error', () => {
+      const session = verifiedSession(roundId)
+      session.state = 'failed'
+      session.comparison = null
+      for (const lane of Object.values(session.lanes)) {
+        lane.state = 'failed'
+        lane.evidence = { censored: true, lower_bound_ms: lane.id === 'lakebase' ? 89_000 : 90_000 }
+      }
+      expect(classifyOutcome(session)).toMatchObject({
+        formalWinner: null, marginMs: null, shareable: false, evidence: { laneShape: 'both_lower_bounds' },
+      })
+      expect(receiptPresentation(session, 'round')).toMatchObject({
+        winner: null, lakebaseValue: '>89.00s', competitorValue: '>90.00s',
+      })
+      expect(scorecardEntry(session)).toMatchObject({
+        formal_winner: null, margin_ms: null, lakebase_ms: null, lakebase_lower_bound_ms: 89_000,
+        competitor_ms: 90_000, competitor_censored: true,
+      })
+      session.lanes.lakebase.evidence = undefined
+      expect(scorecardEntry(session)).toMatchObject({
+        formal_winner: null, margin_ms: null, lakebase_ms: null,
+        competitor_ms: 90_000, competitor_censored: true,
+      })
+      session.state = 'towelled'
+      session.towel = {
+        state: 'ready', requested_at: session.updated_at, cutoff_ms: 100_000,
+        active_lane: 'competitor', restore_started: false, cleanup_failure: null,
+      }
+      session.lanes.lakebase = verifiedSession(roundId).lanes.lakebase
+      session.lanes.competitor.evidence = undefined
+      session.lanes.competitor.error = 'Provider request failed'
+      expect(classifyOutcome(session)).toMatchObject({
+        formalWinner: null, marginMs: null, shareable: false, evidence: { laneShape: 'lakebase_only_exact' },
+      })
+      session.comparison = { kind: 'adjudicated_stoppage', winner_lane_id: 'lakebase' }
+      expect(classifyOutcome(session).formalWinner).toBeNull()
+      session.lanes.competitor.error = null
+      session.lanes.competitor.evidence = { censored: true, lower_bound_ms: 90_000 }
+      expect(receiptPresentation(session, 'round')).toMatchObject({
+        winner: 'lakebase', competitorValue: '>90.00s',
+      })
+      expect(buildRingsideResult(session)).not.toMatch(/still recovering|100\.00s/)
+    })
+
     describe.each(['aurora_serverless_v2', 'rds_postgres', 'azure_postgres', 'alloydb_postgres'] as const)(
       '%s',
       (competitor) => {

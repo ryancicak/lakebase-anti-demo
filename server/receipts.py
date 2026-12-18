@@ -60,8 +60,8 @@ from .coordination import (
 from .manifest import load_manifest
 from .models import (
     ComparisonKind,
-    LaneSnapshot,
     LaneState,
+    RoundFiveRuntimeLaneSnapshot,
     RoundId,
     SessionSnapshot,
     SessionState,
@@ -231,6 +231,11 @@ class LaneReceipt(BaseModel):
     # True when `ms` is a cutoff, not an observation. A Round 5 observation
     # of 10,000 can be exact while the later hold remains unverified.
     lower_bound: bool = False
+    # Older failures also labeled time-to-error a lower bound. Only an
+    # explicit lane deadline certifies a failed lane's clock as a floor.
+    timed_out: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Absent on legacy receipts with no matching V4 runtime evidence.
+    reached_10000: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     # Carried verbatim so a reader can see why there is no number, rather than
     # having to infer it from the absence of one.
     reason: str | None = None
@@ -269,6 +274,11 @@ class BoutReceipt(BaseModel):
     lakebase: LaneReceipt
     opponent_lane: LaneReceipt
 
+    # A tie can have unequal clocks. Keep the ruling, not just its display text.
+    comparison_kind: ComparisonKind | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    winner_lane_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     margin_ms: float | None = None
     # None means there was no simultaneous start to measure, which happens when the
     # opponent lane was never launched. That is different from a skew of zero.
@@ -321,22 +331,6 @@ def _cleanup_failure(snapshot: SessionSnapshot) -> str | None:
         return None
     setup = snapshot.round5_setup
     return setup.cleanup_failure if setup is not None else None
-
-
-def _stopped_floor_ms(lane: LaneSnapshot) -> float | None:
-    """The floor a lane stopped short of its proof carries in its evidence, if any."""
-
-    evidence = lane.evidence or {}
-    value = evidence.get("lower_bound_ms")
-    if (
-        evidence.get("censored") is True
-        and isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    ):
-        return float(value)
-    return None
 
 
 def _lane_state(state: LaneState) -> LaneOutcome:
@@ -395,31 +389,39 @@ def derive_receipt(
     def lane_receipt(lane_id: str, elapsed: float | None) -> LaneReceipt:
         lane = snapshot.lanes.get(lane_id)
         state = _lane_state(lane.state) if lane else "incomplete"
+        reached = None
         if metric == "bell_to_10000_observed_ms" and runtime is not None:
             observed = runtime.lanes.get(lane_id)
+            if observed is not None:
+                reached = observed.bell_to_10000_observed_ms is not None
             if observed is not None and observed.phase == "failed":
                 state = "failed"
             elif state == "verified" and (observed is None or observed.phase != "verified"):
                 state = "incomplete"
-        # A lane stopped at its bound (Rounds 4 and 6) carries its floor the way a towel's
-        # censored lane does, in its evidence.
-        bound = censored.get(lane_id)
-        if bound is None and lane is not None:
-            bound = _stopped_floor_ms(lane)
-        if snapshot.round.id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}:
-            # A failed migration or restore can have elapsed_ms (time until
-            # the error). Only an explicit timeout/towel proves a floor.
-            if state != "verified":
-                elapsed = None
+        # A later towel cannot turn a prior provider error into a stopped clock.
+        failed_clock = state == "failed" and metric == "bout_elapsed_ms"
+        bound = lane.censored_floor_ms if lane else None
+        if not failed_clock:
+            bound = censored.get(lane_id, bound)
+        elif lane and lane.error:
+            bound = None
+        if state != "verified" and (
+            snapshot.round.id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}
+            or (failed_clock and snapshot.towel is not None)
+        ):
+            elapsed = None
         if elapsed is None and bound is not None:
             return LaneReceipt(
                 ms=bound,
                 state=state,
                 lower_bound=True,
+                timed_out=failed_clock,
+                reached_10000=reached,
                 reason=(lane.error or lane.status) if lane else None,
             )
         return LaneReceipt(
             ms=elapsed,
+            reached_10000=reached,
             lower_bound=(
                 elapsed is not None and state != "verified"
                 and metric != "bell_to_10000_observed_ms"
@@ -431,39 +433,61 @@ def derive_receipt(
     lakebase = lane_receipt("lakebase", lb_ms)
     opponent = lane_receipt("competitor", opp_ms)
 
-    if snapshot.state == SessionState.VERIFIED:
+    exact_pair = all(
+        lane.state == "verified" and not lane.lower_bound
+        and lane.ms is not None and math.isfinite(lane.ms) and lane.ms >= 0
+        for lane in (lakebase, opponent)
+    )
+    comparison = snapshot.comparison
+    if snapshot.state == SessionState.VERIFIED and comparison is None and snapshot.round.id in {
+        RoundId.WAKE_IDLE_APP, RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER,
+    }:
+        comparison = snapshot.elapsed_comparison()
+    value = comparison.margin.value if comparison and comparison.margin else None
+    measured = (
+        float(value)
+        if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+        else None
+    )
+    # R3 publishes proofs before it closes its connections. A towel in that
+    # gap retains the actual ruling. Neither two clocks nor a stale comparison
+    # on a failed session is permission to declare one.
+    retained = (
+        snapshot.state == SessionState.TOWELLED
+        and snapshot.towel is not None and snapshot.towel.retains_normal_result
+        and snapshot.round.id != RoundId.SURVIVE_CONNECTION_SPIKE
+        and snapshot.failure is None and exact_pair and not censored
+        and comparison is not None
+        and (
+            (comparison.kind == ComparisonKind.MEASURED
+             and comparison.winner_lane_id in {"lakebase", "competitor"}
+             and measured is not None and measured > 0)
+            or (comparison.kind == ComparisonKind.TIE
+                and comparison.winner_lane_id is None and comparison.margin is None)
+        )
+    )
+    if snapshot.state == SessionState.VERIFIED or retained:
         outcome: BoutOutcome = "declared"
     elif snapshot.state in (SessionState.FAILED, SessionState.TOWELLED):
         outcome = "stopped_short"
     else:
         outcome = "pending"
 
-    # Prefer the orchestrator's own margin. Only fall back to arithmetic when the
-    # bout was actually declared, so an unverified lower bound can never become a
-    # margin. The individual lanes can both reach `state == "verified"` while the
-    # orchestrator still refuses to declare a comparison (e.g. a setup-phase gate
-    # failed): that is a `stopped_short` bout and it has no margin. Gating the
-    # fallback on `outcome == "declared"` -- not on the two lane states -- is what
-    # keeps a stopped-short receipt's margin `None`, matching the live
-    # 2026-09-17 bout where both runtime lanes verified but no result was declared.
-    margin_ms: float | None = None
-    comparison = snapshot.comparison
-    if (
-        outcome == "declared"
-        and (comparison is None or comparison.kind == ComparisonKind.MEASURED)
-        and lakebase.state == "verified"
-        and opponent.state == "verified"
-        and not lakebase.lower_bound
-        and not opponent.lower_bound
-        and lakebase.ms is not None
-        and opponent.ms is not None
+    # One-sided towel rulings are still stoppages, not normal declarations.
+    if outcome != "declared" and not (
+        snapshot.state == SessionState.TOWELLED and snapshot.towel is not None
+        and comparison is not None and comparison.kind in {
+            ComparisonKind.ADJUDICATED_STOPPAGE, ComparisonKind.CAPABILITY_GAP,
+            ComparisonKind.NOT_COMPARABLE,
+        }
     ):
-        margin = comparison.margin if comparison else None
-        if margin is None:
+        comparison = None
+    margin_ms: float | None = None
+    if outcome == "declared" and exact_pair:
+        if comparison is None:
             margin_ms = opponent.ms - lakebase.ms
-        elif (isinstance(margin.value, (int, float)) and not isinstance(margin.value, bool)
-              and math.isfinite(margin.value)):
-            margin_ms = float(margin.value)
+        elif comparison.kind == ComparisonKind.MEASURED:
+            margin_ms = measured
 
     return BoutReceipt(
         receipt=receipt_id(snapshot.id),
@@ -479,6 +503,8 @@ def derive_receipt(
         metric=metric,
         lakebase=lakebase,
         opponent_lane=opponent,
+        comparison_kind=comparison.kind if comparison else None,
+        winner_lane_id=comparison.winner_lane_id if comparison else None,
         margin_ms=margin_ms,
         start_skew_ms=start_skew_ms,
         sealed_at=snapshot.updated_at,
@@ -674,7 +700,58 @@ def _parse_document(document: Any) -> BoutReceipt:
     """Read a stored document back, whatever the driver handed us for a jsonb."""
     if isinstance(document, (str, bytes, bytearray)):
         document = json.loads(document)
-    return BoutReceipt.model_validate(document["receipt"])
+    receipt = BoutReceipt.model_validate(document["receipt"])
+    if (
+        receipt.round_id == RoundId.SURVIVE_CONNECTION_SPIKE
+        and receipt.metric == "bell_to_10000_observed_ms"
+    ):
+        _restore_gate_evidence(receipt, document.get("snapshot"))
+    return receipt
+
+
+def _restore_gate_evidence(receipt: BoutReceipt, snapshot: Any) -> None:
+    """Repair only the read view of V4 clocks once labeled floors on any failed hold.
+
+    A legacy snapshot need not pass today's entire session schema. Check the
+    identity and the individual stopped clock; never promote a hold or change
+    the original timing, declaration, ordering, or cleanup overlay.
+    """
+    if not isinstance(snapshot, dict) or snapshot.get("id") != receipt.session_id:
+        return
+    round_info = snapshot.get("round")
+    if not isinstance(round_info, dict) or round_info.get("id") != receipt.round_id:
+        return
+    competitor = snapshot.get("competitor")
+    if competitor is not None and (
+        not isinstance(competitor, dict) or competitor.get("id") != receipt.opponent_id
+    ):
+        return
+    runtime = snapshot.get("round5_runtime")
+    if not isinstance(runtime, dict) or runtime.get("protocol") != "round5-bell-to-10k-v4":
+        return
+    lanes = runtime.get("lanes")
+    if not isinstance(lanes, dict):
+        return
+    for lane_id, lane in (("lakebase", receipt.lakebase), ("competitor", receipt.opponent_lane)):
+        if not lane.lower_bound or lane.state not in {"failed", "incomplete"}:
+            continue
+        raw = lanes.get(lane_id)
+        if (
+            not isinstance(raw, dict) or raw.get("id") != lane_id
+            or "bell_to_10000_observed_ms" not in raw
+        ):
+            continue
+        try:
+            clock = RoundFiveRuntimeLaneSnapshot.model_validate(raw, strict=True)
+        except ValueError:
+            continue  # Bad supporting evidence must not hide an otherwise readable receipt.
+        observed = clock.bell_to_10000_observed_ms
+        if observed is None:
+            if clock.phase in {"cancelled", "failed"} and clock.peak_held_clients < 10_000:
+                lane.reached_10000 = False
+        elif math.isfinite(observed) and observed == lane.ms:
+            lane.reached_10000 = True
+            lane.lower_bound = False
 
 
 def _since_floor(since: date | None) -> datetime | None:
@@ -1273,8 +1350,7 @@ def load_receipts(
             continue
         for path in sorted(day_dir.glob("*.json")):
             try:
-                document: Any = json.loads(path.read_text(encoding="utf-8"))
-                receipt = BoutReceipt.model_validate(document["receipt"])
+                receipt = _parse_document(path.read_text(encoding="utf-8"))
             except Exception:
                 logger.warning("Skipping unreadable receipt at %s", path, exc_info=True)
                 continue

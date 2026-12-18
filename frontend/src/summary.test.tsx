@@ -255,7 +255,7 @@ describe('Round 5 gate and hold', () => {
       opponent: 'AlloyDB', opponent_id: 'alloydb_postgres',
       outcome: 'stopped_short', sealing_event, margin_ms: null,
       lakebase: { ms: 14_150, state, lower_bound: false, reason: null },
-      opponent_lane: { ms: 23_890, state: 'incomplete', lower_bound: true, reason: null },
+      opponent_lane: { ms: 23_890, state: 'incomplete', lower_bound: true, reached_10000: false, reason: null },
     })
     const result = summariseRounds([stopped])[4]
     expect(result).toMatchObject({ status: 'no_result', marginMs: null })
@@ -272,10 +272,29 @@ describe('Round 5 gate and hold', () => {
     expect(row).not.toHaveTextContent(/>14\.15s|hold passed/)
 
     const siblingFinished = summariseRounds([{
-      ...stopped, opponent_lane: { ...stopped.opponent_lane, state: 'verified', lower_bound: false },
+      ...stopped, opponent_lane: { ...stopped.opponent_lane, state: 'verified', lower_bound: false, reached_10000: true },
     }])[4]
     expect(siblingFinished).toMatchObject({ status: 'no_result', marginMs: null })
     expect(verdictFor(siblingFinished, 'read').laneNote).toContain(`Lakebase: reached, ${hold} · AlloyDB: hold passed`)
+  })
+
+  it('does not deny either gate when a legacy V4 record lacks the runtime evidence', async () => {
+    const legacy = receipt({
+      round_id: 'survive_connection_spike', metric: 'bell_to_10000_observed_ms',
+      opponent: 'AlloyDB', opponent_id: 'alloydb_postgres',
+      outcome: 'stopped_short', sealing_event: 'cleanup_update', margin_ms: null,
+      lakebase: { ms: 14_150, state: 'incomplete', lower_bound: true, reason: null },
+      opponent_lane: { ms: null, state: 'failed', lower_bound: false, reason: null },
+    })
+    const note = '10,000 clients · Lakebase: gate unknown · AlloyDB: gate unknown'
+    expect(verdictFor(summariseRounds([legacy])[4], 'read')).toMatchObject({
+      winner: null, figure: null, laneNote: note,
+    })
+    stubReceipts([legacy])
+    render(<Summary onBack={() => {}} />)
+    const row = (await screen.findByText(note)).closest('li')!
+    expect(row).toHaveTextContent('NO RESULT DECLARED')
+    expect(row).not.toHaveTextContent(/not reached|hold passed|hold interrupted/i)
   })
 })
 

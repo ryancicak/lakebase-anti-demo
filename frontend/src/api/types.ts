@@ -381,6 +381,7 @@ export interface TowelSnapshot {
   requested_at: string
   cutoff_ms?: number
   censored_lower_bounds_ms?: Partial<Record<LaneId, number>>
+  retains_normal_result?: boolean
   /** Transitional Round 3 fields accepted until old persisted sessions age out. */
   active_lane?: LaneId
   lower_bound_ms?: number

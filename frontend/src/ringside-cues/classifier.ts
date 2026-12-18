@@ -12,6 +12,7 @@ import {
 } from '../round5'
 import {
   classifyEvidence,
+  elapsedComparison,
   resolveRoundContract,
   type ContractComparison,
   type FormalWinner,
@@ -134,14 +135,7 @@ function comparisonFor(session: DemoSession): ContractComparison | null {
     const lakebaseMs = verifiedElapsed(session, 'lakebase')
     const competitorMs = verifiedElapsed(session, 'competitor')
     if (lakebaseMs !== null && competitorMs !== null) {
-      if (lakebaseMs === competitorMs) {
-        return { kind: 'tie', winnerLaneId: null, marginMs: null }
-      }
-      return {
-        kind: 'measured',
-        winnerLaneId: lakebaseMs < competitorMs ? 'lakebase' : 'competitor',
-        marginMs: Math.abs(lakebaseMs - competitorMs),
-      }
+      return elapsedComparison(session.round.id, lakebaseMs, competitorMs)
     }
   }
   return null
@@ -190,6 +184,7 @@ function sessionEvidence(session: DemoSession) {
 }
 
 function sessionContractVerified(session: DemoSession): boolean {
+  if (session.state === 'failed' && session.cooldown?.state !== 'failed') return false
   switch (session.round.id) {
     case 'wake_idle_app':
       return session.lanes.competitor.state === 'not_supported'
@@ -249,7 +244,9 @@ function outcomeIdFor(
           ? 'one_sided_verified'
           : 'no_result'
     case 'recover_deleted_order':
-      return timedTowel && decision.status === 'adjudicated_stoppage' && evidence.laneShape === 'exact_and_censored_lower_bound'
+      // "Still recovering" at the towel is not true of an earlier timeout.
+      return timedTowel && decision.status === 'adjudicated_stoppage'
+        && evidence.lowerBoundLane && session.lanes[evidence.lowerBoundLane].state !== 'failed'
         ? 'one_sided_towel_lower_bound'
         : timedTowel && evidence.laneShape === 'both_lower_bounds'
           ? 'towel_no_verified_lane'
@@ -480,11 +477,15 @@ function towelCutoffMs(session: DemoSession): number | null {
 }
 
 function towelLowerBoundMs(session: DemoSession, laneId: LaneId): number | null {
+  const lane = session.lanes[laneId]
+  const floor = lane.evidence?.censored === true ? nonNegativeNumber(lane.evidence.lower_bound_ms) : null
+  // A lane already failed at the towel can only have its own earlier deadline.
+  // The later towel's active-lane hint is not evidence against a provider error.
+  if (lane.state === 'failed' && session.towel) return lane.error ? null : floor
   const explicit = nonNegativeNumber(session.towel?.censored_lower_bounds_ms?.[laneId])
   if (explicit !== null) return explicit
   if (session.towel?.active_lane === laneId) return towelCutoffMs(session)
-  const evidence = session.lanes[laneId].evidence
-  return evidence?.censored === true ? nonNegativeNumber(evidence.lower_bound_ms) : null
+  return floor
 }
 
 function required(value: string | null, token: string): string {

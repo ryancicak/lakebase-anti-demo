@@ -172,6 +172,8 @@ class RecoveryProgress:
     error: str | None = None
     wire_call: str | None = None
     recovery_at: datetime | None = None
+    # The lane's own deadline, not an inner operation's TimeoutError.
+    timed_out: bool = False
 
 
 @dataclass(frozen=True)
@@ -900,6 +902,7 @@ class RecoveryEngine:
                 elapsed_ns=completed_ns,
                 error=failure,
                 recovery_at=recovery_at,
+                timed_out=timed_out,
             )
             return RecoveryLaneResult(
                 lane_id=plan.lane_id,
@@ -1127,6 +1130,7 @@ class RecoveryEngine:
         error: str | None = None,
         wire_call: str | None = None,
         recovery_at: datetime | None = None,
+        timed_out: bool = False,
     ) -> None:
         if callback is None:
             return
@@ -1145,6 +1149,7 @@ class RecoveryEngine:
                         error=error,
                         wire_call=wire_call,
                         recovery_at=recovery_at,
+                        timed_out=timed_out,
                     )
                 )
         except Exception:

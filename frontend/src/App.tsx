@@ -548,7 +548,15 @@ export function scorecardEntry(session: DemoSession): ScorecardEntry | null {
   const lakebaseLowerBoundMs = classified.evidence.lakebase.lowerBoundMs
   const competitorExactMs = classified.evidence.competitor.exactMs
   const competitorLowerBoundMs = classified.evidence.competitor.lowerBoundMs
+  // A run with no winner can still prove a lane reached its own time limit.
+  // A raw error duration, or a towel before either proof, is not such a limit.
   const abandoned = classified.status === 'no_verified_evidence'
+  const keepFloor = (lane: LaneId) => !abandoned || (
+    (session.round.id === 'make_schema_change_safely' || session.round.id === 'recover_deleted_order')
+    && session.lanes[lane].state === 'failed'
+    && session.lanes[lane].evidence?.censored === true
+    && !session.lanes[lane].error
+  )
   const roundFiveProtocol = roundFiveBellRuntime(session)?.protocol ?? session.round5_setup?.protocol
 
   return {
@@ -563,12 +571,12 @@ export function scorecardEntry(session: DemoSession): ScorecardEntry | null {
         }
       : {}),
     lakebase_ms: lakebaseMs,
-    ...(!abandoned && lakebaseMs === null && lakebaseLowerBoundMs !== null
+    ...(keepFloor('lakebase') && lakebaseMs === null && lakebaseLowerBoundMs !== null
       ? { lakebase_lower_bound_ms: lakebaseLowerBoundMs }
       : {}),
-    competitor_ms: abandoned ? null : competitorExactMs ?? competitorLowerBoundMs,
+    competitor_ms: keepFloor('competitor') ? competitorExactMs ?? competitorLowerBoundMs : null,
     competitor_censored:
-      !abandoned && competitorExactMs === null && competitorLowerBoundMs !== null,
+      keepFloor('competitor') && competitorExactMs === null && competitorLowerBoundMs !== null,
     competitor_capability_gap: classified.evidence.shape === 'capability_gap',
     evidence_shape: classified.evidence.shape,
     contract_status: classified.status,
@@ -9729,7 +9737,7 @@ function scorecardLakebaseValue(entry: ScorecardEntry): string {
 }
 
 function scorecardCompetitorValue(entry: ScorecardEntry): string {
-  if (scorecardIsAbandoned(entry)) return NOT_VERIFIED
+  if (scorecardIsAbandoned(entry) && !entry.competitor_censored) return NOT_VERIFIED
   if (entry.competitor_capability_gap) return 'NOT TIMED'
   if (entry.competitor_ms === null) return NOT_VERIFIED
   return `${entry.competitor_censored ? '>' : ''}${shortSeconds(entry.competitor_ms)}`
@@ -9737,7 +9745,7 @@ function scorecardCompetitorValue(entry: ScorecardEntry): string {
 
 /** What the figure beside the opponent's value actually is. */
 function scorecardCompetitorLabel(entry: ScorecardEntry): string {
-  if (scorecardIsAbandoned(entry)) return `OPP · ${NOT_VERIFIED}`
+  if (scorecardIsAbandoned(entry) && !entry.competitor_censored) return `OPP · ${NOT_VERIFIED}`
   if (entry.competitor_capability_gap) return 'OPP · NO LANE TO TIME'
   if (entry.competitor_censored) return 'OPP · LOWER BOUND'
   if (entry.competitor_ms === null) return `${entry.competitor} · NO EXACT RESULT`

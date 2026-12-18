@@ -17,11 +17,12 @@
  *    of zero, and `Math.max()` over an empty list quietly returns -Infinity.
  */
 
-import type { CompetitorId, LaneState, RoundId } from './api/types'
+import type { ComparisonKind, CompetitorId, LaneId, LaneState, RoundId } from './api/types'
 import { competitorCloud } from './competitor-kind'
 import { ROUND_FIVE_DISPLAY_TITLE_UPPER } from './round5'
 import {
   classifyEvidence,
+  elapsedComparison,
   resolveRoundContract,
   type ContractComparison,
   type RoundContractDecision,
@@ -44,6 +45,8 @@ export interface BoutReceipt {
   lakebase: LaneReceipt
   opponent_lane: LaneReceipt
 
+  comparison_kind?: ComparisonKind | null
+  winner_lane_id?: LaneId | null
   margin_ms: number | null
   start_skew_ms: number | null
   sealed_at: string
@@ -61,6 +64,8 @@ export interface LaneReceipt {
   state: LaneReceiptState
   /** True when `ms` is where the clock stood when the bout stopped, not a time. */
   lower_bound: boolean
+  timed_out?: boolean
+  reached_10000?: boolean | null
   reason: string | null
 }
 
@@ -213,10 +218,8 @@ export function racesAwsLane(roundId: RoundId): boolean {
 /**
  * Whether the server declared this raced bout a tie within the verifiers' resolution.
  *
- * The receipt carries no comparison kind. The server now records no margin for a
- * declared tie (`server/receipts.py`), but a receipt sealed before that still carries
- * the clock difference as its margin, and would read here as a win for the lower
- * clock. The server's own one-line verdict is where the tie survives in both.
+ * Legacy receipts carried no comparison kind and could include a clock
+ * difference even on a tie. The verdict line is where that tie survives.
  */
 function declaredRacedTie(receipt: BoutReceipt): boolean {
   return RACED_AWS_ROUNDS.has(receipt.round_id)
@@ -235,12 +238,14 @@ export function boutView(receipt: BoutReceipt): BoutView {
     : null
   const declared = receipt.outcome === 'declared'
   const towelled = receipt.outcome === 'stopped_short'
+    && !receipt.failure
     && TOWEL_SEALING_EVENTS.has(receipt.sealing_event)
-  // Older R2/3 receipts stored time-to-error as a floor. Keep the raw receipt
-  // intact, but only a declared timeout or a towel certifies a stopped clock.
-  const failedRun = receipt.outcome === 'stopped_short' && !towelled
-    && (receipt.round_id === 'make_schema_change_safely' || receipt.round_id === 'recover_deleted_order')
-  const clock = (lane: LaneReceipt) => failedRun && lane.state === 'failed' ? null : lane.ms
+  // A towel froze the lanes that were still running (incomplete), not a
+  // previous error (failed). Old receipts called time-to-error a floor.
+  const ambiguousFailure = !declared && receipt.metric === 'bout_elapsed_ms'
+    && (towelled || receipt.round_id === 'make_schema_change_safely' || receipt.round_id === 'recover_deleted_order')
+  const clock = (lane: LaneReceipt) => ambiguousFailure && lane.state === 'failed'
+    && !(lane.timed_out && lane.lower_bound) ? null : lane.ms
   const lakebaseMs = clock(receipt.lakebase)
   const opponentMs = clock(receipt.opponent_lane)
   // A verified wake against an unsupported challenger is a capability even
@@ -265,20 +270,18 @@ export function boutView(receipt: BoutReceipt): BoutView {
   })
 
   let comparison: ContractComparison | null = null
-  if (declared && lakebaseExact !== null && opponentExact !== null) {
-    if (lakebaseExact === opponentExact || declaredRacedTie(receipt)) {
-      comparison = { kind: 'tie', winnerLaneId: null, marginMs: null }
-    } else {
-      comparison = {
-        kind: 'measured',
-        winnerLaneId: lakebaseExact < opponentExact ? 'lakebase' : 'competitor',
-        marginMs: Math.abs(receipt.margin_ms ?? opponentExact - lakebaseExact),
-      }
+  if (receipt.comparison_kind != null) {
+    comparison = {
+      kind: receipt.comparison_kind,
+      winnerLaneId: receipt.winner_lane_id ?? null,
+      marginMs: receipt.margin_ms,
     }
-  }
-  // The receipt omits comparison.kind. Only a declared bout can be a
-  // timeout win; older Round 4/6 receipts did not yet store the floor.
-  if (
+  } else if (declared && lakebaseExact !== null && opponentExact !== null) {
+    comparison = declaredRacedTie(receipt)
+      ? { kind: 'tie', winnerLaneId: null, marginMs: null }
+      : elapsedComparison(receipt.round_id, lakebaseExact, opponentExact, receipt.margin_ms)
+  } else if (
+    // Older declared Round 4/6 stoppages did not yet store the floor.
     declared && evidence.exactLane && !capabilityGap
     && (evidence.lowerBoundLane || racesAwsLane(receipt.round_id))
   ) {
@@ -288,7 +291,8 @@ export function boutView(receipt: BoutReceipt): BoutView {
     roundId: receipt.round_id,
     evidence,
     comparison,
-    roundContractVerified: declared || capabilityGap,
+    roundContractVerified: declared || capabilityGap
+      || (towelled && comparison?.kind === 'adjudicated_stoppage'),
     towelled,
     terminal: receipt.outcome !== 'pending',
     recordNoEvidence: receipt.outcome === 'stopped_short',
@@ -513,7 +517,8 @@ function statusOf(bout: BoutView): RoundStatus {
 function roundFiveGateNote(receipt: BoutReceipt): string | undefined {
   if (receipt.metric !== 'bell_to_10000_observed_ms') return undefined
   const describe = (lane: LaneReceipt) => {
-    if (lane.lower_bound || lane.ms === null) return 'not reached'
+    if (lane.reached_10000 === false) return 'not reached'
+    if (lane.lower_bound || lane.ms === null) return 'gate unknown'
     if (lane.state === 'verified') return 'hold passed'
     return lane.state === 'failed' ? 'reached, hold not confirmed' : 'reached, hold interrupted'
   }

@@ -372,6 +372,15 @@ def adjudicate_towel(
         if lane.state in _ACTIVE_STATES:
             frozen[lane_id] = _censor_active_lane(lane, cutoff_ms)
             censored[lane_id] = cutoff_ms
+        elif (
+            round_id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}
+            and lane.state == LaneState.FAILED
+            and lane.error is None
+            and (floor := lane.censored_floor_ms) is not None
+        ):
+            # The lane's own deadline won the race with the towel. Its clock
+            # stopped there, not at this later cutoff during connection close.
+            censored[lane_id] = floor
         elif lane.state == LaneState.SEALED:
             # A lane whose clock never started (Round 4 before its bell) is stopped
             # untimed: there is no elapsed time to censor.
@@ -433,8 +442,7 @@ def adjudicate_towel(
     if len(verified) == 1:
         winner = verified[0]
         opponent = "competitor" if winner == "lakebase" else "lakebase"
-        # A towel can stop only a running lane. If the other lane already
-        # errored, it cannot turn that error into a loss or a timing floor.
+        # Neither a towel nor time-to-error proves the other lane ran out its bound.
         if opponent not in censored:
             detail = (
                 f"{lanes[winner].name} verified; {lanes[opponent].name} did not finish."
@@ -449,6 +457,7 @@ def adjudicate_towel(
         # The lane that finished wins over one the towel stopped, as at the bout's own limit.
         # Ryan (2026-10-03): "if round 6 finishes in say 15 seconds and AWS is still running
         # after 50 seconds and i throw the towel - Lakebase should be deemed the winner!"
+        floor_display = _cutoff_display(censored[opponent])
         public_result = (
             f"{lanes[winner].name.upper()} WINS · TOWEL THROWN AT "
             f"{cutoff.removeprefix('>')} · MARGIN IS A LOWER BOUND"
@@ -462,7 +471,8 @@ def adjudicate_towel(
                 winner_lane_id=winner,
                 margin=None,
                 detail=(
-                    f"{winner} exact proof preserved; {opponent} unfinished and censored {cutoff}. "
+                    f"{winner} exact proof preserved; {opponent} unfinished and censored "
+                    f"{floor_display}. "
                     "No speed margin was calculated."
                 ),
             ),

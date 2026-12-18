@@ -999,6 +999,36 @@ def _floor_evidence(floor_ms: float) -> dict[str, Any]:
     }
 
 
+def _record_lane_timeout(lane: LaneSnapshot, elapsed_ms: float) -> None:
+    """Freeze a Round 2/3 lane at its own deadline, independently of its sibling."""
+    lane.status = "Still running at its bound from the bell · stopped there"
+    lane.error = None
+    lane.evidence = _floor_evidence(elapsed_ms)
+
+
+def _timed_lane_update(
+    snapshot: SessionSnapshot,
+    lane: LaneSnapshot,
+    progress: SafeChangeProgress | RecoveryProgress,
+) -> dict[str, object]:
+    # A towel can win the lock before the aggregate run result arrives. Keep
+    # the same evidence on the frozen lane and in the public stream in that gap.
+    payload: dict[str, object] = {}
+    if progress.timed_out and progress.elapsed_ms is not None:
+        _record_lane_timeout(lane, progress.elapsed_ms)
+        payload["session"] = snapshot.model_dump(mode="json")
+    return {
+        **payload,
+        "lane_id": progress.lane_id,
+        "state": lane.state,
+        "attempts": 1,
+        "elapsed_ms": progress.elapsed_ms,
+        "status": lane.status,
+        "error": lane.error,
+        "activity": lane.activity.model_dump(mode="json") if lane.activity else None,
+    }
+
+
 def _adjudicate_bound(
     snapshot: SessionSnapshot,
     winner: str,
@@ -1006,16 +1036,9 @@ def _adjudicate_bound(
     *,
     finished_task: str,
 ) -> None:
-    """Put a Round 2 or 3 bout decided at a lane's bound on the card.
-
-    The stopped lane keeps the time it ran as its floor.
-    """
+    """Declare a winner only after both lane outcomes are known."""
 
     lane = snapshot.lanes[stopped]
-    floor_ms = lane.elapsed_ms or 0.0
-    lane.status = "Still running at its bound from the bell · stopped there"
-    lane.error = None
-    lane.evidence = _floor_evidence(floor_ms)
     display = lane.evidence["display_value"]
     snapshot.comparison = ComparisonSnapshot(
         kind=ComparisonKind.ADJUDICATED_STOPPAGE,
@@ -5211,42 +5234,13 @@ class RunManager:
                         elapsed_at_cutoff_ms=round_five_elapsed_at_cutoff_ms,
                     )
             else:
-                normal_comparison = record.snapshot.comparison
-                if normal_comparison is None and all(
-                    lane.state == LaneState.VERIFIED
-                    for lane in record.snapshot.lanes.values()
-                ):
-                    left = record.snapshot.lanes["lakebase"].elapsed_ms
-                    right = record.snapshot.lanes["competitor"].elapsed_ms
-                    if left is not None and right is not None:
-                        delta = abs(left - right)
-                        if delta < 5:
-                            normal_comparison = ComparisonSnapshot(kind=ComparisonKind.TIE)
-                        else:
-                            metric_id = (
-                                record.snapshot.metric_specs[0].id
-                                if record.snapshot.metric_specs
-                                else "elapsed_ms"
-                            )
-                            normal_comparison = ComparisonSnapshot(
-                                kind=ComparisonKind.MEASURED,
-                                winner_lane_id=(
-                                    "lakebase" if left < right else "competitor"
-                                ),
-                                margin=MetricValue(
-                                    spec_id=metric_id,
-                                    value=delta,
-                                    display_value=f"{delta:.2f} ms",
-                                ),
-                                detail=(
-                                    "Both exact lane proofs verified before the towel cutoff."
-                                ),
-                            )
                 adjudication = adjudicate_towel(
                     round_id=record.snapshot.round.id,
                     lanes=record.snapshot.lanes,
                     cutoff_ms=cutoff_ms,
-                    normal_comparison=normal_comparison,
+                    normal_comparison=(
+                        record.snapshot.comparison or record.snapshot.elapsed_comparison()
+                    ),
                     competitor=record.snapshot.competitor.id,
                 )
             requested_at = datetime.now(UTC)
@@ -5276,17 +5270,18 @@ class RunManager:
                 if adjudication.lanes["lakebase"].state == LaneState.VERIFIED
                 else None
             )
+            active = [
+                lane_id for lane_id in adjudication.censored_lower_bounds_ms
+                if adjudication.lanes[lane_id].state == LaneState.TOWELLED
+            ]
             requested_towel = TowelSnapshot(
                 state=TowelState.STOPPING,
                 requested_at=requested_at,
                 cutoff_ms=adjudication.cutoff_ms,
                 censored_lower_bounds_ms=adjudication.censored_lower_bounds_ms,
+                retains_normal_result=adjudication.retains_normal_result,
                 public_result=adjudication.public_result,
-                active_lane=(
-                    next(iter(adjudication.censored_lower_bounds_ms))
-                    if len(adjudication.censored_lower_bounds_ms) == 1
-                    else None
-                ),
+                active_lane=active[0] if len(active) == 1 else None,
                 lower_bound_ms=adjudication.cutoff_ms,
                 lakebase_verified_ms=lakebase_verified_ms,
                 restore_started=restore_started,
@@ -13541,7 +13536,9 @@ class RunManager:
                     progress.phase not in {SafeChangePhase.PREFLIGHT, SafeChangePhase.ARMED}
                     and record.run_started_monotonic_ns is None
                 ):
-                    record.run_started_monotonic_ns = self._clock_ns()
+                    record.run_started_monotonic_ns = (
+                        progress.started_ns if progress.started_ns is not None else self._clock_ns()
+                    )
                     record.snapshot.updated_at = datetime.now(UTC)
                     for candidate in record.snapshot.lanes.values():
                         candidate.state = LaneState.CONNECTING
@@ -13565,6 +13562,7 @@ class RunManager:
                 if lane.state == LaneState.VERIFIED and lane.verified_at is None:
                     lane.verified_at = datetime.now(UTC)
                 record.snapshot.updated_at = datetime.now(UTC)
+                update = _timed_lane_update(record.snapshot, lane, progress)
             if started_snapshot is not None:
                 await record.event_log.publish(
                     "run_started",
@@ -13574,18 +13572,7 @@ class RunManager:
                         "session": started_snapshot.model_dump(mode="json"),
                     },
                 )
-            await record.event_log.publish(
-                "lane_update",
-                {
-                    "lane_id": progress.lane_id,
-                    "state": phase_states[progress.phase],
-                    "attempts": 1,
-                    "elapsed_ms": progress.elapsed_ms,
-                    "status": progress.status,
-                    "error": progress.error,
-                    "activity": lane.activity.model_dump(mode="json"),
-                },
-            )
+            await record.event_log.publish("lane_update", update)
 
         try:
             result = await engine.run(arm, on_progress)
@@ -13687,18 +13674,8 @@ class RunManager:
                 if lane.state == LaneState.VERIFIED and lane.verified_at is None:
                     lane.verified_at = datetime.now(UTC)
                 record.snapshot.updated_at = datetime.now(UTC)
-            await record.event_log.publish(
-                "lane_update",
-                {
-                    "lane_id": progress.lane_id,
-                    "state": phase_states[progress.phase],
-                    "attempts": 1,
-                    "elapsed_ms": progress.elapsed_ms,
-                    "status": progress.status,
-                    "error": progress.error,
-                    "activity": lane.activity.model_dump(mode="json"),
-                },
-            )
+                update = _timed_lane_update(record.snapshot, lane, progress)
+            await record.event_log.publish("lane_update", update)
 
         try:
             result = await engine.run(
@@ -13771,7 +13748,11 @@ class RunManager:
                 )
                 if lane_result.ok:
                     lane.verified_at = datetime.now(UTC)
-            if stoppage is not None:
+                elif lane_result.timed_out:
+                    _record_lane_timeout(lane, lane_result.elapsed_ms)
+            if result.all_verified:
+                record.snapshot.comparison = record.snapshot.elapsed_comparison()
+            elif stoppage is not None:
                 _adjudicate_bound(
                     record.snapshot, *stoppage, finished_task="recovered the exact order"
                 )
@@ -13861,7 +13842,11 @@ class RunManager:
                 )
                 if lane.state == LaneState.VERIFIED:
                     lane.verified_at = datetime.now(UTC)
-            if stoppage is not None:
+                elif lane_result.timed_out:
+                    _record_lane_timeout(lane, lane_result.elapsed_ms)
+            if result.all_verified:
+                record.snapshot.comparison = record.snapshot.elapsed_comparison()
+            elif stoppage is not None:
                 _adjudicate_bound(
                     record.snapshot, *stoppage, finished_task="verified the isolated schema change"
                 )
@@ -13952,6 +13937,7 @@ class RunManager:
             )
             if all_verified:
                 record.snapshot.state = SessionState.VERIFIED
+                record.snapshot.comparison = record.snapshot.elapsed_comparison()
                 record.snapshot.remembered_result = self._remembered_result(record.snapshot)
                 record.snapshot.failure = None
             else:
@@ -15375,14 +15361,16 @@ class RunManager:
             )
             return f"{winner} WINS · MARGIN IS A LOWER BOUND"
 
-        lakebase_ms = snapshot.lanes["lakebase"].elapsed_ms
-        competitor_ms = snapshot.lanes["competitor"].elapsed_ms
-        assert lakebase_ms is not None and competitor_ms is not None
-        delta_ms = abs(lakebase_ms - competitor_ms)
-        if delta_ms < 5:
+        comparison = snapshot.comparison or snapshot.elapsed_comparison()
+        assert comparison is not None
+        if comparison.kind == ComparisonKind.TIE:
             return "NECK AND NECK — BOTH VERIFIED"
+        assert comparison.margin is not None
+        delta_ms = float(comparison.margin.value)
         winner = (
-            "LAKEBASE" if lakebase_ms < competitor_ms else snapshot.competitor.short_name.upper()
+            "LAKEBASE"
+            if comparison.winner_lane_id == LAKEBASE_LANE
+            else snapshot.competitor.short_name.upper()
         )
         if delta_ms < 1000:
             return f"{winner} — {delta_ms:.0f} MILLISECONDS SOONER"
