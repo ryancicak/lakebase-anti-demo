@@ -114,16 +114,23 @@ def make_source_readable(profile: str, warehouse_id: str, table: str) -> tuple[s
     """
 
     quoted = ".".join(f"`{part}`" for part in table.split("."))
-    rows = lifecycle._sql_rows(lifecycle._sql_statement(
-        profile, warehouse_id, f"SHOW TBLPROPERTIES {quoted}"))
-    present = {str(row.get("key") or "") for row in rows}
-    dropped = tuple(feature for feature in ADF_UNREADABLE_FEATURES
-                    if f"delta.feature.{feature}" in present)
+
+    def unreadable() -> tuple[str, ...]:
+        rows = lifecycle._sql_rows(lifecycle._sql_statement(
+            profile, warehouse_id, f"SHOW TBLPROPERTIES {quoted}"))
+        present = {str(row.get("key") or "") for row in rows}
+        return tuple(feature for feature in ADF_UNREADABLE_FEATURES
+                     if f"delta.feature.{feature}" in present)
+
+    dropped = unreadable()
     for feature in dropped:
         print(f"ALTER Round 4's source: drop {feature}, which Data Factory's Delta 2.4 can't read",
               flush=True)
         lifecycle._sql_statement(profile, warehouse_id,
                                  f"ALTER TABLE {quoted} DROP FEATURE {feature}")
+    if dropped and (remaining := unreadable()):
+        raise AzureLaneSetupError(
+            f"Round 4's source still carries {', '.join(remaining)} after ALTER")
     return dropped
 
 

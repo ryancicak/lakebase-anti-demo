@@ -15,6 +15,7 @@ from .capacity import LAKEBASE_SUSPEND_SECONDS
 from .connection_spike_live import LakebaseCreationJournalStore
 from .coordination import (
     COORDINATION_SCHEMA,
+    COORDINATION_TABLE,
     RING_KEY,
     BoutLease,
     BoutLeaseStore,
@@ -25,11 +26,12 @@ from .coordination import (
     is_retryable_startup_error,
     privilege_refusal,
     read_coordination_objects,
+    round_ring_key,
     validate_ring_key,
 )
 from .manager import InvalidStateError, operator_diagnosis
 from .manifest import DemoManifest
-from .models import BoutOperator, SessionState
+from .models import BoutOperator, RoundId, SessionState
 
 LOGGER = logging.getLogger(__name__)
 
@@ -218,6 +220,27 @@ class StartupReadinessStore:
 
         return await self._run(select)
 
+    async def all_ready(self, keys: tuple[str, ...], manifest_seal: str) -> bool:
+        """Require matching stamps and idle rings in one database snapshot."""
+
+        async def select(cursor: Any) -> bool:
+            await cursor.execute(
+                f"""
+                SELECT count(*)
+                FROM {READINESS_TABLE} AS readiness
+                JOIN {COORDINATION_TABLE} AS ring USING (ring_key)
+                WHERE ring.ring_key = ANY(%s)
+                  AND readiness.manifest_seal = %s
+                  AND readiness.state = 'ready'
+                  AND readiness.fencing_token = ring.fencing_token
+                  AND (ring.lease_id IS NULL OR ring.expires_at <= clock_timestamp())
+                """,
+                (list(keys), manifest_seal),
+            )
+            return (await cursor.fetchone())[0] == len(keys)
+
+        return await self._run(select)
+
     async def write(
         self,
         lease: BoutLease,
@@ -310,6 +333,18 @@ class StartupReadinessStore:
 def _manifest_seal(manifest: DemoManifest) -> str:
     payload = manifest.model_dump_json(exclude_none=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def round_isolation_config(manifest: DemoManifest | None) -> tuple[bool, str]:
+    """Startup, the manager and Round 5 must agree on which rows fence this installation."""
+
+    version = getattr(manifest, "manifest_version", None)
+    if version not in (7, 8, 9):
+        return False, ""
+    installation_id = getattr(manifest, "installation_id", None)
+    if not installation_id:
+        raise InvalidStateError(f"Manifest v{version} is missing its installation identity")
+    return True, installation_id
 
 
 #: What a gate failure says when its cause is not one this module can name. The
@@ -884,37 +919,8 @@ class ShowtimeReadinessGate:
     async def _run_main(self) -> None:
         try:
             await self._store.initialize()
-            while True:
-                durable = await self._store.read()
-                generation = await self._store.ring_generation()
-                if (
-                    durable is not None
-                    and durable.manifest_seal == self._seal
-                    and durable.fencing_token == generation
-                ):
-                    if durable.state == "ready":
-                        self._ready()
-                        return
-                    if durable.state == "blocked":
-                        # A blocked result is durable evidence that the prior
-                        # attempt failed, not a permanent operator lockout. Fall
-                        # through and retry under a fresh fenced lease --
-                        # in-process now, not only after a restart. Unchanged
-                        # ownership still fails closed again.
-                        self._maintenance("BACKSTAGE CLEANUP RETRY IN PROGRESS")
-
-                active = await self._lease_store.current()
-                if active is not None:
-                    self._maintenance()
-                    await asyncio.sleep(self._poll_seconds)
-                    continue
-
-                try:
-                    await self._lead_cleanup()
-                    return
-                except LeaseHeldError:
-                    self._maintenance()
-                    await asyncio.sleep(self._poll_seconds)
+            await self._lead_cleanup()
+            self._ready()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1199,6 +1205,7 @@ class ShowtimeReadinessGate:
         session_id: str,
         *,
         lease_store: BoutLeaseStore | None = None,
+        expected_previous_token: int | None = None,
     ) -> BoutLease:
         store = lease_store or self._lease_store
         return await store.claim(
@@ -1211,6 +1218,7 @@ class ShowtimeReadinessGate:
             competitor_id="all",
             competitor_name="Manifest-owned runtime artifacts",
             ttl=self._ttl,
+            expected_previous_token=expected_previous_token,
         )
 
     async def _with_heartbeat(
@@ -1257,10 +1265,83 @@ class ShowtimeReadinessGate:
             await asyncio.gather(heartbeat_task, return_exceptions=True)
 
     async def _lead_cleanup(self) -> None:
-        lease = await self._claim(f"startup-cleanup-{self._manifest.run_id}")
+        """A READY stamp is valid only on the row that a bout would have advanced.
+
+        Since v7 a bout never holds ``main``. A reset under that lease could delete a
+        live copy, and an unchanged READY stamp there hid a crashed bout's residue.
+        Take one round at a time; never hold Round 2 while waiting for Round 3.
+        """
+        isolated, installation_id = round_isolation_config(self._manifest)
+        if not isolated:
+            # A bout can claim while the stamp read or our release is returning.
+            # Recheck before caching READY, as all_ready does for scoped rings.
+            while True:
+                generation = await self._settle_ring(
+                    self._lease_store,
+                    self._store,
+                    self._safe_change_factory,
+                    self._recovery_factory,
+                )
+                if await self._store.ring_generation() == generation:
+                    return
+
+        rings = {
+            round_ring_key(installation_id, round_id.value): factory
+            for round_id, factory in (
+                (RoundId.MAKE_SCHEMA_CHANGE_SAFELY, self._safe_change_factory),
+                (RoundId.RECOVER_DELETED_ORDER, self._recovery_factory),
+            )
+        }
+        # While we were waiting on Round 3 a Round 2 owner could have come and
+        # gone. Require a common READY snapshot, not two individually stale reads.
+        while not await self._store.all_ready(tuple(rings), self._seal):
+            for key, factory in rings.items():
+                leases = self._lease_store.for_ring_key(key)
+                try:
+                    await leases.initialize()
+                    state = StartupReadinessStore(leases._run, ring_key=key)  # type: ignore[attr-defined]
+                    await self._settle_ring(leases, state, factory)
+                finally:
+                    await leases.close()
+
+    async def _settle_ring(
+        self,
+        leases: BoutLeaseStore,
+        state: StartupReadinessStore,
+        *factories: Callable[[DemoManifest], Any],
+    ) -> int:
+        """Return the generation whose READY stamp we observed or wrote."""
+        while True:
+            # Pin the claim token first. Its owner can still stamp READY and
+            # release without advancing it, so read the stamp only after seeing
+            # the ring idle. Any later claim must advance the pinned token.
+            generation = await state.ring_generation()
+            if await leases.current() is None:
+                durable = await state.read()
+                if (
+                    durable is not None
+                    and durable.manifest_seal == self._seal
+                    and durable.fencing_token == generation
+                    and durable.state == "ready"
+                ):
+                    return generation
+                try:
+                    lease = await self._claim(
+                        f"startup-cleanup-{self._manifest.run_id}",
+                        lease_store=leases,
+                        expected_previous_token=generation,
+                    )
+                    break
+                except (LeaseHeldError, LeaseLostError):
+                    # A bout or another replica won after our read. Re-read its
+                    # generation and stamp rather than resetting over its work.
+                    pass
+            self._maintenance()
+            await asyncio.sleep(self._poll_seconds)
+
         settled = True
         try:
-            await self._store.write(
+            await state.write(
                 lease, manifest_seal=self._seal, state="maintenance", detail=MAINTENANCE_COPY
             )
 
@@ -1268,10 +1349,9 @@ class ShowtimeReadinessGate:
                 nonlocal settled
                 engines: list[Any] = []
                 try:
-                    engines.append(self._safe_change_factory(self._manifest))
-                    await engines[-1].reset_all()
-                    engines.append(self._recovery_factory(self._manifest))
-                    await engines[-1].reset_all()
+                    for factory in factories:
+                        engines.append(factory(self._manifest))
+                        await engines[-1].reset_all()
                 except BaseException:
                     # Cancelling a delete does not stop its shielded AWS call or its
                     # Lakebase worker thread. Wait those out here, while the
@@ -1279,32 +1359,29 @@ class ShowtimeReadinessGate:
                     settled = await _drain_shielded_mutations(engines)
                     raise
 
-            lease = await self._with_heartbeat(lease, cleanup)
-            await self._lease_store.release(lease)
-            lease = await self._claim(f"startup-cleanup-{self._manifest.run_id}")
-            await self._store.write(
-                lease, manifest_seal=self._seal, state="ready", detail=None
-            )
-            self._ready()
+            lease = await self._with_heartbeat(lease, cleanup, lease_store=leases)
+            # Stamp this exact generation. Releasing and re-claiming here could
+            # stamp a later bout's work READY without ever reconciling it.
+            await state.write(lease, manifest_seal=self._seal, state="ready", detail=None)
         except Exception as exc:
             detail = _blocked_detail("BACKSTAGE CLEANUP", exc)
             self._blocked(detail)
             try:
-                await self._store.write(
+                await state.write(
                     lease, manifest_seal=self._seal, state="blocked", detail=detail
                 )
             except Exception:
                 pass
-            raise exc
+            raise
         finally:
             if settled:
-                await self._lease_store.release(lease)
+                await leases.release(lease)
             else:
-                # A delete may still land; the unrenewed row fences `main` until its TTL.
                 LOGGER.warning(
                     "Startup cleanup stopped with a mutation unsettled; "
-                    "leaving its ring fence to expire"
+                    "leaving the %s ring fence to expire", leases.ring_key
                 )
+        return lease.fencing_token
 
     async def _lead_round5_cleanup(
         self,

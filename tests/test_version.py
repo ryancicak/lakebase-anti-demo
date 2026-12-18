@@ -15,11 +15,10 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from app import app
 from server import version
-from server.api import router
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -89,11 +88,11 @@ def test_an_unreadable_pyproject_reports_unknown(tmp_path) -> None:
     assert version._read_version(tmp_path) == "unknown"
 
 
-async def test_the_version_route_answers_without_any_database() -> None:
-    app = FastAPI()
-    app.include_router(router)
+async def test_the_version_route_and_openapi_agree_without_any_database() -> None:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://anti-demo.test") as c:
         response = await c.get("/api/version")
+        schema = await c.get("/openapi.json")
 
     assert response.status_code == 200
-    assert response.json()["version"] == _pyproject_version()
+    assert schema.status_code == 200
+    assert response.json()["version"] == schema.json()["info"]["version"] == _pyproject_version()

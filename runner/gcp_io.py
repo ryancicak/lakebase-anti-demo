@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import http.client
 import json
 import queue as queue_module
 import re
@@ -45,6 +46,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -76,12 +78,15 @@ SLOW_CALL_SECONDS = 2.0
 PULL_TIMEOUT_SECONDS = 120.0
 #: The least an empty pull on the pump takes: the agent's own long poll.
 PUMP_MIN_IDLE_SECONDS = 1.0
-#: Google takes a value of up to 256 KiB, and asks that guest attributes hold small amounts of
-#: data; a reply is gzip + base64 in chunks of this many characters under
-#: `anti-demo/<id>__o__<n>`, and refused rather than cut when it would need more than
-#: REPLY_MAX_CHUNKS (the Azure runner refuses an answer Run Command would cut, the same way).
-REPLY_CHUNK_CHARS = 240
-REPLY_MAX_CHUNKS = 96
+#: Same gzip + base64 chunks and 23,040-character ceiling as 96 × 240, but a preflight now
+#: normally fits in one PUT. Every chunk also costs a DELETE on the next request.
+REPLY_CHUNK_CHARS = 3840
+REPLY_MAX_CHUNKS = 6
+#: Guest attributes are throttled above three requests a second or ten a minute on one VM.
+#: A retry is another request. Let a throttle survive a full minute's window, never indefinitely.
+GUEST_PER_SECOND = 3
+GUEST_PER_MINUTE = 10
+METADATA_RETRY_SECONDS = (1, 2, 4, 8, 16, 30)
 GUEST_NAMESPACE = "anti-demo"
 REQUEST_KEY = "anti-demo-request"
 #: Compute Engine's grammar for a guest attribute's namespace and key: letters, numerals,
@@ -115,6 +120,9 @@ def flat_key(*parts: str) -> str:
 WATCHER_READY_KEY = flat_key("watcher", "ready")
 WATCHER_GCP_KEY = flat_key("watcher", "gcp")
 WATCHER_KEYS = (WATCHER_READY_KEY, WATCHER_GCP_KEY)
+# A gate returns a small verdict. Replace the same slot with "<request id>:<JSON>"
+# in one PUT; a 6432 probe must not spend seven guest calls clearing and rewriting it.
+GATE_REPLY_KEY = flat_key("gate", "reply")
 #: A reply's fields, each `flat_key(<request id>, field)`: its chunks (``o`` and the index), their
 #: count, the tail of stderr, and the status, written last, which is what the App waits for.
 REPLY_CHUNK, REPLY_COUNT, REPLY_ERROR, REPLY_STATUS = "o", "n", "err", "status"
@@ -183,6 +191,58 @@ def secret_manager_secret(project: str, name: str, credential: MetadataCredentia
 
 
 # --- The metadata server: requests in, answers out ------------------------------------------------
+
+
+class MetadataCalls:
+    """One watcher's idempotent metadata operations, never the command they deliver.
+
+    Share both guest-attribute windows across startup, cleanup and successive replies. The
+    instance-attribute long poll uses a different endpoint, but can fail in passing too.
+    """
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
+        self._clock = clock
+        self._sleep = sleep
+        self._sent: deque[float] = deque(maxlen=GUEST_PER_MINUTE)
+
+    def _pace(self) -> None:
+        now = self._clock()
+        due = now
+        if len(self._sent) >= GUEST_PER_SECOND:
+            due = max(due, self._sent[-GUEST_PER_SECOND] + 1)
+        if len(self._sent) == GUEST_PER_MINUTE:
+            due = max(due, self._sent[0] + 60)
+        if due > now:
+            self._sleep(due - now)
+        self._sent.append(self._clock())
+
+    def send[T](self, operation: Callable[..., T], /, *args: Any, guest: bool = True,
+                **kwargs: Any) -> T:
+        retries = iter(METADATA_RETRY_SECONDS)
+        remaining = sum(METADATA_RETRY_SECONDS)
+        while True:
+            if guest:
+                self._pace()
+            try:
+                return operation(*args, **kwargs)
+            except (OSError, http.client.HTTPException) as error:
+                # HTTPError is an OSError too. Bad keys, denied writes and other permanent
+                # refusals must not be treated as dropped connections.
+                delay = next(retries, None)
+                if delay is None:
+                    raise
+                if isinstance(error, urllib.error.HTTPError):
+                    if error.code not in (408, 429, 500, 502, 503, 504):
+                        raise
+                    asked = (error.headers or {}).get("Retry-After")
+                    if asked and asked.isdigit():
+                        delay = max(delay, int(asked))
+                # Retry-After can spend the backoff budget sooner, never extend it.
+                if delay > remaining:
+                    raise
+                remaining -= delay
+                self._sleep(delay)
 
 
 def instance_attribute(key: str, *, wait_for_change: bool = False, last_etag: str | None = None,
@@ -282,7 +342,8 @@ def decode_reply(chunks: list[str]) -> str:
 
 
 def publish_reply(reply_id: str, status: int, stdout: str, stderr: str, *,
-                  write: Callable[[str, str], None] = write_guest_attribute) -> None:
+                  write: Callable[[str, str], None] = write_guest_attribute,
+                  metadata: MetadataCalls | None = None) -> None:
     """One request's answer in guest attributes, every key one segment (`flat_key`): the chunks
     ``<id>__o__<i>``, their count ``<id>__n``, the tail of stderr ``<id>__err``, and last
     ``<id>__status``, which is what the App waits for.
@@ -291,22 +352,29 @@ def publish_reply(reply_id: str, status: int, stdout: str, stderr: str, *,
     a value's largest size and not whether an empty one is taken, and a refused write here would
     leave the App without its status."""
 
+    # Retry only the failed PUT, with exactly the same bytes, even when the lost answer was
+    # the status PUT's. No status can be published before all preceding writes succeeded.
+    calls = metadata or MetadataCalls()
+
+    def put(key: str, value: str) -> None:
+        calls.send(write, key, value)
+
     # A reply ID that cannot be a key part is refused before anything is written.
     status_key = flat_key(reply_id, REPLY_STATUS)
     count_key, error_key = flat_key(reply_id, REPLY_COUNT), flat_key(reply_id, REPLY_ERROR)
     try:
         chunks = encode_reply(stdout)
     except ValueError as error:
-        write(error_key, str(error)[:200])
-        write(count_key, "0")
-        write(status_key, "too_large")
+        put(error_key, str(error)[:200])
+        put(count_key, "0")
+        put(status_key, "too_large")
         return
     for index, chunk in enumerate(chunks):
-        write(flat_key(reply_id, REPLY_CHUNK, str(index)), chunk)
-    write(count_key, str(len(chunks)))
+        put(flat_key(reply_id, REPLY_CHUNK, str(index)), chunk)
+    put(count_key, str(len(chunks)))
     if stderr:
-        write(error_key, stderr[-200:])
-    write(status_key, f"done:{status}")
+        put(error_key, stderr[-200:])
+    put(status_key, f"done:{status}")
 
 
 # --- The control queue ----------------------------------------------------------------------------

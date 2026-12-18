@@ -307,7 +307,7 @@ async def test_derives_a_declared_bout_with_a_margin_from_both_lanes() -> None:
 
 
 async def test_a_failed_opponent_lane_never_becomes_a_margin() -> None:
-    """The Round 2 and Round 3 shape: our lane verified, theirs did not.
+    """Round 1: our lane verified, theirs did not.
 
     The opponent's elapsed value is a lower bound -- where the clock stood when the
     bout stopped -- so subtracting it would manufacture a verdict the orchestrator
@@ -330,6 +330,45 @@ async def test_a_failed_opponent_lane_never_becomes_a_margin() -> None:
     assert receipt.margin_ms is None
     assert receipt.remembered_result is None
     assert receipt.failure == "One or more recovered orders could not be verified."
+
+
+@pytest.mark.parametrize("round_id", [
+    RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER,
+])
+@pytest.mark.parametrize("failed", ["lakebase", "competitor"])
+async def test_only_an_explicit_stoppage_is_a_floor_and_neither_case_has_a_margin(
+    round_id, failed,
+) -> None:
+    snapshot = await verified_round_one_snapshot()
+    snapshot.round = snapshot.round.model_copy(update={"id": round_id})
+    snapshot.state = SessionState.FAILED
+    snapshot.comparison = ComparisonSnapshot(
+        kind=ComparisonKind.MEASURED, winner_lane_id="lakebase",
+        margin=MetricValue(spec_id="elapsed_ms", value=100.0, display_value="100 ms"),
+    )
+    # A stale comparison, even alongside two exact clocks, is not a declaration.
+    assert derive_receipt(snapshot, "session_failed").margin_ms is None
+    lane = snapshot.lanes[failed]
+    lane.state = LaneState.FAILED
+    lane.elapsed_ms = 900_005.0
+    lane.error = "Control plane failure"
+    receipt = derive_receipt(snapshot, "run_finished")
+    stopped = receipt.lakebase if failed == "lakebase" else receipt.opponent_lane
+    assert stopped.ms is None and not stopped.lower_bound
+    assert stopped.reason == lane.error and receipt.margin_ms is None
+    assert receipt.has_measurements  # the finished lane still stands
+
+    snapshot.state = SessionState.VERIFIED
+    snapshot.comparison = ComparisonSnapshot(
+        kind=ComparisonKind.ADJUDICATED_STOPPAGE,
+        winner_lane_id="competitor" if failed == "lakebase" else "lakebase",
+    )
+    lane.error = None
+    lane.evidence = {"censored": True, "lower_bound_ms": 900_000.0}
+    receipt = derive_receipt(snapshot, "run_finished")
+    stopped = receipt.lakebase if failed == "lakebase" else receipt.opponent_lane
+    assert stopped.ms == 900_000.0 and stopped.lower_bound
+    assert receipt.outcome == "declared" and receipt.margin_ms is None
 
 
 async def test_a_capability_gap_records_no_margin_and_no_shared_start() -> None:
@@ -381,6 +420,49 @@ async def test_a_declared_tie_records_no_margin_from_the_two_clocks() -> None:
     assert receipt.lakebase.state == receipt.opponent_lane.state == "verified"
     assert receipt.margin_ms is None
     assert receipt.remembered_result == "TIE · WITHIN MEASUREMENT RESOLUTION"
+
+
+@pytest.mark.parametrize("round_id", [
+    RoundId.WAKE_IDLE_APP, RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER,
+])
+async def test_verified_clock_rule_has_a_strict_five_millisecond_boundary(round_id) -> None:
+    snapshot = await verified_round_one_snapshot()
+    snapshot.round = snapshot.round.model_copy(update={"id": round_id})
+    snapshot.comparison = None  # older snapshots did not send the ruling
+    snapshot.lanes["lakebase"].elapsed_ms = 1_000
+    for gap in (-5, -4.99, 0, 4.99, 5):
+        snapshot.lanes["competitor"].elapsed_ms = 1_000 + gap
+        receipt = derive_receipt(snapshot, "run_finished")
+        tied = abs(gap) < 5
+        assert RunManager._remembered_result(snapshot).startswith("NECK AND NECK") == tied
+        assert receipt.comparison_kind == (ComparisonKind.TIE if tied else ComparisonKind.MEASURED)
+        assert receipt.winner_lane_id == (None if tied else "lakebase" if gap > 0 else "competitor")
+        assert receipt.margin_ms == (None if tied else 5)
+
+
+async def test_retention_requires_a_real_towel_and_its_valid_two_lane_ruling() -> None:
+    snapshot = await verified_round_one_snapshot()
+    snapshot.state = SessionState.TOWELLED
+    snapshot.lanes["lakebase"].elapsed_ms = 1_000.0
+    snapshot.lanes["competitor"].elapsed_ms = 1_001.0
+    snapshot.towel = TowelSnapshot(state=TowelState.FAILED, requested_at=snapshot.updated_at)
+    snapshot.comparison = ComparisonSnapshot(kind=ComparisonKind.TIE)
+    assert derive_receipt(snapshot, "towel_update").outcome == "stopped_short"
+
+    snapshot.towel.retains_normal_result = True
+    retained = derive_receipt(snapshot, "towel_update")
+    assert retained.outcome == "declared" and retained.comparison_kind == ComparisonKind.TIE
+    assert retained.cleanup_failure and retained.margin_ms is None
+
+    snapshot.comparison = ComparisonSnapshot(
+        kind=ComparisonKind.MEASURED, winner_lane_id="lakebase",
+    )
+    assert derive_receipt(snapshot, "towel_finished").outcome == "stopped_short"
+    snapshot.comparison.margin = MetricValue(spec_id="elapsed_ms", value=10)
+    snapshot.state = SessionState.FAILED
+    failed = derive_receipt(snapshot, "session_failed")
+    assert failed.outcome == "stopped_short"
+    assert failed.comparison_kind is failed.winner_lane_id is failed.margin_ms is None
 
 
 async def test_prefers_the_orchestrators_own_margin_over_arithmetic() -> None:
@@ -436,9 +518,7 @@ async def test_a_thrown_towel_records_its_censored_lower_bounds() -> None:
     assert receipt.margin_ms is None
 
 
-async def test_v4_bell_towel_receipt_reads_the_runtime_not_the_setup_stop() -> None:
-    """A durable V4 towel receipt must carry the bell_to_10000 evidence and its
-    reached-but-not-verified distinction, never the promoted ~6ms setup stop."""
+async def v4_bell_towel_snapshot() -> SessionSnapshot:
     from server.models import (
         RoundFiveRuntimeLaneSnapshot,
         RoundFiveRuntimeSnapshot,
@@ -501,23 +581,88 @@ async def test_v4_bell_towel_receipt_reads_the_runtime_not_the_setup_stop() -> N
         censored_lower_bounds_ms={"competitor": 23_890.0},
         public_result="Toweled · No exact verified result · No declared winner",
     )
+    return snapshot
 
+
+async def test_v4_bell_towel_receipt_reads_the_runtime_not_the_setup_stop() -> None:
+    """A durable V4 towel receipt must carry the bell_to_10000 evidence and its
+    reached-but-not-verified distinction, never the promoted ~6ms setup stop."""
+    snapshot = await v4_bell_towel_snapshot()
     receipt = derive_receipt(snapshot, "towel_finished")
 
     assert receipt.metric == "bell_to_10000_observed_ms"
-    # Lakebase reached 10,000 -> its exact bell time is evidence, but a floor
-    # (lower bound), never a verified time, and never the 6ms setup stop.
+    # Lakebase reached 10,000. That gate time is exact; the subsequent
+    # 30-second hold did not verify. Only an unreached gate has a floor.
     assert receipt.lakebase.ms == pytest.approx(14_150.0)
     assert receipt.lakebase.state != "verified"
-    assert receipt.lakebase.lower_bound is True
+    assert receipt.lakebase.lower_bound is False
+    assert receipt.lakebase.reached_10000 is True
     # Aurora never reached 10,000 -> censored lower bound.
     assert receipt.opponent_lane.ms == pytest.approx(23_890.0)
     assert receipt.opponent_lane.lower_bound is True
+    assert receipt.opponent_lane.reached_10000 is False
     assert receipt.margin_ms is None
     # The receipt round-trips through its own schema unchanged.
     from server.receipts import BoutReceipt
 
     assert BoutReceipt.model_validate(receipt.model_dump(mode="json")) == receipt
+
+
+@pytest.mark.parametrize("case", [
+    "interrupted", "failed", "missing", "wrong_session", "wrong_opponent", "wrong_lane",
+    "different_time", "invalid", "missing_observation",
+])
+async def test_both_readers_repair_only_matching_v4_observations_without_writing(
+    tmp_path: Path, case: str,
+) -> None:
+    snapshot = await v4_bell_towel_snapshot()
+    clock = snapshot.round5_runtime.lanes["lakebase"]
+    if case == "failed":
+        snapshot.state = SessionState.FAILED
+        snapshot.towel = None
+        snapshot.round5_runtime.state = "failed"
+        clock.phase = "failed"
+        snapshot.lanes["lakebase"].state = LaneState.FAILED
+    else:
+        snapshot.towel.state = TowelState.READY
+    legacy = derive_receipt(snapshot, "run_finished" if case == "failed" else "cleanup_update")
+    legacy.lakebase.lower_bound = True
+    legacy.lakebase.reached_10000 = legacy.opponent_lane.reached_10000 = None
+    if case == "missing":
+        snapshot.round5_runtime = None
+    elif case == "wrong_session":
+        snapshot.id = "other-session"
+    elif case == "wrong_opponent":
+        snapshot.competitor.id = CompetitorId.RDS_POSTGRES
+    elif case == "wrong_lane":
+        clock.id = "competitor"
+    elif case == "different_time":
+        clock.bell_to_10000_observed_ms = clock.elapsed_at_snapshot_ms = 14_151
+    elif case == "invalid":
+        clock.held_clients = clock.peak_held_clients = 999
+    elif case == "missing_observation":
+        clock.bell_to_10000_observed_ms = None
+
+    target = write_receipt(legacy, snapshot, tmp_path)
+    before = target.read_bytes()
+    cursor = FakeCoordinationCursor()
+    store = durable_store(cursor)
+    await store.append(legacy, snapshot)
+    original_rows = cursor.rows.copy()
+
+    [on_disk] = load_receipts(root=tmp_path)
+    assert await store.load() == [on_disk]
+    matched = case in {"interrupted", "failed"}
+    assert on_disk.lakebase.lower_bound is not matched
+    assert on_disk.lakebase.reached_10000 is (True if matched else None)
+    assert on_disk.lakebase.ms == 14_150
+    assert on_disk.lakebase.state == ("failed" if case == "failed" else "incomplete")
+    if case == "interrupted":
+        assert on_disk.opponent_lane.lower_bound and on_disk.opponent_lane.reached_10000 is False
+    assert on_disk.outcome == "stopped_short" and on_disk.margin_ms is None
+    assert on_disk.sealed_at == legacy.sealed_at
+    assert target.read_bytes() == before
+    assert cursor.rows == original_rows
 
 
 async def test_stopped_short_bout_with_both_lanes_verified_records_no_margin() -> None:

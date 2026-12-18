@@ -9,7 +9,13 @@ import type {
 } from './api/types'
 import { personaPortraits } from './assets'
 import { byCompetitor, competitorCloud, scalesToZero, type CompetitorCloud } from './competitor-kind'
-import { ROUND_FIVE_BELL_PROTOCOL, ROUND_FIVE_DISPLAY_TITLE, ROUND_FIVE_MAX_RETRIES } from './round5'
+import {
+  ROUND_FIVE_ALLOYDB_GATE,
+  ROUND_FIVE_ALLOYDB_START,
+  ROUND_FIVE_BELL_PROTOCOL,
+  ROUND_FIVE_DISPLAY_TITLE,
+  ROUND_FIVE_MAX_RETRIES,
+} from './round5'
 
 export interface LocalRecommendation {
   round_id: RoundId
@@ -148,10 +154,10 @@ const connectionSpikeRound: RoundDefinition = {
   ],
   comparison_kind: 'measured',
   non_claims: [
-    'Lakebase dispatches its first retained pooled client at the bell. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock, because its compute suspends a minute after its last query. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.',
+    'Lakebase dispatches its runner at the bell. If the bell comes 30 seconds or more after the fight card was prepared, its runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock, because its compute suspends a minute after its last query. Native login, ordinary roles, capacity, credentials, and endpoint bindings are prepared automatically backstage.',
     'The selected AWS path performs 3 journaled timed mutations: CreateDBProxy first, exact target-group configuration, and exact target registration. Least-privilege Proxy network fixtures stand warm but the Proxy does not.',
     'The IAM service role, runner permission, and dedicated proxy credential secret or secrets are sealed install-time prerequisites outside the setup clock. RDS Proxy is the AWS managed pooling option selected for this reference path, not a universal Aurora or RDS requirement. Direct connections, an existing RDS Proxy, PgBouncer, and application pooling were not compared.',
-    `Each independent lane opens exactly 10,000 authenticated retained clients, holds them for 30 seconds, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 sampled queries must succeed with no sample retries. 9,999 fails. Each lane owns a distinct physical c7i.2xlarge runner.`,
+    `Each independent lane opens exactly 10,000 authenticated retained clients in waves, holds them for 30 seconds, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 sampled queries during the hold must succeed with no sample retries. 9,999 fails. Each lane owns a distinct physical c7i.2xlarge runner.`,
     'Multiplexing is read during the hold by a second database role on its own direct connection, never inferred from the client count. Connect latency p50, p95 and p99 are nearest-rank over raw, unrounded per-client measurements. Runner-local ramp time is supporting evidence; the large comparison clock is always server-observed bell to exact 10,000 held.',
     'Lakebase’s built-in PgBouncer product limit is up to 10,000 client connections, not PostgreSQL backend sessions or simultaneous transactions. The bout holds exactly that many per lane and proves multiplexing while they are held. Direct AWS connections, an existing Proxy, sustained throughput, and storm resilience remain outside this comparison.',
     'This is one live proof session, not a benchmark.',
@@ -325,9 +331,9 @@ export function stopCondition(
         aurora: aws,
         rds: aws,
         azure: 'Lakebase verifies its included pool; the Azure path must first switch on its built-in PgBouncer and raise its client limit in 2 timed server-parameter changes.',
-        alloydb: 'Lakebase verifies its included pool; the AlloyDB path must first switch on its managed connection pool and raise its client limit, which is most of its clock.',
+        alloydb: `${ROUND_FIVE_ALLOYDB_START} At the bell the AlloyDB path must first switch on its managed connection pool and raise its client limit. ${ROUND_FIVE_ALLOYDB_GATE}`,
       })
-      return `${setup} Each lane then holds exactly 10,000 authenticated client connections from a shared start, keeps them for a 30-second hold, and may spend up to ${ROUND_FIVE_MAX_RETRIES} retried logins during establishment. All 64 verification samples must succeed with no sample retries. 9,999 fails.`
+      return `${setup} Each clock runs from the bell until the server observes exactly 10,000 authenticated client connections held at once. Workers launch clients in waves, with up to ${ROUND_FIVE_MAX_RETRIES} retried logins per lane. During the 30-second hold, all 64 sampled queries must succeed with no sample retries. 9,999 fails.`
     }
     const aws = 'Lakebase verifies its included pool; the selected AWS managed pooling path provisions a new RDS Proxy.'
     const setup = competitor === undefined ? aws : byCompetitor(competitor, {

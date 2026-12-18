@@ -103,6 +103,7 @@ from .models import (
     TowelState,
     aws_lane,
     competitor_cloud,
+    round_six_checkouts_verified,
 )
 from .posted_usage import PostedDatabricksUsage
 from .pricing import build_cost_receipt, update_terminal_cost_receipt
@@ -128,6 +129,7 @@ from .round4_race import (
     Round4RaceEngine,
     Round4RaceError,
     Round4RaceResult,
+    Round4Readings,
     Verdict,
 )
 from .round5_cleanup_owed import (
@@ -149,11 +151,13 @@ from .round5_warm import (
 )
 from .round6_race import LANE_TIMEOUT_SECONDS as ROUND6_LANE_TIMEOUT_SECONDS
 from .round6_race import (
+    Guardrail,
     Round6Arm,
     Round6Phase,
     Round6RaceEngine,
     Round6RaceError,
     Round6RaceResult,
+    Round6Readings,
     new_bout_orders,
 )
 from .round_availability import (
@@ -999,6 +1003,36 @@ def _floor_evidence(floor_ms: float) -> dict[str, Any]:
     }
 
 
+def _record_lane_timeout(lane: LaneSnapshot, elapsed_ms: float) -> None:
+    """Freeze a Round 2/3 lane at its own deadline, independently of its sibling."""
+    lane.status = "Still running at its bound from the bell · stopped there"
+    lane.error = None
+    lane.evidence = _floor_evidence(elapsed_ms)
+
+
+def _timed_lane_update(
+    snapshot: SessionSnapshot,
+    lane: LaneSnapshot,
+    progress: SafeChangeProgress | RecoveryProgress,
+) -> dict[str, object]:
+    # A towel can win the lock before the aggregate run result arrives. Keep
+    # the same evidence on the frozen lane and in the public stream in that gap.
+    payload: dict[str, object] = {}
+    if progress.timed_out and progress.elapsed_ms is not None:
+        _record_lane_timeout(lane, progress.elapsed_ms)
+        payload["session"] = snapshot.model_dump(mode="json")
+    return {
+        **payload,
+        "lane_id": progress.lane_id,
+        "state": lane.state,
+        "attempts": 1,
+        "elapsed_ms": progress.elapsed_ms,
+        "status": lane.status,
+        "error": lane.error,
+        "activity": lane.activity.model_dump(mode="json") if lane.activity else None,
+    }
+
+
 def _adjudicate_bound(
     snapshot: SessionSnapshot,
     winner: str,
@@ -1006,16 +1040,9 @@ def _adjudicate_bound(
     *,
     finished_task: str,
 ) -> None:
-    """Put a Round 2 or 3 bout decided at a lane's bound on the card.
-
-    The stopped lane keeps the time it ran as its floor.
-    """
+    """Declare a winner only after both lane outcomes are known."""
 
     lane = snapshot.lanes[stopped]
-    floor_ms = lane.elapsed_ms or 0.0
-    lane.status = "Still running at its bound from the bell · stopped there"
-    lane.error = None
-    lane.evidence = _floor_evidence(floor_ms)
     display = lane.evidence["display_value"]
     snapshot.comparison = ComparisonSnapshot(
         kind=ComparisonKind.ADJUDICATED_STOPPAGE,
@@ -1479,6 +1506,10 @@ class SessionRecord:
     round5_terminal_published: bool = False
     towel_generation: int = 0
     towel_stop_event: asyncio.Event | None = None
+    # Latch the entire engine answer before terminal handoff, including a
+    # refusal. Its ruling stays private until the finish or towel wins the fence.
+    race_towel_result: Round4RaceResult | Round6RaceResult | None = None
+    race_towel_failure: str | None = None
     armed_at_monotonic: float | None = None
     armed_expiry_task: asyncio.Task[None] | None = None
     lease_heartbeat_task: asyncio.Task[None] | None = None
@@ -3360,9 +3391,15 @@ class RunManager:
         """
 
         snapshot = record.snapshot.model_copy(deep=True)
+        if snapshot.state == SessionState.RUNNING and snapshot.round.id in {
+            RoundId.PUT_MODEL_SCORE_IN_APP, RoundId.ANALYZE_LIVE_ORDERS,
+        }:
+            self._project_race_evidence(record, snapshot)
+            snapshot.comparison = None
+            snapshot.failure = None
         active_lane_ids = [
             lane_id
-            for lane_id, lane in record.snapshot.lanes.items()
+            for lane_id, lane in snapshot.lanes.items()
             if lane.state in {LaneState.CONNECTING, LaneState.VERIFYING}
         ]
         started_ns = record.run_started_monotonic_ns
@@ -4087,6 +4124,8 @@ class RunManager:
             record.live_orders_guardrail_order = None
             record.run_started_monotonic_ns = None
             record.towel_stop_event = None
+            record.race_towel_result = None
+            record.race_towel_failure = None
             if is_connection_spike:
                 try:
                     await self._verify_round5_start_state(record)
@@ -4636,10 +4675,9 @@ class RunManager:
                 # The precommit AND bell acceptance share one compensation scope: a
                 # failure of either (refused precommit, or a bell CAS that loses the
                 # claim/broker epoch) rings nothing and hands the claim to the
-                # coordinator's durable CLEANING below.  This is safe because
-                # Lakebase is only actually released later, by ``bind_bell`` ->
-                # ``allow_release``, which runs OUTSIDE this block after the durable
-                # commit: on every path handled here, no lane has launched.  A bell
+                # coordinator's durable CLEANING below. The last step, bind_bell,
+                # checks the local wake again after the commit, immediately before
+                # allowing RELEASE. On a refusal neither lane has launched. A bell
                 # refused after its precommit leaves a CREATE_INTENT under a NULL
                 # bell, which the no-bell cleanup reconstructs from the journal.
                 # Idempotent for a duplicate /run.
@@ -4707,6 +4745,20 @@ class RunManager:
                         )
                         bell_stage = "after_commit"
                         self._round5_warm_coordinator.require_dispatchable(claim)
+                    # Record the committed bell before binding it. A wake lost during
+                    # the transaction must trigger post-bell cleanup without a RELEASE.
+                    record.round5_bell_context = context
+                    running_slot = getattr(self._round5_warm_coordinator, "last_slot", None)
+                    if (
+                        running_slot is not None
+                        and getattr(running_slot, "claim", None) is not None
+                        and running_slot.claim.claim_id == claim.claim_id
+                        and getattr(running_slot, "bell_id", None) is not None
+                    ):
+                        record.round5_warm_slot = running_slot
+                    bind_bell = getattr(record.connection_spike_engine, "bind_bell", None)
+                    if callable(bind_bell):
+                        bind_bell(context)
                 except Exception as exc:
                     if isinstance(exc, WarmBellMarginError):
                         logger.warning(
@@ -4808,31 +4860,6 @@ class RunManager:
                     raise InvalidStateError(
                         "Round 5 bell could not start; nothing was launched."
                     ) from exc
-                # The accept_bell transaction has COMMITTED, so record the
-                # durable post-bell truth (bell context + authoritative RUNNING slot)
-                # BEFORE bind_bell. If bind_bell -- or any later step -- raises, a
-                # subsequent cleanup still classifies as post-bell and runs the
-                # mandatory post-setup teardown instead of misreading a stale CLAIMED
-                # slot as pre-bell. (Cleanup also has a durable-store fallback, see
-                # _refresh_round5_slot_from_durable.)
-                record.round5_bell_context = context
-                running_slot = getattr(
-                    self._round5_warm_coordinator, "last_slot", None
-                )
-                if (
-                    running_slot is not None
-                    and getattr(running_slot, "claim", None) is not None
-                    and running_slot.claim.claim_id == claim.claim_id
-                    and getattr(running_slot, "bell_id", None) is not None
-                ):
-                    record.round5_warm_slot = running_slot
-                bind_bell = getattr(
-                    record.connection_spike_engine,
-                    "bind_bell",
-                    None,
-                )
-                if callable(bind_bell):
-                    bind_bell(context)
                 record.snapshot.state = SessionState.RUNNING
                 record.snapshot.run_started_at = context.bell_at_utc
                 record.run_started_monotonic_ns = context.t0_monotonic_ns
@@ -4898,6 +4925,11 @@ class RunManager:
                 order, guardrail = new_bout_orders(record.live_orders_engine.baseline)
                 record.live_orders_pending_order = order
                 record.live_orders_guardrail_order = guardrail
+            if is_model_score or is_live_orders:
+                # PREPARE proved the baseline. It is never evidence for the bout's row.
+                for lane in record.snapshot.lanes.values():
+                    if lane.state != LaneState.NOT_SUPPORTED:
+                        lane.evidence = {}
             operation = (
                 self._run_safe_change(record)
                 if is_safe_change
@@ -5030,6 +5062,49 @@ class RunManager:
             self._schedule_connection_spike_cleanup_convergence(record)
             return snapshot
 
+    @staticmethod
+    def _project_race_evidence(record: SessionRecord, snapshot: SessionSnapshot) -> None:
+        """Copy this arm's authoritative votes, not the best-effort progress queue.
+
+        The pollers and this reader share an event loop. Do not yield between
+        reading the votes, guardrails and ruling and projecting the whole set.
+        """
+        # A progress callback alone is never authority for a stoppage.
+        snapshot.comparison = ComparisonSnapshot(
+            kind=ComparisonKind.NOT_COMPARABLE, detail="No matching race evidence at cutoff.",
+        )
+        if snapshot.round.id == RoundId.PUT_MODEL_SCORE_IN_APP:
+            arm = record.model_score_arm
+            proof = record.race_towel_result or getattr(record.model_score_engine, "readings", None)
+            if (
+                isinstance(proof, Round4Readings | Round4RaceResult)
+                and arm is not None and proof.arm_id == arm.arm_id
+                and proof.update == record.model_score_pending_update
+            ):
+                RunManager._apply_model_score_result(snapshot, proof)
+        elif snapshot.round.id == RoundId.ANALYZE_LIVE_ORDERS:
+            arm = record.live_orders_arm
+            proof = record.race_towel_result or getattr(record.live_orders_engine, "readings", None)
+            if (
+                isinstance(proof, Round6Readings | Round6RaceResult)
+                and arm is not None and proof.arm_id == arm.arm_id
+                and proof.order == record.live_orders_pending_order
+                and proof.guardrail_order == record.live_orders_guardrail_order
+            ):
+                RunManager._apply_live_orders_result(snapshot, proof)
+                if isinstance(proof, Round6Readings) and proof.failed_guardrails:
+                    snapshot.failure = "Round 6's separate checkout failed."
+        if record.race_towel_failure:
+            snapshot.failure = record.race_towel_failure
+            snapshot.comparison = ComparisonSnapshot(
+                kind=ComparisonKind.NOT_COMPARABLE, detail=record.race_towel_failure,
+            )
+        elif (
+            record.race_towel_result is not None and snapshot.comparison is not None
+            and snapshot.comparison.kind == ComparisonKind.NOT_COMPARABLE
+        ):
+            snapshot.failure = snapshot.comparison.detail
+
     async def start_towel(
         self,
         session_id: str,
@@ -5159,6 +5234,15 @@ class RunManager:
                 else:
                     raise InvalidStateError("The live bout clock has not started")
 
+            # A poll or checkout can finish while the lease transition waits.
+            # Freeze the facts here, but publish none of them on a refused stop.
+            race = None
+            if record.snapshot.round.id in {
+                RoundId.PUT_MODEL_SCORE_IN_APP, RoundId.ANALYZE_LIVE_ORDERS,
+            }:
+                race = record.snapshot.model_copy(deep=True)
+                self._project_race_evidence(record, race)
+
             # Fence every callback before changing durable lease phase. Any callback
             # already waiting on this lock will observe the new generation and no-op.
             record.towel_generation += 1
@@ -5223,42 +5307,12 @@ class RunManager:
                         elapsed_at_cutoff_ms=round_five_elapsed_at_cutoff_ms,
                     )
             else:
-                normal_comparison = record.snapshot.comparison
-                if normal_comparison is None and all(
-                    lane.state == LaneState.VERIFIED
-                    for lane in record.snapshot.lanes.values()
-                ):
-                    left = record.snapshot.lanes["lakebase"].elapsed_ms
-                    right = record.snapshot.lanes["competitor"].elapsed_ms
-                    if left is not None and right is not None:
-                        delta = abs(left - right)
-                        if delta < 5:
-                            normal_comparison = ComparisonSnapshot(kind=ComparisonKind.TIE)
-                        else:
-                            metric_id = (
-                                record.snapshot.metric_specs[0].id
-                                if record.snapshot.metric_specs
-                                else "elapsed_ms"
-                            )
-                            normal_comparison = ComparisonSnapshot(
-                                kind=ComparisonKind.MEASURED,
-                                winner_lane_id=(
-                                    "lakebase" if left < right else "competitor"
-                                ),
-                                margin=MetricValue(
-                                    spec_id=metric_id,
-                                    value=delta,
-                                    display_value=f"{delta:.2f} ms",
-                                ),
-                                detail=(
-                                    "Both exact lane proofs verified before the towel cutoff."
-                                ),
-                            )
+                frozen = race or record.snapshot
                 adjudication = adjudicate_towel(
-                    round_id=record.snapshot.round.id,
-                    lanes=record.snapshot.lanes,
+                    round_id=frozen.round.id,
+                    lanes=frozen.lanes,
                     cutoff_ms=cutoff_ms,
-                    normal_comparison=normal_comparison,
+                    normal_comparison=frozen.comparison or frozen.elapsed_comparison(),
                     competitor=record.snapshot.competitor.id,
                 )
             requested_at = datetime.now(UTC)
@@ -5288,17 +5342,18 @@ class RunManager:
                 if adjudication.lanes["lakebase"].state == LaneState.VERIFIED
                 else None
             )
+            active = [
+                lane_id for lane_id in adjudication.censored_lower_bounds_ms
+                if adjudication.lanes[lane_id].state == LaneState.TOWELLED
+            ]
             requested_towel = TowelSnapshot(
                 state=TowelState.STOPPING,
                 requested_at=requested_at,
                 cutoff_ms=adjudication.cutoff_ms,
                 censored_lower_bounds_ms=adjudication.censored_lower_bounds_ms,
+                retains_normal_result=adjudication.retains_normal_result,
                 public_result=adjudication.public_result,
-                active_lane=(
-                    next(iter(adjudication.censored_lower_bounds_ms))
-                    if len(adjudication.censored_lower_bounds_ms) == 1
-                    else None
-                ),
+                active_lane=active[0] if len(active) == 1 else None,
                 lower_bound_ms=adjudication.cutoff_ms,
                 lakebase_verified_ms=lakebase_verified_ms,
                 restore_started=restore_started,
@@ -5311,7 +5366,9 @@ class RunManager:
                 else adjudication.comparison
             )
             record.snapshot.state = SessionState.TOWELLED
-            record.snapshot.failure = None
+            record.snapshot.failure = race.failure if race else None
+            if race is not None:
+                record.snapshot.metrics = race.metrics
             record.snapshot.remembered_result = adjudication.public_result
             if is_round_five and record.snapshot.round5_runtime is not None:
                 record.snapshot.metrics = []
@@ -6550,18 +6607,6 @@ class RunManager:
             )
             if callable(setter) and claim is not None:
                 setter(claim.claim_id, expires_at)
-            # Hand the claimed engine (now holding the ARM-staged resident
-            # bindings) to the coordinator/provider so the provider -- the sole
-            # cleanup janitor -- can cancel those residents itself. The manager does
-            # no external cleanup mutation of its own when a coordinator is present.
-            adopt = (
-                getattr(coordinator, "adopt_claimed_engine", None)
-                if coordinator is not None
-                else None
-            )
-            engine = record.connection_spike_engine
-            if callable(adopt) and claim is not None and engine is not None:
-                adopt(claim.claim_id, engine)
         # The one success exit, and the last line of it deliberately. An arm that
         # got here made the round's calls and Databricks did not refuse them,
         # which is the only evidence more recent and more authoritative than a
@@ -6604,6 +6649,8 @@ class RunManager:
                 or record.armed_release_pending
             ):
                 return False
+            if record.snapshot.round.id == RoundId.SURVIVE_CONNECTION_SPIKE:
+                self._check_round5_arm(record, armed_expires_at)
             # Scheduling and publication are serialized with no-bell cancellation.
             # Thus cancellation either suppresses both, or follows an already
             # visible armed event; it can never be followed by stale arm output.
@@ -8592,8 +8639,15 @@ class RunManager:
         record: SessionRecord,
         armed_at_monotonic: float,
     ) -> None:
+        wait = self._armed_ttl
+        if (
+            record.snapshot.round.id == RoundId.SURVIVE_CONNECTION_SPIKE
+            and record.snapshot.competitor.id == CompetitorId.ALLOYDB_POSTGRES
+            and record.snapshot.armed_expires_at is not None
+        ):
+            wait = min(wait, (record.snapshot.armed_expires_at - datetime.now(UTC)).total_seconds())
         try:
-            await asyncio.sleep(self._armed_ttl)
+            await asyncio.sleep(wait)
         except asyncio.CancelledError:
             return
         await self._abandon_armed_bout(record, armed_at_monotonic)
@@ -9541,6 +9595,20 @@ class RunManager:
         await self._release_bout(record)
         return True
 
+    @staticmethod
+    def _check_round5_arm(record: SessionRecord, expires_at: datetime) -> None:
+        """Recheck GCP's local hold and cutoff on both sides of the lease transitions."""
+
+        if record.snapshot.competitor.id != CompetitorId.ALLOYDB_POSTGRES:
+            return
+        if expires_at <= datetime.now(UTC):
+            raise InvalidStateError("Round 5 launch window expired; prepare the bout again")
+        check = getattr(record.connection_spike_engine, "require_arm_hold", None)
+        if callable(check):
+            if record.round5_lease is None:
+                raise InvalidStateError("The Round 5 artifact lease is unavailable")
+            check(record.snapshot.id, record.round5_lease.fencing_token)
+
     async def _arm_connection_spike(
         self,
         record: SessionRecord,
@@ -9550,6 +9618,8 @@ class RunManager:
         factory = self._connection_spike_factory
         capsule = record.round5_launch_capsule
         warm_slot = record.round5_warm_slot
+        claim = warm_slot.claim if warm_slot is not None else None
+        coordinator = self._round5_warm_coordinator
         if factory is None and capsule is None:
             await self._fail(record, "Round 5 live adapter is not configured.")
             return
@@ -9563,6 +9633,12 @@ class RunManager:
                 assert factory is not None
                 engine = factory(record.snapshot.competitor.id)
             record.connection_spike_engine = engine
+            # The owner can cancel as soon as ARMED is visible, even while the
+            # lease transitions are pending. Give the janitor this exact engine
+            # before it stages anything, not after both transitions return.
+            adopt = getattr(coordinator, "adopt_claimed_engine", None)
+            if claim is not None and callable(adopt):
+                adopt(claim.claim_id, engine)
             has_timed_setup = self._round_five_has_timed_setup(engine)
             # The only line Round 5's arm gives, so the arming screen names what it is waiting on.
             await record.event_log.publish(
@@ -9595,7 +9671,6 @@ class RunManager:
                         raise InvalidStateError(
                             "Round 5 automatic warm context is unavailable"
                         )
-                    claim = warm_slot.claim
                     bind_claim = getattr(engine, "bind_claim", None)
                     if claim is None or bind_claim is None:
                         raise InvalidStateError(
@@ -9624,10 +9699,19 @@ class RunManager:
             loop = asyncio.get_running_loop()
             async with record.lock:
                 armed_at = datetime.now(UTC)
+                expires_at = armed_at + timedelta(seconds=self._armed_ttl)
+                if (
+                    isinstance(capsule, Round5LaunchCapsule)
+                    and record.snapshot.competitor.id == CompetitorId.ALLOYDB_POSTGRES
+                ):
+                    # A claim during a slow refresh owns the old control context.
+                    # Rotating dispatch sessions cannot extend that context's life.
+                    expires_at = min(expires_at, capsule.bell_deadline())
+                self._check_round5_arm(record, expires_at)
                 record.connection_spike_arm = arm
                 record.snapshot.state = SessionState.ARMED
                 record.snapshot.armed_at = armed_at
-                record.snapshot.armed_expires_at = armed_at + timedelta(seconds=self._armed_ttl)
+                record.snapshot.armed_expires_at = expires_at
                 record.snapshot.updated_at = armed_at
                 record.armed_at_monotonic = loop.time()
                 record.snapshot.fairness = FairnessSnapshot(
@@ -9665,6 +9749,11 @@ class RunManager:
                     "session": snapshot.model_dump(mode="json"),
                 },
             )
+        except asyncio.CancelledError:
+            release = getattr(record.connection_spike_engine, "release_unrung_hold", None)
+            if callable(release):
+                await release()
+            raise
         except Exception as exc:
             if await self._arm_attempt_was_cancelled(record, arm_bout_id):
                 return
@@ -9674,24 +9763,8 @@ class RunManager:
                 exc,
                 round_number=5,
             )
-            coordinator = self._round5_warm_coordinator
-            warm_slot = record.round5_warm_slot
-            claim = warm_slot.claim if warm_slot is not None else None
-            engine = record.connection_spike_engine
             if coordinator is not None and claim is not None:
-                # Arm failed AFTER prepare staged the Lakebase resident but before
-                # (or during) _mark_bout_armed. The manager's coordinator-path
-                # cleanup is a no-op that must NOT be treated as external cleanup
-                # proof: doing so would release the leases and re-warm over the
-                # orphaned staged resident (warm_baseline_unexpected). Instead adopt
-                # the EXACT engine holding the staged resident (so the provider --
-                # the sole janitor -- cancels that resident), then drive durable
-                # CLEANING + convergence through the failure handoff. Leases are
-                # retained until convergence proves cleanup; nothing is released
-                # from the no-op here.
-                adopt = getattr(coordinator, "adopt_claimed_engine", None)
-                if callable(adopt) and engine is not None:
-                    adopt(claim.claim_id, engine)
+                # Only the coordinator can prove the adopted residents settled.
                 await self._finish_connection_spike_failure(
                     record,
                     message,
@@ -10533,12 +10606,15 @@ class RunManager:
         except asyncio.CancelledError:
             raise
         except (LiveOrdersError, Round6RaceError) as exc:
-            await self._finish_live_orders_failure(record, str(exc))
+            record.race_towel_failure = str(exc)
+            await self._finish_live_orders_failure(record, record.race_towel_failure)
             return
         except Exception as exc:
             self._log_bout_refusal(record, exc, round_number=6)
-            await self._finish_live_orders_failure(record, "Round 6 failed unexpectedly.")
+            record.race_towel_failure = "Round 6 failed unexpectedly."
+            await self._finish_live_orders_failure(record, record.race_towel_failure)
             return
+        record.race_towel_result = result
         await self._finish_live_orders(record, result)
 
     async def _apply_live_orders_progress(
@@ -10565,7 +10641,10 @@ class RunManager:
             lane.state = phase_states.get(phase, lane.state)
             lane.status = status
             lane.activity = LaneActivity(phase=phase)
-            if elapsed_ms is not None:
+            if phase == Round6Phase.FAILED:
+                lane.elapsed_ms = None
+                lane.error = status
+            elif elapsed_ms is not None:
                 lane.elapsed_ms = (
                     elapsed_ms
                     if phase == Round6Phase.VERIFIED
@@ -10577,6 +10656,10 @@ class RunManager:
             activity = lane.activity.model_dump(mode="json")
             state = lane.state
             elapsed = lane.elapsed_ms
+            terminal = (
+                self._public_snapshot_locked(record).model_dump(mode="json")
+                if phase in {Round6Phase.VERIFIED, Round6Phase.FAILED} else None
+            )
         await record.event_log.publish(
             "lane_update",
             {
@@ -10585,6 +10668,7 @@ class RunManager:
                 "elapsed_ms": elapsed,
                 "status": status,
                 "activity": activity,
+                **({"session": terminal} if terminal is not None else {}),
             },
         )
 
@@ -10640,7 +10724,9 @@ class RunManager:
         )
 
     @staticmethod
-    def _apply_live_orders_result(snapshot: SessionSnapshot, result: Round6RaceResult) -> bool:
+    def _apply_live_orders_result(
+        snapshot: SessionSnapshot, result: Round6RaceResult | Round6Readings,
+    ) -> bool:
         """Put a bout's lanes, metrics and verdict on the card. True when it measured something.
 
         The verdict is the engine's, from the lanes' own reads (``round4_race.resolve``);
@@ -10649,31 +10735,59 @@ class RunManager:
 
         order = result.order
         metrics: list[MetricValue] = []
-        for lane_id, outcome in result.outcomes.items():
-            lane = snapshot.lanes[lane_id]
+        participating = set()
+        for lane_id, lane in snapshot.lanes.items():
+            if lane.state == LaneState.NOT_SUPPORTED:
+                continue
+            participating.add(lane_id)
+            outcome = result.outcomes.get(lane_id)
             guardrail = result.guardrails.get(lane_id)
+            if not isinstance(guardrail, Guardrail):
+                guardrail = None
             lane.evidence = {
+                **(dict(outcome.evidence) if outcome else {}),
                 "order_id": order.order_id,
                 "total_cents": order.total_cents,
                 "total_display": f"${order.total_cents / 100:.2f}",
                 "proof_nonce": order.proof_nonce,
                 "commit_ack_ms": result.commit_ack_ms.get(lane_id),
                 "commit_skew_ms": result.commit_skew_ms,
-                "checkout_guardrail_order_id": result.guardrail_order.order_id,
+                "checkout_guardrail_order_id": (
+                    result.guardrail_order.order_id if guardrail else None
+                ),
                 "checkout_guardrail_commit_ms": guardrail.commit_ms if guardrail else None,
                 "checkout_guardrail_read_ms": guardrail.read_ms if guardrail else None,
-                "reads": outcome.reads,
-                "max_read_gap_ms": outcome.max_read_gap_ms,
-                "last_negative_ms": outcome.last_negative_ms,
                 "bell_at": result.rung_at,
                 "protocol": result.protocol,
-                **dict(outcome.evidence),
             }
+            if guardrail is not None:
+                metrics.append(
+                    MetricValue(
+                        spec_id="checkout_verified",
+                        lane_id=lane_id,
+                        value=True,
+                        display_value="SEPARATE CHECKOUT COMMITTED ✓",
+                    )
+                )
+            elif isinstance(result, Round6Readings) and lane_id in result.failed_guardrails:
+                lane.evidence["checkout_guardrail_failed"] = True
+                metrics.append(
+                    MetricValue(spec_id="checkout_verified", lane_id=lane_id, value=False)
+                )
+            if outcome is None:
+                continue
+            lane.evidence.update(
+                reads=outcome.reads,
+                max_read_gap_ms=outcome.max_read_gap_ms,
+                last_negative_ms=outcome.last_negative_ms,
+            )
             lane.attempts = outcome.reads
             if outcome.verified and outcome.elapsed_ms is not None:
                 lane.state = LaneState.VERIFIED
                 lane.elapsed_ms = outcome.elapsed_ms
-                lane.status = "The exact order is in the lakehouse · separate checkout committed"
+                lane.status = "The exact order is in the lakehouse"
+                if guardrail is not None:
+                    lane.status += " · separate checkout committed"
                 lane.error = None
                 lane.verified_at = lane.verified_at or datetime.now(UTC)
                 lane.activity = LaneActivity(phase=Round6Phase.VERIFIED)
@@ -10707,15 +10821,6 @@ class RunManager:
                     display_value="Verified" if outcome.verified else "Not verified",
                 )
             )
-            if guardrail is not None:
-                metrics.append(
-                    MetricValue(
-                        spec_id="checkout_verified",
-                        lane_id=lane_id,
-                        value=True,
-                        display_value="SEPARATE CHECKOUT COMMITTED ✓",
-                    )
-                )
         if result.commit_skew_ms is not None:
             metrics.append(
                 MetricValue(
@@ -10725,6 +10830,22 @@ class RunManager:
                 )
             )
         snapshot.metrics = metrics
+        if set(result.commit_ack_ms) != participating or not round_six_checkouts_verified(
+            snapshot.lanes
+        ):
+            snapshot.comparison = ComparisonSnapshot(
+                kind=ComparisonKind.NOT_COMPARABLE,
+                detail="Round 6's checkouts did not verify on every participating source.",
+            )
+            return False
+        if isinstance(result, Round6Readings):
+            snapshot.comparison = None  # Independent votes, not a race ruling.
+            return False
+        if set(result.outcomes) != participating:
+            snapshot.comparison = ComparisonSnapshot(
+                kind=ComparisonKind.NOT_COMPARABLE, detail="Missing final history vote.",
+            )
+            return False
         snapshot.comparison, measured = _round_six_comparison(
             result,
             snapshot.lanes[COMPETITOR_LANE].name,
@@ -10748,10 +10869,12 @@ class RunManager:
         async with record.lock:
             if record.snapshot.towel is not None:
                 return
+            self._project_race_evidence(record, record.snapshot)
             for lane in record.snapshot.lanes.values():
-                if lane.state in {LaneState.NOT_SUPPORTED, LaneState.VERIFIED}:
+                if lane.state in {LaneState.NOT_SUPPORTED, LaneState.VERIFIED, LaneState.FAILED}:
                     continue
                 lane.state = LaneState.FAILED
+                lane.elapsed_ms = None
                 lane.error = message
                 lane.status = "Round 6 could not be verified"
                 lane.activity = LaneActivity(phase=Round6Phase.FAILED)
@@ -10761,7 +10884,6 @@ class RunManager:
             # errors that carry the real reason and have no log of their own.
             self._log_lane_refusals(record, round_number=6)
             record.snapshot.remembered_result = None
-            record.snapshot.metrics = []
             record.snapshot.comparison = None
             record.snapshot.updated_at = datetime.now(UTC)
             record.armed_at_monotonic = None
@@ -11763,7 +11885,20 @@ class RunManager:
             lane.activity = LaneActivity(phase="failed")
         self._advance_round5_revision_locked(record)
         try:
-            await self._transition_bout_to_cleanup(record, record.snapshot.state)
+            # An interrupted GCP wake can fail on either side of the armed
+            # transition. Fence cleanup from the exact unrung lease it held.
+            lease = record.lease
+            if (
+                record.snapshot.competitor.id == CompetitorId.ALLOYDB_POSTGRES
+                and self._round5_prebell_cleanup_required(record)
+                and lease is not None
+                and lease.phase in {"checking", "armed"}
+            ):
+                await self._transition_bout_to_cleanup(
+                    record, record.snapshot.state, expected_phase=lease.phase, expected_lease=lease
+                )
+            else:
+                await self._transition_bout_to_cleanup(record, record.snapshot.state)
         except InvalidStateError:
             logger.error(
                 "Round 5 failure reached terminal state before its cleanup phase "
@@ -13043,29 +13178,26 @@ class RunManager:
             statement_failure = statement_execution_failure(exc)
             if statement_failure is not None:
                 self._log_bout_refusal(record, exc, round_number=4)
+            record.race_towel_failure = (
+                "Round 4 failed a backstage data check. The operator log has the "
+                "provider diagnosis."
+                if statement_failure is not None
+                else str(exc)
+            )
             await self._await_model_score_terminal(
                 record,
-                self._finish_model_score_failure(
-                    record,
-                    (
-                        "Round 4 failed a backstage data check. The operator log has the "
-                        "provider diagnosis."
-                        if statement_failure is not None
-                        else str(exc)
-                    ),
-                ),
+                self._finish_model_score_failure(record, record.race_towel_failure),
             )
             return
         except Exception as exc:
             self._log_bout_refusal(record, exc, round_number=4)
+            record.race_towel_failure = "Round 4 failed unexpectedly."
             await self._await_model_score_terminal(
                 record,
-                self._finish_model_score_failure(
-                    record,
-                    "Round 4 failed unexpectedly.",
-                ),
+                self._finish_model_score_failure(record, record.race_towel_failure),
             )
             return
+        record.race_towel_result = result
         await self._await_model_score_terminal(
             record,
             self._finish_model_score(record, result),
@@ -13095,7 +13227,10 @@ class RunManager:
             lane.state = phase_states.get(phase, lane.state)
             lane.status = status
             lane.activity = LaneActivity(phase=phase)
-            if elapsed_ms is not None:
+            if phase == Round4Phase.FAILED:
+                lane.elapsed_ms = None
+                lane.error = status
+            elif elapsed_ms is not None:
                 lane.elapsed_ms = (
                     elapsed_ms
                     if phase == Round4Phase.VERIFIED
@@ -13107,6 +13242,10 @@ class RunManager:
             activity = lane.activity.model_dump(mode="json")
             state = lane.state
             elapsed = lane.elapsed_ms
+            terminal = (
+                self._public_snapshot_locked(record).model_dump(mode="json")
+                if phase in {Round4Phase.VERIFIED, Round4Phase.FAILED} else None
+            )
         await record.event_log.publish(
             "lane_update",
             {
@@ -13115,6 +13254,7 @@ class RunManager:
                 "elapsed_ms": elapsed,
                 "status": status,
                 "activity": activity,
+                **({"session": terminal} if terminal is not None else {}),
             },
         )
 
@@ -13188,10 +13328,12 @@ class RunManager:
             if record.model_score_terminal_published or record.snapshot.towel is not None:
                 return
             failed_at = datetime.now(UTC)
+            self._project_race_evidence(record, record.snapshot)
             for lane in record.snapshot.lanes.values():
-                if lane.state in {LaneState.NOT_SUPPORTED, LaneState.VERIFIED}:
+                if lane.state in {LaneState.NOT_SUPPORTED, LaneState.VERIFIED, LaneState.FAILED}:
                     continue
                 lane.state = LaneState.FAILED
+                lane.elapsed_ms = None
                 lane.error = message
                 lane.status = "Round 4 could not be verified"
                 lane.activity = LaneActivity(phase=Round4Phase.FAILED)
@@ -13203,6 +13345,7 @@ class RunManager:
             # typed errors that carry the real reason and have no log of their own.
             self._log_lane_refusals(record, round_number=4)
             record.snapshot.remembered_result = None
+            record.snapshot.comparison = None
             record.snapshot.redo = None
             record.snapshot.updated_at = failed_at
             record.armed_at_monotonic = None
@@ -13266,7 +13409,7 @@ class RunManager:
     @staticmethod
     def _apply_model_score_result(
         snapshot: SessionSnapshot,
-        result: Round4RaceResult,
+        result: Round4RaceResult | Round4Readings,
     ) -> bool:
         """Put a bout's lanes, metrics and verdict on the card. True when it measured something.
 
@@ -13276,23 +13419,32 @@ class RunManager:
 
         update = result.update
         metrics: list[MetricValue] = []
-        for lane_id, outcome in result.outcomes.items():
-            lane = snapshot.lanes[lane_id]
-            evidence: dict[str, Any] = {
+        for lane_id, lane in snapshot.lanes.items():
+            if lane.state == LaneState.NOT_SUPPORTED:
+                continue
+            outcome = result.outcomes.get(lane_id)
+            if outcome is None and result.commit is None:
+                continue
+            # The committed change identifies both lanes even if only the
+            # competitor has read it. Only the verifier's vote stops a clock.
+            lane.evidence = {
+                **(dict(outcome.evidence) if outcome else {}),
                 "primary_key": update.entity_id,
                 "score": update.score,
                 "model_version": update.model_version,
                 "proof_nonce": update.proof_nonce,
-                "delta_version": result.commit.version,
-                "delta_commit_time": result.commit.committed_at,
-                "reads": outcome.reads,
-                "max_read_gap_ms": outcome.max_read_gap_ms,
-                "last_negative_ms": outcome.last_negative_ms,
+                "delta_version": result.commit.version if result.commit else None,
+                "delta_commit_time": result.commit.committed_at if result.commit else None,
                 "bell_at": result.bell.rung_at,
                 "protocol": result.protocol,
-                **dict(outcome.evidence),
             }
-            lane.evidence = evidence
+            if outcome is None:
+                continue
+            lane.evidence.update(
+                reads=outcome.reads,
+                max_read_gap_ms=outcome.max_read_gap_ms,
+                last_negative_ms=outcome.last_negative_ms,
+            )
             lane.attempts = outcome.reads
             if outcome.verified and outcome.elapsed_ms is not None:
                 lane.state = LaneState.VERIFIED
@@ -13331,7 +13483,8 @@ class RunManager:
                     display_value="Verified" if outcome.verified else "Not verified",
                 )
             )
-        sync_ms = result.outcomes[LAKEBASE_LANE].evidence.get("managed_availability_ms")
+        lakebase = result.outcomes.get(LAKEBASE_LANE)
+        sync_ms = lakebase.evidence.get("managed_availability_ms") if lakebase else None
         if isinstance(sync_ms, int | float):
             metrics.append(
                 MetricValue(
@@ -13341,14 +13494,23 @@ class RunManager:
                     display_value=f"{float(sync_ms) / 1000:.2f} s",
                 )
             )
-        metrics.append(
-            MetricValue(
-                spec_id="delta_commit_version",
-                value=result.commit.version,
-                display_value=str(result.commit.version),
+        if result.commit is not None:
+            metrics.append(
+                MetricValue(
+                    spec_id="delta_commit_version",
+                    value=result.commit.version,
+                    display_value=str(result.commit.version),
+                )
             )
-        )
         snapshot.metrics = metrics
+        if result.commit is None:
+            snapshot.comparison = ComparisonSnapshot(
+                kind=ComparisonKind.NOT_COMPARABLE, detail="Delta commit not confirmed.",
+            )
+            return False
+        if isinstance(result, Round4Readings):
+            snapshot.comparison = None
+            return False  # Never infer interval resolution from progress clocks.
         snapshot.comparison, measured = _round_four_comparison(
             result,
             snapshot.lanes[COMPETITOR_LANE].name,
@@ -13524,7 +13686,9 @@ class RunManager:
                     progress.phase not in {SafeChangePhase.PREFLIGHT, SafeChangePhase.ARMED}
                     and record.run_started_monotonic_ns is None
                 ):
-                    record.run_started_monotonic_ns = self._clock_ns()
+                    record.run_started_monotonic_ns = (
+                        progress.started_ns if progress.started_ns is not None else self._clock_ns()
+                    )
                     record.snapshot.updated_at = datetime.now(UTC)
                     for candidate in record.snapshot.lanes.values():
                         candidate.state = LaneState.CONNECTING
@@ -13548,6 +13712,7 @@ class RunManager:
                 if lane.state == LaneState.VERIFIED and lane.verified_at is None:
                     lane.verified_at = datetime.now(UTC)
                 record.snapshot.updated_at = datetime.now(UTC)
+                update = _timed_lane_update(record.snapshot, lane, progress)
             if started_snapshot is not None:
                 await record.event_log.publish(
                     "run_started",
@@ -13557,18 +13722,7 @@ class RunManager:
                         "session": started_snapshot.model_dump(mode="json"),
                     },
                 )
-            await record.event_log.publish(
-                "lane_update",
-                {
-                    "lane_id": progress.lane_id,
-                    "state": phase_states[progress.phase],
-                    "attempts": 1,
-                    "elapsed_ms": progress.elapsed_ms,
-                    "status": progress.status,
-                    "error": progress.error,
-                    "activity": lane.activity.model_dump(mode="json"),
-                },
-            )
+            await record.event_log.publish("lane_update", update)
 
         try:
             result = await engine.run(arm, on_progress)
@@ -13670,18 +13824,8 @@ class RunManager:
                 if lane.state == LaneState.VERIFIED and lane.verified_at is None:
                     lane.verified_at = datetime.now(UTC)
                 record.snapshot.updated_at = datetime.now(UTC)
-            await record.event_log.publish(
-                "lane_update",
-                {
-                    "lane_id": progress.lane_id,
-                    "state": phase_states[progress.phase],
-                    "attempts": 1,
-                    "elapsed_ms": progress.elapsed_ms,
-                    "status": progress.status,
-                    "error": progress.error,
-                    "activity": lane.activity.model_dump(mode="json"),
-                },
-            )
+                update = _timed_lane_update(record.snapshot, lane, progress)
+            await record.event_log.publish("lane_update", update)
 
         try:
             result = await engine.run(
@@ -13754,7 +13898,11 @@ class RunManager:
                 )
                 if lane_result.ok:
                     lane.verified_at = datetime.now(UTC)
-            if stoppage is not None:
+                elif lane_result.timed_out:
+                    _record_lane_timeout(lane, lane_result.elapsed_ms)
+            if result.all_verified:
+                record.snapshot.comparison = record.snapshot.elapsed_comparison()
+            elif stoppage is not None:
                 _adjudicate_bound(
                     record.snapshot, *stoppage, finished_task="recovered the exact order"
                 )
@@ -13844,7 +13992,11 @@ class RunManager:
                 )
                 if lane.state == LaneState.VERIFIED:
                     lane.verified_at = datetime.now(UTC)
-            if stoppage is not None:
+                elif lane_result.timed_out:
+                    _record_lane_timeout(lane, lane_result.elapsed_ms)
+            if result.all_verified:
+                record.snapshot.comparison = record.snapshot.elapsed_comparison()
+            elif stoppage is not None:
                 _adjudicate_bound(
                     record.snapshot, *stoppage, finished_task="verified the isolated schema change"
                 )
@@ -13935,6 +14087,7 @@ class RunManager:
             )
             if all_verified:
                 record.snapshot.state = SessionState.VERIFIED
+                record.snapshot.comparison = record.snapshot.elapsed_comparison()
                 record.snapshot.remembered_result = self._remembered_result(record.snapshot)
                 record.snapshot.failure = None
             else:
@@ -14214,6 +14367,17 @@ class RunManager:
             {"session": snapshot.model_dump(mode="json")},
             receipt_bout_id=snapshot.receipt_bout_id,
         )
+        if (
+            settlement_error is None
+            and round_id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}
+            and snapshot.cooldown is not None
+            and snapshot.cooldown.state == CooldownState.READY
+        ):
+            # Both ends of the event stream close on cooldown_ready. First
+            # deliver the settled towel, including the confirmed ring release.
+            await record.event_log.publish(
+                "cooldown_ready", {"cooldown": snapshot.cooldown.model_dump(mode="json")}
+            )
         if settlement_error is None and round_id == RoundId.WAKE_IDLE_APP:
             if record.cooldown_task is asyncio.current_task():
                 record.cooldown_task = None
@@ -14415,6 +14579,8 @@ class RunManager:
                 current.failure = "Isolated environments could not be safely removed."
             record.snapshot.updated_at = now
             snapshot = current.model_copy(deep=True)
+            if current.state == CooldownState.READY and record.snapshot.towel is not None:
+                return  # _complete_towel publishes this after towel_finished
         await record.event_log.publish(
             "cooldown_ready" if snapshot.state == CooldownState.READY else "cooldown_update",
             {"cooldown": snapshot.model_dump(mode="json")},
@@ -14560,6 +14726,8 @@ class RunManager:
                 current.failure = "Recovery environments could not be safely removed."
             record.snapshot.updated_at = now
             snapshot = current.model_copy(deep=True)
+            if current.state == CooldownState.READY and record.snapshot.towel is not None:
+                return  # _complete_towel publishes this after towel_finished
         await record.event_log.publish(
             "cooldown_ready" if snapshot.state == CooldownState.READY else "cooldown_update",
             {"cooldown": snapshot.model_dump(mode="json")},
@@ -15343,14 +15511,16 @@ class RunManager:
             )
             return f"{winner} WINS · MARGIN IS A LOWER BOUND"
 
-        lakebase_ms = snapshot.lanes["lakebase"].elapsed_ms
-        competitor_ms = snapshot.lanes["competitor"].elapsed_ms
-        assert lakebase_ms is not None and competitor_ms is not None
-        delta_ms = abs(lakebase_ms - competitor_ms)
-        if delta_ms < 5:
+        comparison = snapshot.comparison or snapshot.elapsed_comparison()
+        assert comparison is not None
+        if comparison.kind == ComparisonKind.TIE:
             return "NECK AND NECK — BOTH VERIFIED"
+        assert comparison.margin is not None
+        delta_ms = float(comparison.margin.value)
         winner = (
-            "LAKEBASE" if lakebase_ms < competitor_ms else snapshot.competitor.short_name.upper()
+            "LAKEBASE"
+            if comparison.winner_lane_id == LAKEBASE_LANE
+            else snapshot.competitor.short_name.upper()
         )
         if delta_ms < 1000:
             return f"{winner} — {delta_ms:.0f} MILLISECONDS SOONER"

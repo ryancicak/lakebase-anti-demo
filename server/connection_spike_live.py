@@ -1499,10 +1499,11 @@ class LiveConnectionSpikeSetupOrchestrator:
         self._scopes: dict[str, CreationScope] = {}
         self._receipts: dict[str, JournalReceipt] = {}
         self._results: dict[str, ConnectionSpikeSetupResult] = {}
-        #: Bouts whose untimed preparation has already run, mapped to the fencing token it ran
-        #: under. Keyed by token and not just by bout so a re-armed bout under a new fence
-        #: prepares again rather than trusting work done for a fence that has since been lost.
+        #: Bouts bound to the warm context, mapped to the fencing token that authorized the
+        #: binding. A re-arm under a new fence must prove that authority again.
         self._prepared: dict[str, int] = {}
+        #: A provider with a local arm hold must also prove it active before the bell.
+        self._arm_hold_active: Callable[[str], bool] | None = None
         #: What that preparation discovered, kept for the bout that will use it.
         #:
         #: `_preflight_baseline` writes onto the resources it is handed -- the database's security
@@ -1566,8 +1567,8 @@ class LiveConnectionSpikeSetupOrchestrator:
             self.config.secret_name_prefix or "anti-demo-round5",
         ).proxy_name
 
-    async def prepare(self, bout_id: str, fencing_token: int) -> None:
-        """Bind the current warm context to a bout using coordination only."""
+    async def verify_start_state(self, bout_id: str, fencing_token: int) -> None:
+        """Bind the warm context and fence under the session lock, using coordination only."""
 
         async with self._lock:
             if bout_id in self._results:
@@ -1615,6 +1616,14 @@ class LiveConnectionSpikeSetupOrchestrator:
             self._prepared_specs[bout_id] = specs
             self._resources_by_bout[bout_id] = resources
 
+    async def prepare(self, bout_id: str, fencing_token: int) -> None:
+        """Finish untimed work after CHECKING. A direct caller still needs the binding."""
+
+        await self.verify_start_state(bout_id, fencing_token)
+
+    async def release_failed_prepare(self, bout_id: str, fencing_token: int) -> None:
+        """Release any local arm hold. Resident settlement stays with the cleanup owner."""
+
     async def precommit_launch_intent(self, bout_id: str, fencing_token: int) -> JournalEvent:
         """Durably commit the timed CreateDBProxy CREATE_INTENT on the bell path.
 
@@ -1630,8 +1639,10 @@ class LiveConnectionSpikeSetupOrchestrator:
         scope = self._scopes.get(bout_id)
         coordinator = self._coordinators.get(bout_id)
         specs = self._prepared_specs.get(bout_id)
+        hold_active = getattr(self, "_arm_hold_active", None)
         if (
             self._prepared.get(bout_id) != fencing_token
+            or (hold_active is not None and not hold_active(bout_id))
             or scope is None
             or coordinator is None
             or specs is None
@@ -1872,6 +1883,7 @@ class LiveConnectionSpikeSetupOrchestrator:
             warm = self._warm_context
             if (
                 self._prepared.get(bout_id) != fencing_token
+                or (self._arm_hold_active is not None and not self._arm_hold_active(bout_id))
                 or prepared is None
                 or scope is None
                 or coordinator is None
@@ -7585,6 +7597,7 @@ class LiveConnectionSpikeEngine:
         lane_adapters: Mapping[str, LiveConnectionSpikeAdapter] | None = None,
         setup_orchestrator: LiveConnectionSpikeSetupOrchestrator | None = None,
         run_id_factory: Callable[[], str] = lambda: f"r5-{uuid4().hex}",
+        warm_gather: Callable[..., Awaitable[Sequence[Any]]] = asyncio.gather,
     ) -> None:
         self._adapter = adapter
         self._lane_adapters = dict(
@@ -7598,6 +7611,9 @@ class LiveConnectionSpikeEngine:
             raise ValueError("Round 5 requires one adapter per lane")
         self._setup_orchestrator = setup_orchestrator
         self._run_id_factory = run_id_factory
+        # GCP must settle the whole attempt before reusing the same runner VMs.
+        # AWS and Azure retain their existing gather timing.
+        self._warm_gather = warm_gather
         self._armed: FanInArm | None = None
         self._active_run_ids: dict[str, str] = {}
         self._setup_result: ConnectionSpikeSetupResult | None = None
@@ -7687,13 +7703,18 @@ class LiveConnectionSpikeEngine:
     async def verify_start_state(self, bout_id: str, fencing_token: int) -> None:
         """Prove the warm/lease revision before any public CHECKING projection.
 
-        Orchestrator ``prepare`` is coordination-only (no AWS, no resident
-        stage). A failure here must roll the unstarted claim back to READY.
+        The manager holds the session lock here. A refusal must roll the unstarted
+        claim back to READY; a slow endpoint wake or resident stage belongs in the
+        background arm, where the user can already read the CHECKING session.
         """
 
         if self._setup_orchestrator is None:
             return
-        await self._setup_orchestrator.prepare(bout_id, fencing_token)
+        verify = getattr(self._setup_orchestrator, "verify_start_state", None)
+        if verify is None:
+            # Older orchestrators expose only the coordination-only bind.
+            verify = self._setup_orchestrator.prepare
+        await verify(bout_id, fencing_token)
 
     def bind_claim(self, claim: object) -> None:
         lakebase = str(getattr(claim, "lakebase_job_id", ""))
@@ -7722,13 +7743,31 @@ class LiveConnectionSpikeEngine:
         self._warm_attempt_token = warm_attempt_token
         self._bound_claim = claim
 
+    def require_arm_hold(self, bout_id: str | None, fencing_token: int) -> None:
+        """Local only: an awaited stage, lease transition or bell can outlive the wake."""
+
+        setup = getattr(self, "_setup_orchestrator", None)
+        holding = getattr(setup, "_arm_hold_active", None)
+        if holding is not None and (
+            bout_id is None or setup._prepared.get(bout_id) != fencing_token or not holding(bout_id)
+        ):
+            raise ConnectionSpikeLiveOperationError("Round 5's Lakebase wake is no longer active")
+
+    async def release_unrung_hold(self) -> None:
+        """Only this process can release its wake; the coordinator still owns the jobs."""
+
+        setup = getattr(self, "_setup_orchestrator", None)
+        claim = getattr(self, "_bound_claim", None)
+        if (getattr(setup, "_arm_hold_active", None) is not None and claim is not None
+                and self._bell_t0_ns is None):
+            await setup.release_failed_prepare(claim.bout_id, claim.bout_fence)
+
     def bind_bell(self, context: Any) -> None:
         t0_ns = context.t0_monotonic_ns
         if isinstance(t0_ns, bool) or not isinstance(t0_ns, int) or t0_ns <= 0:
             raise ConnectionSpikeLiveConfigurationError(
                 "Round 5 bell context omitted its server origin"
             )
-        self._bell_t0_ns = t0_ns
         release = self._durable_lakebase_release
         if (
             release is None
@@ -7743,6 +7782,8 @@ class LiveConnectionSpikeEngine:
             raise ConnectionSpikeLiveConfigurationError("Round 5 resident transport is unavailable")
         # The atomic transaction made RELEASE durable.  Only this process-local
         # edge, after T0 exists, permits the dispatcher to publish it.
+        self.require_arm_hold(release.binding.bout_id, release.binding.fence)
+        self._bell_t0_ns = t0_ns
         transport.dispatcher.allow_release(release.event_id)
 
     def lakebase_release_event(self, bell_at: datetime) -> Round5ControlEvent:
@@ -7775,7 +7816,7 @@ class LiveConnectionSpikeEngine:
             )
         # Authority boundary: refuse before the credential/AWS setup mutation.
         await self._check_authority()
-        setup_context, arm = await asyncio.gather(
+        setup_context, arm = await self._warm_gather(
             self._setup_orchestrator.warm(
                 generation,
                 cleaned_bout_id=self._cleanup_bout_id,
@@ -7787,7 +7828,7 @@ class LiveConnectionSpikeEngine:
         targets_by_lane = {target.lane_id: target for target in self._adapter.config.targets}
         # Authority boundary: refuse before the runner STAGE/PRELOAD control dispatch.
         await self._check_authority()
-        await asyncio.gather(
+        await self._warm_gather(
             *(
                 adapter.stage_resident_generation(
                     generation=generation,
@@ -7837,16 +7878,25 @@ class LiveConnectionSpikeEngine:
         self._require_cleaned_bout_for_lineage()
         if self._setup_orchestrator is None or self._armed is None:
             raise ConnectionSpikeLiveOperationError("Round 5 cannot refresh before a complete warm")
-        setup_context, *dispatch_expirations = await asyncio.gather(
-            self._setup_orchestrator.warm(
-                generation,
-                cleaned_bout_id=self._cleanup_bout_id,
-            ),
-            *(
-                adapter.refresh_launch_context(f"warm-{generation}-{lane_id}-{uuid4().hex[:8]}")
-                for lane_id, adapter in self._lane_adapters.items()
-            ),
-        )
+
+        async def refresh_lane(lane_id: str) -> datetime:
+            return await self._lane_adapters[lane_id].refresh_launch_context(
+                f"warm-{generation}-{lane_id}-{uuid4().hex[:8]}"
+            )
+
+        # GCP's setup and dispatch share the same rate-limited watcher checks.
+        # Other providers keep their independent setup and credential rotation.
+        combined = getattr(self._setup_orchestrator, "refresh_with_dispatch", None)
+        if combined is not None:
+            setup_context, dispatch_expires_at = await combined(
+                generation, refresh_lane, cleaned_bout_id=self._cleanup_bout_id
+            )
+        else:
+            setup_context, *expirations = await asyncio.gather(
+                self._setup_orchestrator.warm(generation, cleaned_bout_id=self._cleanup_bout_id),
+                *(refresh_lane(lane_id) for lane_id in self._lane_adapters),
+            )
+            dispatch_expires_at = dict(zip(self._lane_adapters, expirations, strict=True))
         return LiveRound5WarmEngineReceipt(
             arm=self._armed,
             setup_context=setup_context,
@@ -7859,7 +7909,7 @@ class LiveConnectionSpikeEngine:
                 for lane_id, adapter in self._lane_adapters.items()
             },
             warm_attempt_token=self._warm_attempt_token,
-            dispatch_expires_at=dict(zip(self._lane_adapters, dispatch_expirations, strict=True)),
+            dispatch_expires_at=dispatch_expires_at,
         )
 
     async def retire_resident_generation(self) -> None:
@@ -7998,6 +8048,18 @@ class LiveConnectionSpikeEngine:
         if self._setup_orchestrator is None:
             return
         await self._setup_orchestrator.prepare(bout_id, fencing_token)
+        try:
+            await self._stage_arm_resident()
+            self.require_arm_hold(bout_id, fencing_token)
+        except BaseException:
+            # Shutdown can cancel this task after the wake but before the resident
+            # answers. A replacement process cannot close this process's connection.
+            release = getattr(self._setup_orchestrator, "release_failed_prepare", None)
+            if callable(release):
+                await release(bout_id, fencing_token)
+            raise
+
+    async def _stage_arm_resident(self) -> None:
         claim = self._bound_claim
         arm = self._armed
         if claim is None or arm is None:
@@ -8024,7 +8086,7 @@ class LiveConnectionSpikeEngine:
         # this binding to cancel and settle the resident.  Recording it only
         # after ``stage`` returns would strand a prepared resident with no owner.
         self._resident_bindings["lakebase"] = binding
-        # ARM is O(1)-shaped against a READY warm slot: automatic backstage warm
+        # Resident staging is O(1)-shaped against a READY slot: automatic backstage warm
         # (LiveConnectionSpikeEngine.warm -> stage_resident_generation) has
         # already staged this lane's resident pool and benchmarked capacity, so
         # this call is a fast rebind of the warm pool, not a cold per-bout
@@ -8362,7 +8424,7 @@ class LiveConnectionSpikeEngine:
         config_sha256 = fanin_config_sha256()
         generator_sha256 = fanin_generator_sha256()
         capacity_model_sha256 = fanin_capacity_model_sha256()
-        preflights = await asyncio.gather(
+        preflights = await self._warm_gather(
             *(
                 adapter.preflight_capacity(
                     self._run_id_factory(),
@@ -8655,6 +8717,7 @@ class LiveConnectionSpikeEngine:
             setup_task.cancel()
             await asyncio.gather(setup_task, return_exceptions=True)
         await self._cancel_local_bursts()
+        await self.release_unrung_hold()
 
     async def _ensure_post_bell_provider_cleanup_started(self, claim: Any) -> None:
         if self._cleanup_bout_id is not None:
@@ -8839,6 +8902,7 @@ class LiveConnectionSpikeEngine:
         reconciliation, exactly as in the post-bell cleanup path.
         """
 
+        await self.release_unrung_hold()
         return await self._settle_staged_residents()
 
     async def _stop_setup_and_begin_cleanup_once(self, bout_id: str) -> None:

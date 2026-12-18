@@ -84,7 +84,7 @@ export function creditsTally(entries: CreditsScorecardEntry[]): CreditsTally {
       } else if (
         entry.contract_status === 'comparison_incomplete'
         || entry.contract_status === 'guardrail_failure'
-        || entry.contract_status === 'cleanup_failure'
+        || (entry.contract_status === 'cleanup_failure' && entry.formal_winner == null)
       ) {
         incomplete += 1
       } else if (entry.contract_status === 'no_verified_evidence') {

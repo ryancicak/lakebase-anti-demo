@@ -95,6 +95,8 @@ import {
 } from './round4'
 import {
   ROUND_FIVE_ALLOYDB_CLEANUP_COPY,
+  ROUND_FIVE_ALLOYDB_GATE,
+  ROUND_FIVE_ALLOYDB_START,
   ROUND_FIVE_AZURE_CLEANUP_COPY,
   ROUND_FIVE_BELL_PROTOCOL,
   ROUND_FIVE_DISPLAY_TITLE,
@@ -123,10 +125,11 @@ import {
   type RoundFiveLaneVerification,
 } from './round5'
 import {
-  ROUND_SIX_CONDITION,
+  confirmedRoundSixCheckout,
   isRoundSix,
   liveOrderEvidence,
   roundSixCondition,
+  roundSixDisplayLane,
   roundSixLaneLabel,
   roundSixStackLabel,
   roundSixUnsupportedReason,
@@ -420,7 +423,8 @@ function PoolingDisclosure({ session, awsEngineName, v4 }: { session: DemoSessio
       <p>Direct connections, a self-managed PgBouncer, application pooling, and sustained transaction throughput were not tested.</p>
     </>,
     alloydb: <>
-      <p>{awsEngineName} · selected GCP pooling path · this bout switched on AlloyDB’s managed connection pool and raised its client limit to 10,100 in one instance update.</p>
+      <p>{ROUND_FIVE_ALLOYDB_START}</p>
+      <p>{awsEngineName} · selected GCP pooling path · one timed instance update at the bell switches on AlloyDB’s managed connection pool and raises its client limit to 10,100. {ROUND_FIVE_ALLOYDB_GATE}</p>
       <p>Direct connections, a self-managed pooler, Google’s connectors, application pooling, and sustained transaction throughput were not tested.</p>
     </>,
   })
@@ -542,25 +546,38 @@ export function scorecardEntry(session: DemoSession): ScorecardEntry | null {
   const classified = classifyOutcome(session)
   if (!classified.scorecardEligible) return null
   const lakebaseMs = classified.evidence.lakebase.exactMs
+  const lakebaseLowerBoundMs = classified.evidence.lakebase.lowerBoundMs
   const competitorExactMs = classified.evidence.competitor.exactMs
   const competitorLowerBoundMs = classified.evidence.competitor.lowerBoundMs
+  // A run with no winner can still prove a lane reached its own time limit.
+  // A raw error duration, or a towel before either proof, is not such a limit.
   const abandoned = classified.status === 'no_verified_evidence'
+  const keepFloor = (lane: LaneId) => !abandoned || (
+    (session.round.id === 'make_schema_change_safely' || session.round.id === 'recover_deleted_order')
+    && session.lanes[lane].state === 'failed'
+    && session.lanes[lane].evidence?.censored === true
+    && !session.lanes[lane].error
+  )
+  const roundFiveProtocol = roundFiveBellRuntime(session)?.protocol ?? session.round5_setup?.protocol
 
   return {
     session_id: session.id,
     round_id: session.round.id,
     round_title: session.round.title,
     competitor: session.competitor.short_name,
-    ...(session.round.id === 'survive_connection_spike' && session.round5_setup?.protocol
+    ...(session.round.id === 'survive_connection_spike' && roundFiveProtocol
       ? {
-          round5_protocol: session.round5_setup.protocol,
-          round5_schema_version: session.round5_setup.schema_version ?? undefined,
+          round5_protocol: roundFiveProtocol,
+          round5_schema_version: session.round5_setup?.schema_version ?? undefined,
         }
       : {}),
     lakebase_ms: lakebaseMs,
-    competitor_ms: abandoned ? null : competitorExactMs ?? competitorLowerBoundMs,
+    ...(keepFloor('lakebase') && lakebaseMs === null && lakebaseLowerBoundMs !== null
+      ? { lakebase_lower_bound_ms: lakebaseLowerBoundMs }
+      : {}),
+    competitor_ms: keepFloor('competitor') ? competitorExactMs ?? competitorLowerBoundMs : null,
     competitor_censored:
-      !abandoned && competitorExactMs === null && competitorLowerBoundMs !== null,
+      keepFloor('competitor') && competitorExactMs === null && competitorLowerBoundMs !== null,
     competitor_capability_gap: classified.evidence.shape === 'capability_gap',
     evidence_shape: classified.evidence.shape,
     contract_status: classified.status,
@@ -1330,32 +1347,20 @@ function towelCutoffMs(session: DemoSession): number | null {
   return typeof cutoff === 'number' && Number.isFinite(cutoff) && cutoff >= 0 ? cutoff : null
 }
 
-function towelLowerBoundMs(session: DemoSession, laneId: LaneId): number | null {
-  const explicit = session.towel?.censored_lower_bounds_ms?.[laneId]
-  if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit >= 0) return explicit
-  if (session.towel?.active_lane === laneId) return towelCutoffMs(session)
-  const evidence = session.lanes[laneId].evidence
-  const lowerBound = evidence && typeof evidence === 'object'
-    ? (evidence as Record<string, unknown>).lower_bound_ms
-    : null
-  return typeof lowerBound === 'number' && Number.isFinite(lowerBound) && lowerBound >= 0
-    ? lowerBound
-    : null
+/** A failed lane's raw elapsed_ms is not an exact time or a certified floor. */
+function receiptLaneValue(classified: ClassifiedSessionOutcome, laneId: LaneId): string {
+  const lane = classified.evidence[laneId]
+  if (lane.notSupported) return 'N/A'
+  if (lane.exactMs !== null) return laneReceiptTime(lane.exactMs)
+  return lane.lowerBoundMs === null ? 'NOT VERIFIED' : `>${laneReceiptTime(lane.lowerBoundMs)}`
 }
 
-function towelVerifiedMs(session: DemoSession, laneId: LaneId): number | null {
-  if (session.lanes[laneId].state === 'verified') return session.lanes[laneId].elapsed_ms
-  if (laneId === 'lakebase') return session.towel?.lakebase_verified_ms ?? null
-  return null
-}
-
-function towelLaneValue(session: DemoSession, laneId: LaneId): string {
-  const lane = session.lanes[laneId]
-  if (lane.state === 'not_supported') return 'N/A'
-  const verified = towelVerifiedMs(session, laneId)
-  if (verified !== null) return laneReceiptTime(verified)
-  const lowerBound = towelLowerBoundMs(session, laneId)
-  return lowerBound === null ? 'NOT VERIFIED' : `>${laneReceiptTime(lowerBound)}`
+function receiptLaneStatus(session: DemoSession, classified: ClassifiedSessionOutcome, laneId: LaneId): string {
+  const lane = classified.evidence[laneId]
+  if (lane.lowerBoundMs !== null && lane.exactMs === null) return 'UNVERIFIED WHEN STOPPED · LOWER BOUND'
+  if (!session.towel) return roundSixDisplayLane(session, laneId).status
+  if (lane.notSupported) return 'NOT SUPPORTED · N/A'
+  return lane.exactMs === null ? 'NO EXACT RESULT' : 'EXACT VERIFIED'
 }
 
 function towelCleanupAllowsExit(session: DemoSession): boolean {
@@ -1390,8 +1395,8 @@ function proofNavigationAllowsExit(session: DemoSession): boolean {
   return cleanupAllowsTerminalActions(session)
 }
 
-function competitorReceiptValue(session: DemoSession): string {
-  if (session.towel) return towelLaneValue(session, 'competitor')
+function competitorReceiptValue(session: DemoSession, classified: ClassifiedSessionOutcome): string {
+  if (session.towel) return receiptLaneValue(classified, 'competitor')
   // Rounds 4 and 6 race an AWS lane; only an installation without it has nothing to time.
   if (
     (isRoundFour(session) || isRoundSix(session))
@@ -1401,7 +1406,7 @@ function competitorReceiptValue(session: DemoSession): string {
   }
   return session.lanes.competitor.state === 'not_supported'
     ? 'NO AUTO SCALE-TO-ZERO'
-    : laneReceiptTime(session.lanes.competitor.elapsed_ms)
+    : receiptLaneValue(classified, 'competitor')
 }
 
 function measuredAt(session: DemoSession): string {
@@ -1563,10 +1568,6 @@ export interface ReceiptKnockout {
   capabilityGap: boolean
 }
 
-function receiptWinner(session: DemoSession): ReceiptWinner {
-  return classifyOutcome(session).formalWinner
-}
-
 function roundFiveCensoredLowerBoundMilliseconds(session: DemoSession, laneId: LaneId): number | null {
   const lowerBound = session.towel?.censored_lower_bounds_ms?.[laneId]
   return typeof lowerBound === 'number' && Number.isFinite(lowerBound) && lowerBound >= 0
@@ -1665,11 +1666,11 @@ function roundFiveFairness(session: DemoSession): string {
 
 function roundFiveIntegrityDetail(session: DemoSession): string {
   return roundFiveUsesFanIn(session)
-    ? `INTEGRITY · EXACT 10,000-CLIENT MARGIN ${roundFiveFanInMarginDisplay(session)} · 10,000 AUTHENTICATED + HELD / LANE ✓ · 30S COMMON HOLD ✓ · 64 SPARSE SAMPLES / LANE ✓ · DIRECT-OBSERVER MULTIPLEXING ✓ · CLEANUP VERIFIED ✓ · LAKEBASE INCLUDED POOL / 0 PER-BOUT POOLING CHANGES · ${byCompetitor(session.competitor.id, {
+    ? `INTEGRITY · EXACT 10,000-CLIENT MARGIN ${roundFiveFanInMarginDisplay(session)} · 10,000 AUTHENTICATED + HELD / LANE ✓ · 30S HOLD / LANE ✓ · 64 SPARSE SAMPLES / LANE ✓ · DIRECT-OBSERVER MULTIPLEXING ✓ · CLEANUP VERIFIED ✓ · LAKEBASE INCLUDED POOL / 0 PER-BOUT POOLING CHANGES · ${byCompetitor(session.competitor.id, {
       aurora: 'SELECTED AWS PATH / 9 JOURNALED RESOURCES + TARGET DRAIN/REBIND',
       rds: 'SELECTED AWS PATH / 9 JOURNALED RESOURCES + TARGET DRAIN/REBIND',
       azure: 'SELECTED AZURE PATH / PGBOUNCER SWITCHED ON + CLIENT LIMIT RAISED',
-      alloydb: 'SELECTED GCP PATH / MANAGED POOL SWITCHED ON + CLIENT LIMIT RAISED',
+      alloydb: 'GCP / MANAGED POOL SWITCHED ON + CLIENT LIMIT RAISED · SEPARATE PROBE COMMITTED AND CLOSED · UPDATE COMPLETE · INSTANCE SETTINGS VERIFIED',
     })}`
     : 'INTEGRITY · LEGACY SCORECARD DECODED · CURRENT 10,000-CLIENT FAN-IN EVIDENCE NOT RECORDED'
 }
@@ -1679,20 +1680,19 @@ function publicDemoUrl(): string | null {
   return local ? null : `${window.location.origin}${window.location.pathname}`
 }
 
-function linkedInHook(session: DemoSession): string {
-  const classified = classifyOutcome(session)
+function linkedInHook(session: DemoSession, classified: ClassifiedSessionOutcome): string {
+  const winner = classified.formalWinner
   if (session.towel) {
-    if (isRoundFive(session) && classified.evidence.exactLane && !classified.contractComplete) {
-      return `${classified.headline}. 🥊`
+    const cutoff = towelCutoffMs(session)
+    const stopped = `I threw in the towel${cutoff === null ? '' : ` at ${laneReceiptTime(cutoff)}`}`
+    if (session.towel.active_lane === 'competitor' && winner === 'lakebase'
+      && session.towel.cutoff_ms === undefined && classified.evidence.competitor.lowerBoundMs !== null) {
+      return `${stopped} — Lakebase verified in ${receiptLaneValue(classified, 'lakebase')}; ${session.competitor.short_name} was unverified when stopped, so its result is ${receiptLaneValue(classified, 'competitor')}. 🥊`
     }
-    if (session.towel.cutoff_ms === undefined && session.towel.censored_lower_bounds_ms === undefined) {
-      return `I threw in the towel at ${laneReceiptTime(towelCutoffMs(session))} — Lakebase verified in ${laneReceiptTime(towelVerifiedMs(session, 'lakebase'))}; ${session.competitor.short_name} was unverified when stopped, so its result is >${laneReceiptTime(towelLowerBoundMs(session, 'competitor'))}. 🥊`
-    }
-    const winner = classified.formalWinner
     const result = winner === 'lakebase' || winner === 'competitor'
-      ? `${session.lanes[winner].name} kept its exact ${towelLaneValue(session, winner)} result`
+      ? `${session.lanes[winner].name} kept its exact ${receiptLaneValue(classified, winner)} result`
       : 'no exact winner was declared'
-    return `I threw in the towel at ${laneReceiptTime(towelCutoffMs(session))} — ${result}; ${session.lanes.lakebase.name} · ${towelLaneValue(session, 'lakebase')}; ${session.lanes.competitor.name} · ${towelLaneValue(session, 'competitor')}. 🥊`
+    return `${stopped} — ${result}; ${session.lanes.lakebase.name} · ${receiptLaneValue(classified, 'lakebase')}; ${session.lanes.competitor.name} · ${receiptLaneValue(classified, 'competitor')}. 🥊`
   }
   if (isRoundFive(session)) {
     const runtime = session.round5_runtime?.protocol === ROUND_FIVE_BELL_PROTOCOL
@@ -1706,12 +1706,9 @@ function linkedInHook(session: DemoSession): string {
     }
     return 'Legacy Round 5 scorecard decoded. The current 10,000-client fan-in result was not recorded, so no fan-in claim is shown. 🥊'
   }
-  const winner = receiptWinner(session)
-  const lakebaseMs = session.lanes.lakebase.elapsed_ms
-  const competitorMs = session.lanes.competitor.elapsed_ms
-  const difference = lakebaseMs === null || competitorMs === null
-    ? null
-    : `${(Math.abs(lakebaseMs - competitorMs) / 1000).toFixed(2)}s`
+  if (classified.resultStatus === 'adjudicated_stoppage') return `${classified.headline} 🥊`
+  const lakebaseMs = classified.evidence.lakebase.exactMs
+  const difference = classified.marginMs === null ? null : laneReceiptTime(classified.marginMs)
 
   if (session.round.id === 'wake_idle_app') {
     if (session.lanes.competitor.state === 'not_supported') {
@@ -1754,6 +1751,7 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
   if (
     isRoundFive(session)
     && session.towel
+    && !roundFiveBellRuntime(session)
     && classified.outcome.outcome_id === 'one_sided_setup_verified_towel'
   ) {
     const exactLane = classified.evidence.exactLane
@@ -1805,7 +1803,11 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
       '',
       `ROUND ${roundNumber} · ${ROUND_FIVE_DISPLAY_TITLE}`,
       roundFiveFairness(session),
-      `Receipt ${receiptId(session)} · Towel thrown mid-bout · The 30-second hold and 64 held-connection checks did not complete · One live run, not a benchmark.`,
+      ...byCompetitor(session.competitor.id, {
+        aurora: [], rds: [], azure: [],
+        alloydb: [`${ROUND_FIVE_ALLOYDB_START} The bell starts AlloyDB’s pool switch. ${ROUND_FIVE_ALLOYDB_GATE}`],
+      }),
+      `Receipt ${receiptId(session)} · Towel thrown mid-bout · A comparison requires both lanes to pass the 30-second hold and 64 held-connection checks · One live run, not a benchmark.`,
     ]
     if (demoUrl) lines.push(`Try the same round → ${demoUrl}`)
     lines.push('', `#Lakebase #PostgreSQL #${cloudOf(session)} #Databricks`)
@@ -1823,7 +1825,7 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
   if (isRoundFive(session)) {
     const fanIn = roundFiveUsesFanIn(session)
     const lines = [
-      linkedInHook(session),
+      linkedInHook(session, classified),
       '',
       [
         `🔴 Lakebase · ${fanIn ? '10,000 authenticated held clients' : 'legacy scorecard · 10,000-client fan-in not recorded'}`,
@@ -1842,7 +1844,7 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
         aurora: 'Database-only declared start · Lakebase included pooling · selected AWS reference path provisioned a new RDS Proxy and dependencies.',
         rds: 'Database-only declared start · Lakebase included pooling · selected AWS reference path provisioned a new RDS Proxy and dependencies.',
         azure: 'Database-only declared start · Lakebase included pooling · Azure turned on its built-in PgBouncer.',
-        alloydb: 'Database-only declared start · Lakebase included pooling · AlloyDB turned on its managed connection pool.',
+        alloydb: `${ROUND_FIVE_ALLOYDB_START} Lakebase used its included pool. At the bell AlloyDB turned on its managed connection pool. ${ROUND_FIVE_ALLOYDB_GATE} Workers opened clients in waves and ran sampled queries during the hold.`,
       }),
       fanIn
     ? `Receipt ${receiptId(session)} · exact 10,000 authenticated held clients per lane; 30-second hold, 64 held-connection checks, direct-observer multiplexing, fairness, contracts, and cleanup are exact gates · ${roundFiveNotTested(session)} · One live run, not a benchmark.`
@@ -1856,15 +1858,15 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
     const evidence = modelScoreEvidence(session.lanes.lakebase)
     const awsLane = session.lanes.competitor.state !== 'not_supported'
     const lines = [
-      linkedInHook(session),
+      linkedInHook(session, classified),
       '',
-      `🔴 ${roundFourLaneLabel(session, 'lakebase')} · ${laneReceiptTime(session.lanes.lakebase.elapsed_ms)}`,
+      `🔴 ${roundFourLaneLabel(session, 'lakebase')} · ${receiptLaneValue(classified, 'lakebase')}`,
       awsLane
-        ? `🔵 ${roundFourLaneLabel(session, 'competitor')} · ${competitorReceiptValue(session)}`
+        ? `🔵 ${roundFourLaneLabel(session, 'competitor')} · ${competitorReceiptValue(session, classified)}`
         : `🔵 ${session.competitor.short_name} · ${cloudOf(session)} lane not installed · not timed`,
       '',
       `ROUND ${roundNumber} · ${session.round.title}`,
-      fairnessCopy(session.round.id, false, session.competitor.id),
+      fairnessCopy(session),
       `Integrity · ${evidence.primaryKey} · risk score ${scoreText(evidence.score)} · model ${evidence.modelVersion} · Delta ${evidence.deltaVersion} · nonce ${evidence.proofNonce}`,
       `Receipt ${receiptId(session)} · One live run, not a benchmark.`,
       '',
@@ -1876,18 +1878,20 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
   }
   if (isRoundSix(session)) {
     const evidence = liveOrderEvidence(session.lanes.lakebase)
+    const checkout = confirmedRoundSixCheckout(session)
     const awsLane = session.lanes.competitor.state !== 'not_supported'
     const lines = [
-      linkedInHook(session),
+      linkedInHook(session, classified),
       '',
-      `🔴 ${roundSixLaneLabel(session, 'lakebase')} · ${laneReceiptTime(session.lanes.lakebase.elapsed_ms)}`,
+      `🔴 ${roundSixLaneLabel(session, 'lakebase')} · ${receiptLaneValue(classified, 'lakebase')}`,
       awsLane
-        ? `🔵 ${roundSixLaneLabel(session, 'competitor')} · ${competitorReceiptValue(session)}`
+        ? `🔵 ${roundSixLaneLabel(session, 'competitor')} · ${competitorReceiptValue(session, classified)}`
         : `🔵 ${session.competitor.short_name} · ${cloudOf(session)} lane not installed · not timed`,
       '',
       `ROUND ${roundNumber} · ${session.round.title}`,
-      fairnessCopy(session.round.id, false, session.competitor.id),
-      `Integrity · order ${evidence.orderId} · ${evidence.totalDisplay} · nonce ${evidence.proofNonce} · separate checkout ${evidence.guardrailOrderId} committed`,
+      fairnessCopy(session),
+      `Integrity · order ${evidence.orderId} · ${evidence.totalDisplay} · nonce ${evidence.proofNonce}`
+        + (checkout ? ` · separate checkout ${checkout} committed` : ''),
       `Receipt ${receiptId(session)} · No throughput or p99 claim · One live run, not a benchmark.`,
       '',
       "Don't trust this post. Ring the bell yourself.",
@@ -1897,15 +1901,15 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
     return lines.join('\n')
   }
   const lines = [
-    linkedInHook(session),
+    linkedInHook(session, classified),
     '',
     'No slides. No spin. Same task. Two live PostgreSQL databases.',
     '',
     `ROUND ${roundNumber} · ${session.round.title}`,
-    `🔴 Lakebase · ${laneReceiptTime(session.lanes.lakebase.elapsed_ms)}`,
-    `🔵 ${session.competitor.short_name} · ${competitorReceiptValue(session)}`,
+    `🔴 Lakebase · ${receiptLaneValue(classified, 'lakebase')}`,
+    `🔵 ${session.competitor.short_name} · ${competitorReceiptValue(session, classified)}`,
     '',
-    fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id),
+    fairnessCopy(session),
     `Receipt ${receiptId(session)} · One live run, not a benchmark.`,
     '',
     "Don't trust this post. Ring the bell yourself.",
@@ -2032,14 +2036,17 @@ function roundFiveBellReceiptPresentation(
   const competitor = roundFiveLanePresentationOrThrow(session, 'competitor')
   const contractComplete = classified.contractComplete
   const towelled = Boolean(session.towel)
+  const alloydb = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: false, alloydb: true })
+  const competitorName = session.round5_setup?.lanes?.competitor?.name ?? session.lanes.competitor.name
   return {
     kind,
     title: ROUND_FIVE_DISPLAY_TITLE,
-    focus: 'EXACT 10,000-CLIENT FAN-IN · 30S HOLD',
+    focus: alloydb ? 'BOTH DATABASES WARM · 10,000 HELD CLIENTS · 30S HOLD' : 'EXACT 10,000-CLIENT FAN-IN · 30S HOLD',
     winner: classified.formalWinner,
-    lakebaseLabel: session.round5_setup?.lanes?.lakebase?.name ?? 'Lakebase',
-    competitorLabel: session.round5_setup?.lanes?.competitor?.name
-      ?? session.lanes.competitor.name,
+    lakebaseLabel: alloydb
+      ? 'Lakebase · fixed 2 CU · direct host awake from arm (untimed)'
+      : session.round5_setup?.lanes?.lakebase?.name ?? 'Lakebase',
+    competitorLabel: alloydb ? `${competitorName} · pool switch at the bell` : competitorName,
     lakebaseValue: lakebase.value,
     competitorValue: competitor.value,
     lakebaseStatus: lakebase.status,
@@ -2110,18 +2117,10 @@ function receiptLaneClocks(
       competitorMs: validLaneClock(lanes?.competitor.elapsed_ms),
     }
   }
-  if (isRoundFive(session)) {
-    const runtime = roundFiveBellRuntime(session)
-    if (runtime) {
-      return {
-        lakebaseMs: validLaneClock(runtime.lanes.lakebase.bell_to_10000_observed_ms),
-        competitorMs: validLaneClock(runtime.lanes.competitor.bell_to_10000_observed_ms),
-      }
-    }
-  }
+  const { evidence } = classifyOutcome(session)
   return {
-    lakebaseMs: validLaneClock(session.lanes.lakebase.elapsed_ms),
-    competitorMs: validLaneClock(session.lanes.competitor.elapsed_ms),
+    lakebaseMs: evidence.lakebase.exactMs,
+    competitorMs: evidence.competitor.exactMs,
   }
 }
 
@@ -2361,14 +2360,14 @@ function receiptPresentationBase(
       focus: priorityLabel(session.corners),
       winner: classified.formalWinner,
       ...stackLaneLabels(session),
-      lakebaseValue: towelLaneValue(session, 'lakebase'),
-      competitorValue: towelLaneValue(session, 'competitor'),
-      lakebaseStatus: towelVerifiedMs(session, 'lakebase') !== null ? 'EXACT VERIFIED' : towelLowerBoundMs(session, 'lakebase') !== null ? 'UNFINISHED · LOWER BOUND' : 'NO EXACT RESULT',
-      competitorStatus: session.lanes.competitor.state === 'not_supported' ? 'NOT SUPPORTED · N/A' : towelVerifiedMs(session, 'competitor') !== null ? 'EXACT VERIFIED' : towelLowerBoundMs(session, 'competitor') !== null ? 'UNVERIFIED WHEN STOPPED · LOWER BOUND' : 'NO EXACT RESULT',
+      lakebaseValue: receiptLaneValue(classified, 'lakebase'),
+      competitorValue: receiptLaneValue(classified, 'competitor'),
+      lakebaseStatus: receiptLaneStatus(session, classified, 'lakebase'),
+      competitorStatus: receiptLaneStatus(session, classified, 'competitor'),
       competitorCapabilityGap: classified.evidence.shape === 'capability_gap',
       verdictLabel: 'TOWEL RESULT · THIS ROUND',
       verdict: classified.headline,
-      fairness: fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id),
+      fairness: fairnessCopy(session),
       measuredAt: session.towel.requested_at,
       verifiedStamp: 'TOWELED LIVE',
       receiptLabel: 'BOUT RECEIPT',
@@ -2414,16 +2413,16 @@ function receiptPresentationBase(
     title: session.round.title,
     focus: priorityLabel(session.corners),
     winner: classified.formalWinner,
-    lakebaseValue: laneReceiptTime(session.lanes.lakebase.elapsed_ms),
-    competitorValue: competitorReceiptValue(session),
-    lakebaseStatus: session.lanes.lakebase.status,
-    competitorStatus: session.lanes.competitor.status,
+    lakebaseValue: receiptLaneValue(classified, 'lakebase'),
+    competitorValue: competitorReceiptValue(session, classified),
+    lakebaseStatus: receiptLaneStatus(session, classified, 'lakebase'),
+    competitorStatus: receiptLaneStatus(session, classified, 'competitor'),
     competitorCapabilityGap: session.lanes.competitor.state === 'not_supported',
     verdictLabel: classified.contractComplete
       ? 'RESULT DECLARED · THIS ROUND'
       : 'NO RESULT DECLARED · THIS ROUND',
     verdict: classified.headline,
-    fairness: fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id),
+    fairness: fairnessCopy(session),
     measuredAt: measuredAt(session),
     verifiedStamp: classified.contractComplete ? 'VERIFIED LIVE' : 'NOT DECLARED',
     receiptLabel: 'BOUT RECEIPT',
@@ -2444,10 +2443,12 @@ function receiptPresentationBase(
     // the checkout into Delta, so each lane is named by its stack, and the order both
     // lanes had to deliver travels with the receipt, with its separate checkout.
     const evidence = liveOrderEvidence(session.lanes.lakebase)
+    const checkout = confirmedRoundSixCheckout(session)
     return {
       ...receipt,
       ...stackLaneLabels(session),
-      integrityDetail: `INTEGRITY · ORDER ${evidence.orderId} · ${evidence.totalDisplay} · NONCE ${evidence.proofNonce} · SEPARATE CHECKOUT ${evidence.guardrailOrderId} COMMITTED`,
+      integrityDetail: `INTEGRITY · ORDER ${evidence.orderId} · ${evidence.totalDisplay} · NONCE ${evidence.proofNonce}`
+        + (checkout ? ` · SEPARATE CHECKOUT ${checkout} COMMITTED` : ' · SEPARATE CHECKOUT NOT CONFIRMED'),
     }
   }
   return receipt
@@ -3632,7 +3633,7 @@ function finaleLatestProof(session: DemoSession): string {
   if (session.lanes.competitor.state !== 'not_supported') {
     clocks.push(`${roundSixLaneLabel(session, 'competitor')} ${finaleLaneTime(session, 'competitor')}`)
   }
-  const verdict = session.remembered_result?.trim()
+  const verdict = classifyOutcome(session).headline
   return verdict ? `${clocks.join(' · ')} · ${verdict}` : clocks.join(' · ')
 }
 
@@ -3729,7 +3730,7 @@ export function finaleLaneBars(result: RoundResult | null): FinaleLaneBars {
     case 'lakebase_faster':
     case 'competitor_faster':
     case 'tie': {
-      if (result.lakebaseIsLowerBound || result.opponentIsLowerBound) {
+      if (result.lakebaseIsLowerBound || result.opponentIsLowerBound || lb === null || op === null) {
         // A winner the towel stopped short: the other lane's floor has no exact
         // denominator, so neither track gets a proportional fill.
         return {
@@ -3737,12 +3738,10 @@ export function finaleLaneBars(result: RoundResult | null): FinaleLaneBars {
           opponent: stated(op, result.opponentIsLowerBound, 'UNVERIFIED'),
         }
       }
-      const slower = Math.max(lb ?? 0, op ?? 0)
+      const slower = Math.max(lb, op)
       return {
-        lakebase: lb === null ? empty('UNVERIFIED') : { share: slower > 0 ? lb / slower : 1, label: summaryDuration(lb) },
-        opponent: op === null
-          ? empty('—')
-          : { share: slower > 0 ? op / slower : 1, label: summaryDuration(op) },
+        lakebase: { share: slower > 0 ? lb / slower : 1, label: summaryDuration(lb) },
+        opponent: { share: slower > 0 ? op / slower : 1, label: summaryDuration(op) },
       }
     }
     case 'lakebase_finished':
@@ -4007,7 +4006,7 @@ async function renderFinaleCard(
 
   // The verdict banner: the latest live proof, as the server declared it. Round 6
   // races two lanes now, so one lane's clock alone would be half the result.
-  const verdict = session.remembered_result?.trim()
+  const verdict = classifyOutcome(session).headline
   context.fillStyle = RED
   context.fillRect(46, 470, 1108, 54)
   context.fillStyle = YELLOW
@@ -4132,6 +4131,14 @@ function App() {
   const [sound, setSound] = useState(initialProgress.sound)
   const [titleMusicPlaying, setTitleMusicPlaying] = useState(false)
   const [scorecard, setScorecard] = useState<ScorecardEntry[]>(loadScorecard)
+  const recordProof = useCallback((snapshot: DemoSession) => {
+    const entry = scorecardEntry(snapshot)
+    if (!entry) return
+    setScorecard((current) => [
+      ...current.filter((candidate) => candidate.session_id !== entry.session_id),
+      entry,
+    ])
+  }, [])
   const [commentaryOpen, setCommentaryOpen] = useState(true)
   const [roundFiveCleanupPending, setRoundFiveCleanupPending] = useState(false)
   const [armCancelPending, setArmCancelPending] = useState(false)
@@ -4408,13 +4415,7 @@ function App() {
             ? 'title'
             : sessionStage(incoming, initialActiveSession.resumeStage)
           navigate(restoredStage, 'card', 'replace')
-          const entry = scorecardEntry(incoming)
-          if (entry) {
-            setScorecard((current) => [
-              ...current.filter((candidate) => candidate.session_id !== entry.session_id),
-              entry,
-            ])
-          }
+          recordProof(incoming)
           setSessionRestorePending(false)
         })
         .catch((cause) => {
@@ -4441,7 +4442,7 @@ function App() {
       active = false
       if (retryTimer !== undefined) window.clearTimeout(retryTimer)
     }
-  }, [initialActiveSession, navigate, uiReview])
+  }, [initialActiveSession, navigate, recordProof, uiReview])
 
   useEffect(() => {
     saveSetupProgress({
@@ -4619,13 +4620,7 @@ function App() {
               setLiveEvidenceConnected(true)
               setError((current) => isStreamError(current) ? null : current)
             }
-            const entry = scorecardEntry(reconciled)
-            if (entry) {
-              setScorecard((current) => [
-                ...current.filter((candidate) => candidate.session_id !== entry.session_id),
-                entry,
-              ])
-            }
+            recordProof(reconciled)
             if (
               (stageRef.current === 'matchup' || stageRef.current === 'ready')
               && reconciled.state === 'failed'
@@ -4732,23 +4727,14 @@ function App() {
           return
         }
         if (event.event === 'redo_failed') setError(event.payload.message)
-        if (event.event === 'run_finished') {
-          const entry = scorecardEntry(event.payload.session)
-          if (entry) {
-            setScorecard((current) => [
-              ...current.filter((candidate) => candidate.session_id !== entry.session_id),
-              entry,
-            ])
-          }
-        }
-        if (event.event === 'towel_finished') {
-          const entry = scorecardEntry(event.payload.session)
-          if (entry) {
-            setScorecard((current) => [
-              ...current.filter((candidate) => candidate.session_id !== entry.session_id),
-              entry,
-            ])
-          }
+        // Next can close this stream as soon as a towel freezes the clocks.
+        // Refresh the same row on settlement; Round 5 settles on cleanup_update.
+        if (
+          event.event === 'run_finished' || event.event === 'towel_started'
+          || event.event === 'towel_update' || event.event === 'towel_finished'
+          || (event.event === 'cleanup_update' && event.payload.session.towel)
+        ) {
+          recordProof(event.payload.session)
         }
         if (event.event === 'cooldown_ready') {
           setScorecard((current) => current.map((entry) => (
@@ -4794,7 +4780,7 @@ function App() {
       if (reconciliationTimer !== undefined) window.clearTimeout(reconciliationTimer)
       unsubscribe()
     }
-  }, [sessionId, uiReview, navigate, setArmStatus])
+  }, [sessionId, uiReview, navigate, recordProof, setArmStatus])
 
   function changePrimary(id: PersonaId) {
     if (sound) playCursor()
@@ -5388,10 +5374,19 @@ function App() {
       && (session.state !== 'running' || session.towel)
     ) return
     const sessionId = session.id
+    // The response can beat the stream or arrive after it has already settled.
+    const acceptResponse = (incoming: DemoSession) => {
+      const current = sessionRef.current
+      if (current?.id !== sessionId) return
+      const selected = selectRound4Session(current, incoming)
+      if (!selected || selected === current) return
+      sessionRef.current = selected
+      setSession(selected)
+      recordProof(selected)
+    }
     setError(null)
     try {
-      const latest = await api.throwTowel(sessionId)
-      setSession((current) => selectRound4Session(current, latest))
+      acceptResponse(await api.throwTowel(sessionId))
     } catch (cause) {
       const refusal = cause instanceof Error ? cause.message : 'The towel request could not be accepted.'
       // A towel that loses the race with the finish is refused (409 "The bout
@@ -5400,7 +5395,7 @@ function App() {
       // and say something only when the towel is still owed.
       try {
         const latest = await api.getSession(sessionId)
-        setSession((current) => selectRound4Session(current, latest))
+        acceptResponse(latest)
         const stillOwed = retryingNonRoundFiveCleanup
           ? latest.towel?.state === 'failed'
           : latest.state === 'running' && !latest.towel
@@ -5793,6 +5788,12 @@ function Setup(props: {
     : selectedRound.id === ROUND_FIVE_ID
       ? roundFiveFightCardOpening(primaryPersona.id, props.competitor)
       : `This round: ${selectedRound.title}. Read it through the ${primaryPersona.role} lens; stop only when the application verifies the outcome.`
+  const startCondition = selectedRound.id === ROUND_FIVE_ID && selectedRound.round5_protocol === ROUND_FIVE_BELL_PROTOCOL
+    ? byCompetitor(props.competitor, {
+        aurora: null, rds: null, azure: null,
+        alloydb: `${ROUND_FIVE_ALLOYDB_START} The bell starts AlloyDB’s pool switch and both clocks to 10,000 held clients. ${ROUND_FIVE_ALLOYDB_GATE}`,
+      })
+    : null
   const sceneNumber = { opponent: 1, lead: 2, lenses: 3, card: 4 }[props.scene]
   const sceneLabel = { opponent: 'Choose opponent', lead: 'Lead voice', lenses: 'Supporting lenses', card: 'Fight card' }[props.scene]
   const refusal = prepareRefusal({
@@ -5958,7 +5959,10 @@ function Setup(props: {
             )}
             <div className="persona-dialogue">
               <div className="dialogue-team" aria-label="People at ringside">{[primaryPersona, ...secondaryPersonas].map((persona) => <img src={persona.portrait} alt={persona.role} key={persona.id} />)}</div>
-              <p><span>{primaryPersona.nickname} says:</span>“{selectedOpening}”</p>
+              <p>
+                <span>{primaryPersona.nickname} says:</span>“{selectedOpening}”
+                {startCondition && <><br />{startCondition}</>}
+              </p>
             </div>
             <div className="card-actions">
               {/* Why the last press failed, as the bar's own first row. In the column
@@ -6535,9 +6539,9 @@ function RoundFiveEvidenceDetails({ session }: { session: DemoSession }) {
         </div>
       </section>
       <div className="round5-fairness" aria-label="Round 5 fair proof contract">
-        <strong>PHASE 2 FAIRNESS</strong>
+        <strong>{v4 ? 'BELL FAIRNESS' : 'PHASE 2 FAIRNESS'}</strong>
         <span>{legacy ? 'Current 10,000-client target not recorded' : `${session.fairness.target_clients_per_lane?.toLocaleString('en-US') ?? 'N/A'} target clients / lane`}</span>
-        <span>{legacy ? 'Legacy scorecard decoded' : `${session.fairness.hold_seconds ?? 'N/A'}s common hold · up to ${roundFiveLoginRetryBudget(session)} retried logins / lane`}</span>
+        <span>{legacy ? 'Legacy scorecard decoded' : `${session.fairness.hold_seconds ?? 'N/A'}s ${v4 ? 'hold per lane' : 'common hold'} · up to ${roundFiveLoginRetryBudget(session)} retried logins / lane`}</span>
         <span>{v4 ? 'Two isolated physical runners' : 'Identical neutral runner'} · {session.fairness.runner ?? 'N/A'}</span>
         <span>TLS {session.fairness.tls ?? 'N/A'} · timeout {session.fairness.timeout ?? 'N/A'}</span>
       </div>
@@ -7044,8 +7048,8 @@ export function RoundFiveProof({
               </>
             ) : towelled ? (
               <>
-                <div className="remembered" role="status" aria-label="Round 5 setup status" aria-atomic="true">
-                  <span>{oneSidedSetupLead}</span>
+                <div className="remembered" role="status" aria-label={bellRuntime ? 'Round 5 fan-in status' : 'Round 5 setup status'} aria-atomic="true">
+                  <span>{bellRuntime ? 'Bout stopped · Clocks to 10,000 clients frozen' : oneSidedSetupLead}</span>
                   <strong data-length={verdictLength(oneSidedSetupTowel
                     ? 'No declared winner · comparison incomplete · margin N/A'
                     : classified.headline)}>{oneSidedSetupTowel
@@ -7373,7 +7377,7 @@ export function Proof({
   // A lane toweled before its clock started (Round 4 or 6 before its bell) has
   // no lower bound to show and is untimed, not zero.
   const untimed = (laneId: LaneId) => session.lanes[laneId].state === 'towelled'
-    && towelLowerBoundMs(session, laneId) === null
+    && classified.evidence[laneId].lowerBoundMs === null
   return (
     <main className="proof-screen" data-session-state={liveEvidenceInterrupted ? 'offline' : session.state}>
       <header className="proof-header">
@@ -7386,27 +7390,27 @@ export function Proof({
       </header>
       <div className="proof-lanes">
         <Lane
-          lane={session.lanes.lakebase}
+          lane={roundSixDisplayLane(session, 'lakebase')}
           fallbackLabel="Lakebase"
           fighterLabel="LB"
           corner="red"
           sessionState={session.state}
           liveEvidenceConnected={liveEvidenceConnected}
           uiReview={uiReview}
-          censoredMs={towelLowerBoundMs(session, 'lakebase') ?? undefined}
+          censoredMs={classified.evidence.lakebase.lowerBoundMs ?? undefined}
           notTimed={untimed('lakebase')}
           stack={stack('lakebase')}
         />
         <div className="lane-rule" aria-hidden="true"><span>VS</span></div>
         <Lane
-          lane={session.lanes.competitor}
+          lane={roundSixDisplayLane(session, 'competitor')}
           fallbackLabel={competitor}
           fighterLabel={fighterLabelForName(competitor)}
           corner="blue"
           sessionState={session.state}
           liveEvidenceConnected={liveEvidenceConnected}
           uiReview={uiReview}
-          censoredMs={towelLowerBoundMs(session, 'competitor') ?? undefined}
+          censoredMs={classified.evidence.competitor.lowerBoundMs ?? undefined}
           notTimed={untimed('competitor')}
           stack={stack('competitor')}
           unsupportedLabel={racesAwsLane ? 'Not installed' : undefined}
@@ -7556,6 +7560,8 @@ function TowelProgress({ session, onRetry }: { session: DemoSession; onRetry: ()
         : CLEANUP_ABANDONED_TITLE
   const detail = failed
     ? towel.cleanup_failure ?? CLEANUP_ABANDONED_FALLBACK
+    : roundFiveBellRuntime(session)
+      ? 'Time to 10,000 held clients and hold checks preserved · No declared winner · Margin N/A'
     : roundFive
       ? towel.state === 'stopping'
         ? 'Freezing exact setup stops and censored post-T0 lower bounds · No declared winner · comparison incomplete · margin N/A'
@@ -7887,6 +7893,11 @@ function replaySteps(session: DemoSession): ReplayStep[] {
     const azureFive = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: true, alloydb: false })
     const alloydbFive = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: false, alloydb: true })
     const runnerShape = byCompetitor(session.competitor.id, { aurora: 'c7i.2xlarge', rds: 'c7i.2xlarge', azure: 'Standard_D8ls_v7', alloydb: 'c3-highcpu-8' })
+    const retainedClients: ReplayCall = {
+      label: 'run_lane_v3',
+      code: 'Workers open pooled clients in waves → authenticate and retain exactly 10,000 clients',
+      note: 'The server stops the clock at its observation of 10,000 held at once. Workers run 64 sampled queries during the 30-second hold.',
+    }
     const burstContract: ReplayCall[] = legacy
       ? [
           { label: 'Legacy scorecard', code: 'Decoded successfully · current 10,000-client fan-in evidence not recorded', note: 'No current fan-in result is inferred from legacy fields.' },
@@ -7894,14 +7905,14 @@ function replaySteps(session: DemoSession): ReplayStep[] {
       : [
           { label: 'Exact client fan-in', code: `10,000 authenticated held clients / lane · up to ${roundFiveLoginRetryBudget(session)} retried logins / lane` },
           { label: v4 ? 'Authoritative bell' : 'Shared release', code: v4 ? 'one server T0 → release both independent physical lane gates' : 'one monotonic T0 → alternating equal waves for both lanes', note: 'Every provider and ramp delay remains scored.' },
-          { label: 'Common hold', code: `10,000 clients / lane held for at least 30s · ${ROUND_FIVE_SAMPLED_QUERIES} held-connection checks / lane` },
+          { label: v4 ? 'Hold per lane' : 'Common hold', code: `10,000 clients / lane held for at least 30s · ${ROUND_FIVE_SAMPLED_QUERIES} held-connection checks / lane` },
           { label: 'Multiplexing check', code: 'separate direct observers count dedicated-role PostgreSQL backend PIDs', note: 'This is not a transaction-throughput test.' },
         ]
     return [
       {
         summary: legacy
           ? 'This stored scorecard predates the current 10,000-client fan-in contract. Its compatible fields decoded without being presented as current fan-in evidence.'
-          : `Automatic warming measured one sealed ${runnerShape} per physical 10,000-client lane before the bell.`,
+          : `${alloydbFive ? `${ROUND_FIVE_ALLOYDB_START} ` : ''}One sealed ${runnerShape} runner was prepared per physical 10,000-client lane before the bell.`,
         shared: [
           { label: 'Application API', code: 'POST /api/sessions/<session>/run' },
           { label: v4 ? 'Bell gate' : 'Setup start barrier', code: v4 ? 'durable bell transaction → one server T0 → release both lane tasks' : 'time.monotonic_ns() → release both setup workflows', note: alloydbFive
@@ -7921,34 +7932,35 @@ function replaySteps(session: DemoSession): ReplayStep[] {
       },
       {
         summary: alloydbFive
-          ? 'Lakebase scheduled its retained first client at the bell. AlloyDB switched on its managed connection pool first and dispatched only once port 6432, checked from its runner, committed a transaction.'
+          ? 'Lakebase dispatched its runner at the bell. AlloyDB’s clock includes the pool switch, the runner’s separate probe and verification of the operation and instance settings.'
           : azureFive
-          ? 'Lakebase scheduled its retained first client at the bell. Azure switched on its built-in PgBouncer first and dispatched only once port 6432 committed a transaction.'
-          : v4 ? 'Lakebase scheduled its retained first client at the bell. AWS called CreateDBProxy first and dispatched only after its exact control-plane gate.' : 'Lakebase validated its included pool. The selected AWS reference path needed nine journaled resource mutations, then drained and rebound its setup target before fan-in.',
+          ? 'Lakebase dispatched its runner at the bell. Azure switched on its built-in PgBouncer, checked port 6432 and raised its client limit before releasing clients.'
+          : v4 ? 'Lakebase dispatched its runner at the bell. AWS called CreateDBProxy first and released clients only after its exact control-plane gate.' : 'Lakebase validated its included pool. The selected AWS reference path needed nine journaled resource mutations, then drained and rebound its setup target before fan-in.',
         lakebase: v4 ? [
-          // Google's runner switches the wait off: its App holds the endpoint awake from the arm.
           alloydbFive
-            ? { label: 'run_lane_v3', code: 'Client 1 → pooled transaction → retain → fan in clients 2–10,000' }
-            : { label: 'run_lane_v3', code: 'Client 1 → pooled transaction → retain → fan in clients 2–10,000', note: 'Rung 30 s or more after the fight card was prepared, the runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock: its compute suspends a minute after its last query.' },
+            ? { label: 'Untimed wake', code: 'Direct host → SELECT 1 every 15 seconds from arm through the ramp', note: 'Lakebase is fixed at 2 CU while awake. This connection is not one of the 10,000 pooled clients.' }
+            : { label: 'Conditional wake', code: 'After 30s from arm, check the direct host before opening pooled clients', note: 'Rung 30 s or more after the fight card was prepared, the runner first has Lakebase answer one query on a direct connection, on Lakebase’s clock: its compute suspends a minute after its last query.' },
+          retainedClients,
         ] : [
           { label: 'validating_host', code: 'Check the built-in Lakebase pooled endpoint' },
           { label: 'verifying_transaction', code: 'Fresh pooled connection → full application transaction' },
         ],
         competitor: alloydbFive ? [
-          { label: 'switching_on_pool', code: 'journal intent → AlloyDB: instances.patch(connectionPoolConfig.enabled = true, max_client_connections = 10,100)', note: 'First timed GCP mutation; the pool and its client limit in one update.' },
-          { label: 'waiting_for_pooled_port', code: 'Client 1 on 6432, from the lane’s runner: TLS (sslmode=require) + login + committed transaction', note: 'The pool answers on the private address only, so the gate runs on the runner.' },
-          { label: 'run_lane_v3', code: 'Client 1 → pooled transaction → retain → fan in clients 2 to 10,000' },
+          { label: 'switching_on_pool', code: 'journal intent → AlloyDB: instances.patch(connectionPoolConfig.enabled = true, max_client_connections = 10,100)', note: 'The pool was off before the bell. Its switch and client limit are one timed instance update.' },
+          { label: 'waiting_for_pooled_port', code: 'Separate probe on 6432, from the lane’s runner: TLS (sslmode=require) + login + committed transaction → connection closed', note: 'The private port can answer before the update completes. The probe is not retained or counted among the 10,000 clients.' },
+          { label: 'Release gate', code: 'AlloyDB.operations.get → operation succeeded + probe committed and closed → instances.get → pool enabled, client limit 10,100, no update in progress', note: 'All three checks must pass before the runner releases retained clients.' },
+          retainedClients,
         ] : azureFive ? [
           { label: 'switching_on_pgbouncer', code: 'journal intent → ARM: pgbouncer.enabled = true', note: 'First timed Azure mutation.' },
-          { label: 'waiting_for_pooled_port', code: 'Client 1 on 6432: TLS verify-full + login + committed transaction' },
+          { label: 'waiting_for_pooled_port', code: 'Separate probe on 6432: TLS verify-full + login + committed transaction → connection closed' },
           { label: 'raising_client_limit', code: 'ARM: pgbouncer.max_client_conn = 10,100', note: 'Azure accepts it only once PgBouncer is on.' },
-          { label: 'run_lane_v3', code: 'Client 1 → PgBouncer transaction → retain → fan in clients 2–10,000' },
+          retainedClients,
         ] : v4 ? [
           { label: 'creating_proxy', code: 'journal intent → RDS.CreateDBProxy', note: 'First timed AWS mutation.' },
           { label: 'freezing_proxy_settings', code: 'journal: proxy_target_group' },
           { label: 'registering_proxy_target', code: 'journal: proxy_target' },
           { label: 'verifying_proxy', code: 'Exact identity + target + role + auth + TLS + VPC + subnet + security-group gate' },
-          { label: 'run_lane_v3', code: 'Client 1 → Proxy transaction → retain → fan in clients 2–10,000' },
+          retainedClients,
         ] : [
           { label: 'creating_proxy_network', code: 'journal: proxy_security_group' },
           { label: 'freezing_proxy_egress', code: 'journal: proxy_default_egress' },
@@ -7971,7 +7983,7 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           : azureFive
           ? 'Both clocks started at the bell. Lakebase never waited for PgBouncer; the Azure lane dispatched at its own exact gate.'
           : v4 ? 'Both clocks started at the bell. Lakebase never waited for Proxy readiness; the AWS lane dispatched at its own exact gate.' : 'Each supporting setup clock stopped at its own exact pooled-path gate. Only after both were ready could the primary shared fan-in clock start.',
-        shared: [{ label: 'Stop rule', code: 'event: lane_update · activity.phase=setup_stop · setup_elapsed_ms=<exact scored elapsed>' }],
+        shared: [{ label: 'Supporting setup stop', code: 'event: lane_update · activity.phase=setup_stop · setup_elapsed_ms=<setup elapsed>' }],
         lakebase: [
           { label: v4 ? 'Gate lakebase_dispatch_eligibility' : 'Gate lakebase_fresh_pooled_transaction', code: v4 ? 'warm_launch_capsule_current=true · pooled_endpoint_binding_exact=true' : 'fresh_pooled_path_verified=true · runner_verify_full_transaction=true' },
           { label: 'Supporting clock boundary', code: 'Setup T0 → exact Lakebase setup stop gate', note: roundFiveSetupStopEvidenceNote(session, 'lakebase') },
@@ -8135,16 +8147,20 @@ function replaySteps(session: DemoSession): ReplayStep[] {
     const lakebase = session.lanes.lakebase
     const competitor = session.lanes.competitor
     const order = liveOrderEvidence(lakebase)
+    const checkout = confirmedRoundSixCheckout(session)
     const exactRead = (lane: LaneSnapshot, history: string): ReplayCall => ({
       label: lane.state === 'verified' ? 'Exact order read' : 'Exact order not read',
       code: `${order.orderId} · ${order.totalDisplay} · nonce ${order.proofNonce}`,
       note: `${laneEvidenceText(lane, 'reads')} reads of ${history} · largest gap between reads ${replayMsText(lane, 'max_read_gap_ms')}`,
     })
-    const guardrail = (lane: LaneSnapshot): ReplayCall => ({
+    const guardrail = (lane: LaneSnapshot): ReplayCall => checkout ? {
       label: 'Separate checkout',
       code: `commit ${replayMsText(lane, 'checkout_guardrail_commit_ms')} · read back ${replayMsText(lane, 'checkout_guardrail_read_ms')}`,
-      note: `Order ${laneEvidenceText(lane, 'checkout_guardrail_order_id')}, a second order the source had to commit and return exactly while the first was carried.`,
-    })
+      note: `Order ${checkout}, a second order the source had to commit and return exactly while the first was carried.`,
+    } : {
+      label: 'Separate checkout',
+      code: 'Not confirmed across participating sources',
+    }
     const untimedOpponent: ReplayCall[] = [
       {
         label: 'No call by design',
@@ -8160,7 +8176,9 @@ function replaySteps(session: DemoSession): ReplayStep[] {
     const gcp = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: false, alloydb: true })
     return [
       {
-        summary: `Before the bell ${gcp ? 'the Datastream stream' : azure ? 'Azure’s data flow' : 'AWS’s pipeline'} was confirmed parked, Lakebase’s change feed was confirmed streaming, and both sources read the baseline order, so each clock could only measure this bout’s checkout.`,
+        summary: awsLane
+          ? `Before the bell ${gcp ? 'the Datastream stream' : azure ? 'Azure’s data flow' : 'AWS’s pipeline'} was confirmed parked, Lakebase’s change feed was confirmed streaming, and both sources read the baseline order, so each clock could only measure this bout’s checkout.`
+          : 'Before the bell Lakebase’s change feed was confirmed streaming and its source read the baseline order.',
         shared: [
           { label: 'Application API', code: 'POST /api/sessions/<session>/run' },
           { label: 'Live result stream', code: 'GET /api/sessions/<session>/events?after=<sequence>  (SSE)' },
@@ -8187,22 +8205,24 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           : untimedOpponent,
       },
       {
-        summary: gcp
-          ? 'One bell committed the same checkout on both sources and cold started the Datastream stream and its Spark batch. Both clocks start here.'
+        summary: !awsLane
+          ? 'The bell committed the checkout on Lakebase. Only its clock started.'
+          : gcp
+          ? 'One bell committed the same checkout on both sources, requested a Datastream resume and immediately submitted the Spark batch. Both clocks start here.'
           : azure
           ? 'One bell committed the same checkout on both sources and cold started Azure’s Data Factory data flow. Both clocks start here.'
           : 'One bell committed the same checkout on both sources and cold started AWS’s DMS task and Glue job. Both clocks start here.',
-        shared: [
-          { label: 'Bell', code: gcp ? 'INSERT the checkout on every source + start the Datastream stream, then the Spark batch' : azure ? 'INSERT the checkout on every source + start the Data Factory data flow' : 'INSERT the checkout on every source + start AWS DMS and Glue' },
+        shared: awsLane ? [
+          { label: 'Bell', code: gcp ? 'INSERT the checkout on every source + request Datastream resume, then immediately submit Spark' : azure ? 'INSERT the checkout on every source + start the Data Factory data flow' : 'INSERT the checkout on every source + start AWS DMS and Glue' },
           { label: 'Commit skew', code: metricDisplay(session, 'commit_skew_ms'), note: 'How far apart the sources acknowledged the checkout. Recorded, never scored: each clock contains its own commit.' },
-        ],
+        ] : [{ label: 'Bell', code: 'INSERT the checkout on Lakebase' }],
         lakebase: [
           { label: 'commit', code: `Commit order ${order.orderId} (${order.totalDisplay})`, note: `Acknowledged at ${replayMsText(lakebase, 'commit_ack_ms')}` },
         ],
         competitor: awsLane && gcp
           ? [
               { label: 'commit', code: `Commit order ${order.orderId} (${order.totalDisplay})`, note: `Acknowledged at ${replayMsText(competitor, 'commit_ack_ms')}` },
-              { label: 'starting', code: 'Datastream.streams.patch(state=RUNNING) → first file lands → Dataproc.batches.create(<merge job>)', note: `Batch ${laneEvidenceText(competitor, 'spark_batch')} merges the stream’s files into the lane’s Delta table.` },
+              { label: 'starting', code: 'Datastream.streams.patch(state=RUNNING) → Dataproc.batches.create(<merge job>)', note: `Spark batch ${laneEvidenceText(competitor, 'spark_batch')} is submitted immediately after the resume request, without waiting for a file. It merges the stream’s files into the lane’s Delta table.` },
             ]
           : awsLane && azure
           ? [
@@ -8217,7 +8237,10 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           : untimedOpponent,
       },
       {
-        summary: 'One verifier read both Delta histories every second, on the same SQL warehouse. Each clock stopped at that lane’s first read of the exact order as one insert, and each source also committed a separate checkout.',
+        summary: (awsLane
+          ? 'One verifier read both Delta histories every second, on the same SQL warehouse. Each clock stopped at that lane’s first read of the exact order as one insert.'
+          : 'Lakebase’s clock stopped at the first exact read of the order in Delta.')
+          + (checkout ? ' Each participating source also committed a separate checkout.' : ''),
         shared: [
           { label: 'Stop rule', code: 'First read that returns the exact order id and proof nonce as exactly one insert' },
         ],
@@ -8236,7 +8259,7 @@ function replaySteps(session: DemoSession): ReplayStep[] {
         ],
         competitor: awsLane && gcp
           ? [
-              { label: 'Source commit time', code: laneEvidenceText(competitor, 'committed_at'), note: `Stream resumed ${laneEvidenceText(competitor, 'stream_started_at')} · Spark batch applied it at ${laneEvidenceText(competitor, 'spark_applied_at')}` },
+              { label: 'Source commit time', code: laneEvidenceText(competitor, 'committed_at'), note: `Stream resume requested ${laneEvidenceText(competitor, 'stream_started_at')} · Spark batch applied it at ${laneEvidenceText(competitor, 'spark_applied_at')}` },
             ]
           : awsLane && azure
           ? [
@@ -8298,6 +8321,7 @@ export function InstantReplay({ session, roundNumber, onClose }: { session: Demo
   const skew = receiptStartSkewDisplay(session)
   const steps = replaySteps(session)
   const tape = replayTape(session)
+  const sequence = tape.state === 'verified' ? 'Exact proof sequence' : 'Required proof sequence · Incomplete'
   // A capability round never releases a second lane, so there is no gap between
   // lane start times to report. Naming the untimed opponent is honest; printing
   // a start gap for a race that did not happen is not.
@@ -8350,7 +8374,7 @@ export function InstantReplay({ session, roundNumber, onClose }: { session: Demo
               {(['lakebase', 'competitor'] as LaneId[]).map((laneId) => {
                 const lane = isRoundFive(session)
                   ? roundFiveArenaLane(session, laneId)
-                  : session.lanes[laneId]
+                  : roundSixDisplayLane(session, laneId)
                 return (
                   <article key={laneId} data-corner={laneId === 'lakebase' ? 'red' : 'blue'} data-state={lane.state}>
                     <strong>{lane.name}</strong>
@@ -8361,9 +8385,9 @@ export function InstantReplay({ session, roundNumber, onClose }: { session: Demo
                 )
               })}
             </section>
-            <section className="replay-proof-sequence" aria-label="Exact proof sequence">
+            <section className="replay-proof-sequence" aria-label={sequence}>
               <header>
-                <strong>{tape.state === 'verified' ? 'Exact proof sequence' : 'Required proof sequence · Incomplete'}</strong>
+                <strong>{sequence}</strong>
                 <span>Placeholders shown · No secrets</span>
               </header>
               {steps.map((step, index) => {
@@ -8390,7 +8414,7 @@ export function InstantReplay({ session, roundNumber, onClose }: { session: Demo
             )}
             <CapacityDisclosure session={session} embedded />
             <dl className="replay-facts">
-              <div><dt>Fair start</dt><dd>{fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id)}</dd></div>
+              <div><dt>Fair start</dt><dd>{fairnessCopy(session)}</dd></div>
               {untimedOpponent
                 ? (
                   <div><dt>Opponent lane</dt><dd>Not timed<small>{roundFourUnsupportedReason(session.lanes.competitor)}</small></dd></div>
@@ -9315,7 +9339,9 @@ function FinaleRow({ beat, result, record, latest, opponent, opponentId }: {
   // Keep the finale scorecard concise; hold/check details remain on the Round 5 receipt.
   const proofOpponent = result?.opponentId ?? opponentId
   const proof = beat.roundId === 'survive_connection_spike'
-    ? '10,000 clients held / lane · multiplexing proved'
+    ? result?.status === 'no_result' || result?.status === 'abandoned'
+      ? 'A 30s hold is required on each lane'
+      : '10,000 clients held / lane · multiplexing proved'
     : proofOpponent
       ? byCompetitor(proofOpponent, {
           aurora: beat.proof,
@@ -9600,7 +9626,7 @@ export function FinalScorecard({ entries, credits, onBack }: { entries: Scorecar
               <small>{entry.competitor_capability_gap ? `${entry.competitor} · NO LANE BUILT` : `VS ${entry.competitor}`}</small>
             </div>
             <dl>
-              <div><dt>{scorecardProofLabel(entry)}</dt><dd>{scorecardLakebaseValue(entry)} <span>LB</span> · {scorecardCompetitorValue(entry)} <span>{scorecardCompetitorLabel(entry)}</span></dd></div>
+              <div><dt>{scorecardProofLabel(entry)}</dt><dd>{scorecardLakebaseValue(entry)} <span>{entry.lakebase_lower_bound_ms == null ? 'LB' : 'LB · LOWER BOUND'}</span> · {scorecardCompetitorValue(entry)} <span>{scorecardCompetitorLabel(entry)}</span></dd></div>
               {/* An abandoned round finished nothing, so it had nothing to reset,
                   and Rounds 4 to 6 have no reset at all. Printing the reset
                   contract's WATCHING placeholder beside either would claim a
@@ -9686,7 +9712,7 @@ function scorecardProofLabel(entry: ScorecardEntry): string {
   if (entry.round_id === 'put_model_score_in_app') return 'Delta score → exact app read'
   if (entry.round_id === 'survive_connection_spike') {
     if (entry.round5_protocol === ROUND_FIVE_BELL_PROTOCOL) {
-      return 'One bell → exact dual-10K fan-in'
+      return 'One bell → 10,000 held clients'
     }
     if (
       entry.round5_protocol === ROUND_FIVE_FANIN_PROTOCOL
@@ -9722,11 +9748,12 @@ function shortSeconds(milliseconds: number): string {
 const NOT_VERIFIED = 'NOT VERIFIED'
 
 function scorecardLakebaseValue(entry: ScorecardEntry): string {
+  if (entry.lakebase_lower_bound_ms != null) return `>${shortSeconds(entry.lakebase_lower_bound_ms)}`
   return entry.lakebase_ms === null ? NOT_VERIFIED : shortSeconds(entry.lakebase_ms)
 }
 
 function scorecardCompetitorValue(entry: ScorecardEntry): string {
-  if (scorecardIsAbandoned(entry)) return NOT_VERIFIED
+  if (scorecardIsAbandoned(entry) && !entry.competitor_censored) return NOT_VERIFIED
   if (entry.competitor_capability_gap) return 'NOT TIMED'
   if (entry.competitor_ms === null) return NOT_VERIFIED
   return `${entry.competitor_censored ? '>' : ''}${shortSeconds(entry.competitor_ms)}`
@@ -9734,7 +9761,7 @@ function scorecardCompetitorValue(entry: ScorecardEntry): string {
 
 /** What the figure beside the opponent's value actually is. */
 function scorecardCompetitorLabel(entry: ScorecardEntry): string {
-  if (scorecardIsAbandoned(entry)) return `OPP · ${NOT_VERIFIED}`
+  if (scorecardIsAbandoned(entry) && !entry.competitor_censored) return `OPP · ${NOT_VERIFIED}`
   if (entry.competitor_capability_gap) return 'OPP · NO LANE TO TIME'
   if (entry.competitor_censored) return 'OPP · LOWER BOUND'
   if (entry.competitor_ms === null) return `${entry.competitor} · NO EXACT RESULT`
@@ -10313,12 +10340,16 @@ function stateLabel(state: DemoSession['state']): string {
   return state
 }
 
-function fairnessCopy(roundId: RoundId, fanInRoundFive = false, competitorId?: CompetitorId): string {
+function fairnessCopy(session: DemoSession): string {
+  const roundId = session.round.id
   if (roundId === 'put_model_score_in_app') {
     return 'Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read'
   }
   if (roundId === 'analyze_live_orders_without_slowing_checkout') {
-    const condition = competitorId ? roundSixCondition(competitorId) : ROUND_SIX_CONDITION
+    if (session.lanes.competitor.state === 'not_supported') {
+      return 'Lakebase built-in change feed · One source · First exact Delta read stops the clock'
+    }
+    const condition = roundSixCondition(session.competitor.id)
     return `${condition} · One checkout on both sources · Each clock stops at its own first exact Delta read`
   }
   if (roundId === 'wake_idle_app') {
@@ -10331,7 +10362,7 @@ function fairnessCopy(roundId: RoundId, fanInRoundFive = false, competitorId?: C
     return 'Same exact row · One deletion barrier · Eligibility + recovery + verified read timed · Source remains deleted'
   }
   if (roundId === 'survive_connection_spike') {
-    return fanInRoundFive
+    return roundFiveUsesFanIn(session)
       ? 'One server bell starts both independent physical lanes · exactly 10,000 authenticated clients each · 30-second hold, held-connection checks, multiplexing, fairness, telemetry, and cleanup are exact gates'
       : 'Legacy Round 5 scorecard decoded · current 10,000-client fan-in contract not recorded'
   }

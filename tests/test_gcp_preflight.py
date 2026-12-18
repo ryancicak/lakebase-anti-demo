@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from databricks.sdk.errors import NotFound, PermissionDenied
 from test_gcp_api import OWN_RETRIES, PROJECT, client, error, ok, patient, throttled
 
 from server.gcp_api import SERVICE_USAGE, THROTTLE_WAIT_SECONDS, GcpClient, GcpError, Response
@@ -18,6 +19,7 @@ from server.gcp_preflight import (
     ALLOYDB_CLUSTERS_NEEDED,
     CDF_PREVIEW_CHECK,
     CDF_PREVIEW_NAME,
+    CDF_PROBE_PARENT,
     PROJECT_READ_WAIT_SECONDS,
     REQUIRED_PERMISSIONS,
     REQUIRED_PRIVILEGES,
@@ -175,15 +177,51 @@ class Postgres:
         return iter(self.answer)
 
 
-def test_the_preview_is_read_from_the_apis_own_words() -> None:
-    off = check_cdf_preview(SimpleNamespace(postgres=Postgres(
-        RuntimeError("Lakebase CDF APIs are not enabled."))))
+@pytest.mark.parametrize("message", ["Lakebase CDF APIs are not enabled.", "not enabled"])
+def test_the_preview_is_read_from_the_apis_own_words(message) -> None:
+    off = check_cdf_preview(SimpleNamespace(postgres=Postgres(RuntimeError(message))))
     assert not off.ok
     assert CDF_PREVIEW_NAME in (off.remedy or "") and "Previews" in (off.remedy or "")
-    # Any other answer, a not-found for the probe parent or an empty list, means the preview is on.
+    # Both forms of a missing probe parent and a successful list prove the API answered.
+    assert check_cdf_preview(SimpleNamespace(postgres=Postgres(
+        NotFound("Project anti-demo-preflight does not exist")))).ok
     assert check_cdf_preview(SimpleNamespace(postgres=Postgres(
         RuntimeError("NOT_FOUND: CdfConfig not found")))).ok
     assert check_cdf_preview(SimpleNamespace(postgres=Postgres([]))).ok
+
+
+@pytest.mark.parametrize("error", [
+    TimeoutError("read timed out"),
+    ConnectionResetError("reset"),
+    PermissionDenied("not authorized"),
+    RuntimeError("HTTP 503"),
+    RuntimeError("authentication is not enabled"),
+    NotFound(f"No API found for GET /api/2.0/postgres/{CDF_PROBE_PARENT}/cdf-configs"),
+    RuntimeError("NOT_FOUND: workspace not found"),
+    AttributeError("list_cdf_configs"),
+])
+def test_an_unreadable_preview_is_neither_on_nor_waiting_for_an_admin(error):
+    workspace = SimpleNamespace(postgres=Postgres(error))
+    finding = check_cdf_preview(workspace)
+    assert not finding.ok and "could not verify" in finding.detail
+    assert set_preview_apart([finding]) == ([finding], False)
+    with pytest.raises(GcpSetupError, match=CDF_PREVIEW_CHECK):
+        report([finding], echo=lambda _: None)
+
+
+def test_a_timeout_during_the_admin_wait_cannot_release_the_installer():
+    postgres = Postgres(RuntimeError("Lakebase CDF APIs are not enabled."))
+    lines, sleeps = [], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        postgres.answer = TimeoutError("read timed out")
+
+    with pytest.raises(GcpSetupError, match="could not verify.*timed out"):
+        wait_for_cdf_preview(SimpleNamespace(postgres=postgres), profile="p", sleep=sleep,
+                             clock=lambda: sum(sleeps), echo=lines.append, bound_seconds=120)
+    assert sleeps == [30.0] and len(postgres.parents) == 2
+    assert not any(line.startswith("OK") for line in lines)
 
 
 def test_the_installer_prints_the_click_once_and_waits_until_the_preview_is_on() -> None:
@@ -486,6 +524,53 @@ def test_the_zone_and_the_labels_are_held_to_their_grammars() -> None:
     assert "'Cost' is not a label-safe key" in bad.detail
     assert "installation's own" in bad.detail
     assert not check_labels({"team": "demo"}, "team").ok
+
+
+def test_new_policy_and_lease_inputs_cannot_claim_the_recovery_contract():
+    key = "anti-demo-contract"
+    for finding in (check_labels({key: "recovery-v1"}, None), check_labels({}, key)):
+        assert not finding.ok and key in finding.detail
+
+
+@pytest.mark.parametrize("setting", [
+    'policy_labels={"anti-demo-contract"="legacy"}', "lease_date_label=anti-demo-contract",
+])
+def test_offline_contract_validation_on_create_and_destroy(tmp_path, setting):
+    import json
+    import shutil
+
+    terraform = shutil.which("terraform")
+    if not terraform:
+        pytest.skip("needs Terraform")
+    # Only Terraform's built-in resource, no Google provider or remote state.
+    variables = (REPO / "infra/gcp/variables.tf").read_text(encoding="utf-8")
+    section = variables[variables.index('variable "policy_labels"'):
+                        variables.index('variable "operator_cidr"')]
+    (tmp_path / "main.tf").write_text(
+        section + 'resource "terraform_data" "old" { input = [var.policy_labels, '
+        'var.lease_date_label] }\n')
+
+    def plan(*flags):
+        return subprocess.run(
+            [terraform, "plan", "-input=false", "-no-color", *flags],
+            cwd=tmp_path, capture_output=True, text=True, timeout=10,
+            env={"HOME": str(tmp_path), "CHECKPOINT_DISABLE": "1", "TF_IN_AUTOMATION": "1"})
+
+    ordinary = plan()
+    assert ordinary.returncode == 0 and "copy_contract_label_guard" not in ordinary.stdout
+    fresh = plan(f"-var={setting}")
+    assert fresh.returncode == 1 and "anti-demo-contract is reserved" in fresh.stderr, fresh.stderr
+
+    # Without existing state even a variable validation can appear to permit destroy.
+    (tmp_path / "terraform.tfstate").write_text(json.dumps({
+        "version": 4, "serial": 1, "resources": [{
+            "mode": "managed", "type": "terraform_data", "name": "old",
+            "provider": 'provider["terraform.io/builtin/terraform"]',
+            "instances": [{"schema_version": 0, "attributes": {"id": "old"}}],
+        }],
+    }))
+    removal = plan("-destroy", f"-var={setting}")
+    assert removal.returncode == 0 and "1 to destroy" in removal.stdout, removal.stderr
 
 
 def test_run_google_stops_at_the_sign_in_and_otherwise_runs_every_check_in_order() -> None:

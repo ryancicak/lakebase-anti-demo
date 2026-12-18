@@ -108,7 +108,7 @@ def round6_merge_arguments(
     *, source: str, target: str, since: str, run_seconds: float
 ) -> list[str]:
     """The merge job's arguments (`gcp_spark_jobs/round6_merge.py`), from the installer's proof
-    (everything so far, one pass) and the App's bell (the bout's files, kept merging)."""
+    (one backfill file, one pass) and the App's bell (the bout's prefix, kept merging)."""
 
     return ["--source", source, "--target", target, "--since", since,
             "--run-seconds", f"{run_seconds:.0f}"]
@@ -243,9 +243,11 @@ class SparkBatchJob:
         return batch_labels(self.run_id, self.round_key, purpose)
 
     def active_batches(self) -> list[BatchRun]:
+        """Every batch not known to have ended. An unknown state is not a stopped batch."""
+
         runs = (BatchRun.from_api(item) for item in self._api.list_batches(self.region,
                                                                             filter=self.filter))
-        return [run for run in runs if run.active]
+        return [run for run in runs if not run.ended]
 
     def run(self, batch: str) -> BatchRun:
         payload = self._api.get_batch(self.region, batch)
@@ -271,11 +273,19 @@ class SparkBatchJob:
             active = self.active_batches()
             if not active:
                 return cancelled
+            uncertain: list[str] = []
             for run in active:
+                if not run.active or not run.batch_id.strip():
+                    uncertain.append(f"{run.batch_id or '<unnamed>'} ({run.state})")
+                    continue
                 if run.batch_id not in cancelled and run.state != "CANCELLING":
                     self._api.cancel_batch(self.region, run.batch_id)
                     cancelled.append(run.batch_id)
                     say(f"Cancelling the Spark batch {run.batch_id}")
+            if uncertain:
+                raise SparkLaneError(
+                    f"Cannot confirm {self.round_key} is parked: missing batch ID or unknown "
+                    f"state for {', '.join(uncertain)}; these batches may still be billing")
             if self._clock() >= deadline:
                 raise SparkLaneError(f"The Spark batches of {self.round_key} did not stop within "
                                      f"{PARK_BOUND_SECONDS:.0f}s; they are still billing")
@@ -380,9 +390,10 @@ class Round4SparkLane:
         which is the expected wait, so the engine gives it the whole bound and no restart kick.
         """
 
-        active = {run.batch_id for run in await asyncio.to_thread(self._job.active_batches)}
+        active = await asyncio.to_thread(self._job.active_batches)
         head = await self._source.head_version()
-        if self._batch_id in active and self._version is not None and self._version >= head:
+        if (len(active) == 1 and active[0].active and active[0].batch_id == self._batch_id
+                and self._version is not None and self._version >= head):
             return True
         if active:
             await self.park(_quiet)

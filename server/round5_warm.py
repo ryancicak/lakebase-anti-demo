@@ -754,6 +754,11 @@ class Round5LaunchCapsule:
             self.expires_at,
         )
 
+    def bell_deadline(self) -> datetime:
+        """Exclusive cutoff for a bell using this capsule, including dispatch headroom."""
+
+        return self.launch_margin_cliff() - timedelta(seconds=BELL_DISPATCH_HEADROOM_SECONDS)
+
 
 @dataclass(frozen=True, slots=True)
 class Round5WarmPreparation:
@@ -3651,25 +3656,20 @@ class Round5WarmCoordinator:
             already_closed = self._closed
             self._closed = True
             self._wake.set()
-            pending = [
+            pending: list[asyncio.Task[Any]] = [
                 task for task in self._cleanup_tasks.values() if not task.done()
             ]
         if already_closed:
             return
-        # 2. Stop new work: cancel the supervised loop so no further cycle runs. (The
-        #    per-cleanup-task heartbeats live inside each cleanup task, NOT this loop,
-        #    so cancelling the loop does not drop any in-flight cleanup's fence.)
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
+        # 2. Cancel only the supervisor. A submitted GCP harness can take minutes
+        #    to drain under its lease heartbeat, so it shares the cleanup deadline.
+        supervised = self._task
+        if supervised is not None:
+            supervised.cancel()
+            pending.append(supervised)
         self._capsule = None
-        # 3. Wait for every in-flight cleanup task to finish, fence held, but ONLY up to
-        #    a BOUNDED shutdown handoff deadline below the platform graceful-shutdown
-        #    grace. We NEVER cancel these tasks (a cancel cannot stop a shielded AWS
-        #    call and would detach it while dropping the fence). A converge that
-        #    finishes success -> N+1; one that hits fence-loss/exception leaves the slot
-        #    CLEANING for takeover.
+        # 3. Wait once without cancelling cleanup or interrupting the supervisor's
+        #    drain on timeout. Both must retain the fence until their workers stop.
         if pending:
             deadline = self._shutdown_handoff_deadline
             if shutdown_deadline_seconds is not None:
@@ -3690,27 +3690,29 @@ class Round5WarmCoordinator:
                 # the durable CLEANING + leases + heartbeat remain intact for takeover.
                 logger.error(
                     "round5_shutdown_blocked installation_id=%s reason=close_cancelled "
-                    "remaining=%d; leaving in-flight cleanup running with the fence "
+                    "remaining=%d; leaving in-flight work running with the fence "
                     "held (authority NOT revoked, store NOT closed)",
                     self.installation_id,
                     len([task for task in pending if not task.done()]),
                 )
                 raise
+            if supervised in done:
+                self._task = None
             for task in done:
                 if task.cancelled():
                     continue
                 exc = task.exception()
-                if exc is not None:
+                if exc is not None and task is not supervised:
                     logger.error(
                         "round5_cleanup_convergence_failed_at_close diagnostic=%s",
                         exc,
                         exc_info=exc,
                     )
             if still_pending:
-                # DEADLINE HIT while shielded AWS work may still be in flight. Do NOT
+                # DEADLINE HIT while shielded work may still be in flight. Do NOT
                 # revoke authority, release adopted engines, or close the store: any of
                 # those would either drop the fence while THIS process is still
-                # mutating or let a replica double-reconcile. Leave the durable CLEANING
+                # mutating or let a replica double-reconcile. Leave the durable
                 # slot + leases + the still-beating heartbeat in place and hand off to
                 # restart/takeover -- process death + coordinator lease TTL expiry is
                 # the takeover mechanism (the taker still _require_current_cleanup_owner).
@@ -3721,16 +3723,17 @@ class Round5WarmCoordinator:
                 )
                 logger.error(
                     "round5_shutdown_blocked installation_id=%s remaining=%d "
-                    "claim_ids=%s deadline_seconds=%.1f; retaining durable CLEANING + "
+                    "claim_ids=%s supervised_pending=%s deadline_seconds=%.1f; retaining slot + "
                     "leases + heartbeat for restart/takeover (authority NOT revoked, "
                     "adopted engines NOT released, store NOT closed)",
                     self.installation_id,
                     len(still_pending),
                     blocked_claims,
+                    supervised in still_pending,
                     deadline,
                 )
                 return
-        # 4. All in-flight cleanup finished within the deadline (or none was pending):
+        # 4. All in-flight work finished within the deadline (or none was pending):
         #    orderly close -- revoke authority (fail-closed for any late mutation),
         #    release adopted engines, then close the store.
         self._authority_revoked = True
@@ -3821,6 +3824,8 @@ class Round5WarmCoordinator:
         self,
         holder: list[Round5WarmSlot],
         operation: Callable[[], Awaitable[Any]],
+        *,
+        revision_lock: asyncio.Lock | None = None,
     ) -> Any:
         """Run a possibly hour-long provider call while renewing the lease.
 
@@ -3839,6 +3844,7 @@ class Round5WarmCoordinator:
         """
 
         stop = asyncio.Event()
+        revision_lock = revision_lock or asyncio.Lock()
         interval = max(0.02, self._coordinator_ttl.total_seconds() / 3)
         op_task = asyncio.create_task(operation())
         fence_lost = False
@@ -3852,24 +3858,26 @@ class Round5WarmCoordinator:
                 except TimeoutError:
                     pass
                 try:
-                    holder[0] = await self.store.heartbeat_coordinator(
-                        holder[0],
-                        now=self._clock(),
-                        ttl=self._coordinator_ttl,
-                    )
+                    # A READY refresh can also advance this revision with a provenance
+                    # renewal. Serialize only the writes, never the provider calls.
+                    async with revision_lock:
+                        holder[0] = await self.store.heartbeat_coordinator(
+                            holder[0],
+                            now=self._clock(),
+                            ttl=self._coordinator_ttl,
+                        )
                 except (WarmFenceLostError, WarmStoreConflictError):
-                    try:
-                        rebased = await self._rebase_held_slot(holder[0])
-                    except Exception:
-                        rebased = None
-                    if rebased is None:
-                        # Authority moved: abort the held provider operation instead
-                        # of letting it finish and CAS/block under a fence we no
-                        # longer own.
-                        fence_lost = True
-                        op_task.cancel()
-                        return
-                    holder[0] = rebased
+                    async with revision_lock:
+                        try:
+                            rebased = await self._rebase_held_slot(holder[0])
+                        except Exception:
+                            rebased = None
+                        if rebased is None:
+                            # Authority moved: never CAS/block under a lost fence.
+                            fence_lost = True
+                            op_task.cancel()
+                            return
+                        holder[0] = rebased
                 except Exception as exc:  # noqa: BLE001 - a failed renewal is not a lost fence
                     # The next beat, a third of a TTL later, renews again. Ending the beat
                     # here let the lease lapse under work that still owns it, and the next
@@ -3914,8 +3922,8 @@ class Round5WarmCoordinator:
         its first beat, and the retries raced the same way (live 2026-09-26: a
         75 s Round 5 towel lost three 30 s attempts in a row before converging).
         Authority has moved only when another owner or fence holds the slot, or
-        the slot has left the held state, generation or claim. Then this returns
-        None and the caller cancels the operation exactly as before.
+        the slot has left the held state, generation, warm attempt or claim. Then
+        this returns None and the caller cancels the operation exactly as before.
         """
 
         held_claim = held.claim.claim_id if held.claim is not None else None
@@ -3927,6 +3935,8 @@ class Round5WarmCoordinator:
                 or current.coordinator_fence != held.coordinator_fence
                 or current.generation != held.generation
                 or current.state != held.state
+                or current.broker_epoch != held.broker_epoch
+                or current.warm_attempt_token != held.warm_attempt_token
                 or (current.claim.claim_id if current.claim is not None else None)
                 != held_claim
             ):
@@ -3940,6 +3950,115 @@ class Round5WarmCoordinator:
             except (WarmFenceLostError, WarmStoreConflictError):
                 continue
         return None
+
+    def _provenance_retry(self, slot: Round5WarmSlot, exc: RetryableWarmError) -> float | None:
+        """A transient read never renews evidence. None means the strike budget is spent."""
+
+        now = self._clock()
+        self._provenance_probe_failures += 1
+        slack = (
+            (slot.provenance_expires_at - now).total_seconds()
+            if slot.provenance_expires_at is not None
+            else 0.0
+        )
+        rewarm = (
+            self._provenance_probe_failures >= MAX_PROVENANCE_PROBE_FAILURES
+            or slack <= PROVENANCE_PROBE_MIN_SLACK_SECONDS
+        )
+        self._log_provenance_strike(slot, exc, now, rewarm=rewarm)
+        if rewarm:
+            self._provenance_probe_failures = 0
+            return None
+        return max(0.1, min(PROVENANCE_PROBE_RETRY_SECONDS, slack / 2))
+
+    def _observe_ready_renewal(self, renewed: Round5WarmSlot) -> None:
+        # A claim can commit and return while an earlier successful CAS is still
+        # returning. Never replace the newer CLAIMED view with that READY response.
+        if self._last_slot is not None and self._last_slot.revision > renewed.revision:
+            raise WarmStoreConflictError("Round 5 moved during renewal")
+        self._last_slot = renewed
+
+    async def _refresh_with_provenance(
+        self,
+        holder: list[Round5WarmSlot],
+        capsule: Round5LaunchCapsule,
+        revision_lock: asyncio.Lock,
+    ) -> Round5WarmPreparation | None:
+        """Keep probing the OLD capsule while its replacement is being prepared.
+
+        Google's metadata round trip can take 70 s, well beyond one 15 s proof. A
+        quick refresh needs no extra probe. A changed identity returns None for the
+        normal fenced re-establishment, only after the refresh has stopped.
+        """
+
+        # Only providers requesting an extended refresh lead need parallel validation.
+        # Leave the default providers' refresh and baseline-repair sequencing alone.
+        if self._credential_refresh_lead_seconds <= RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS:
+            return await self.provider.refresh_preparation(holder[0], capsule)
+
+        async def prepare_replacement() -> Round5WarmPreparation:
+            try:
+                return await self.provider.refresh_preparation(holder[0], capsule)
+            except BlockedWarmError:
+                # The parent may still be awaiting a probe or its CAS. Close admission
+                # here, in the same turn as the refusal, without revoking a won claim.
+                self._readiness_degraded = True
+                raise
+
+        ttl = timedelta(seconds=PROVENANCE_FRESHNESS_SECONDS)
+        refresh = asyncio.create_task(prepare_replacement())
+        timer = asyncio.create_task(self._sleep(ttl.total_seconds() / 2))
+        try:
+            while True:
+                await asyncio.wait((refresh, timer), return_when=asyncio.FIRST_COMPLETED)
+                if refresh.done():
+                    return refresh.result()
+                timer.result()
+                observed_at = self._clock()
+                slot = holder[0]
+                if self._last_slot is not None and self._last_slot.state != Round5WarmState.READY:
+                    raise WarmStoreConflictError("Round 5 left READY during refresh")
+                try:
+                    current = await self.provider.validate_ready(slot, capsule)
+                except RetryableWarmError as exc:
+                    delay = self._provenance_retry(slot, exc)
+                    if delay is None:
+                        raise BlockedWarmError(exc.code) from exc
+                else:
+                    self._provenance_probe_failures = 0
+                    if not current:
+                        self._readiness_degraded = True
+                        return None
+                    async with revision_lock:
+                        if refresh.done():
+                            refresh.result()  # Never renew over an already refused refresh.
+                        # The lease may have beaten during the read. Only its revision
+                        # can move under this proof, never the capsule or its runners.
+                        if (
+                            self._capsule is not capsule
+                            or not self._capsule_belongs(holder[0])
+                            or holder[0].shared_receipt != slot.shared_receipt
+                        ):
+                            raise WarmFenceLostError("Round 5 refresh identity changed")
+                        self._require_current_cleanup_owner(holder[0], now=self._clock())
+                        holder[0] = await self.store.renew_provenance(
+                            holder[0], now=observed_at, ttl=ttl
+                        )
+                        self._observe_ready_renewal(holder[0])
+                    # Charge the probe and CAS latency to this proof's window.
+                    delay = max(0.1, (observed_at + ttl / 2 - self._clock()).total_seconds())
+                timer = asyncio.create_task(self._sleep(delay))
+        except BlockedWarmError:
+            # Admit no new claim while the refused refresh or probe drains. The
+            # durable READY CAS still decides whether a concurrent claim won.
+            self._readiness_degraded = True
+            self._provenance_probe_failures = 0
+            raise
+        finally:
+            for task in (timer, refresh):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(timer, refresh, return_exceptions=True)
 
     async def run_one_cycle(self) -> float:
         now = self._clock()
@@ -4140,45 +4259,22 @@ class Round5WarmCoordinator:
             except asyncio.CancelledError:
                 raise
             except RetryableWarmError as exc:
-                # A throttled/timed-out provenance probe is a transient READ
-                # failure off the request path -- NOT a runner identity change.
-                # Keep the capsule, stay READY, and retry in place. Escalate to a
-                # full rewarm (freshness_lost) only after repeated failures or when
-                # provenance is about to lapse. Never swallow the error and fall
-                # through to a "still current" success, which would fake READY.
-                probe_now = self._clock()
-                self._provenance_probe_failures += 1
-                provenance_slack = (
-                    (slot.provenance_expires_at - probe_now).total_seconds()
-                    if slot.provenance_expires_at is not None
-                    else 0.0
+                delay = self._provenance_retry(slot, exc)
+                if delay is not None:
+                    return delay
+                self._last_slot = await self.store.freshness_lost(
+                    slot, code=exc.code, now=self._clock()
                 )
-                rewarm = (
-                    self._provenance_probe_failures >= MAX_PROVENANCE_PROBE_FAILURES
-                    or provenance_slack <= PROVENANCE_PROBE_MIN_SLACK_SECONDS
-                )
-                self._log_provenance_strike(slot, exc, probe_now, rewarm=rewarm)
-                if rewarm:
-                    self._provenance_probe_failures = 0
-                    self._capsule = None
-                    self._last_slot = await self.store.freshness_lost(
-                        slot,
-                        code=exc.code,
-                        now=probe_now,
-                    )
-                    return 0.0
-                return max(
-                    0.1,
-                    min(PROVENANCE_PROBE_RETRY_SECONDS, provenance_slack / 2),
-                )
+                self._capsule = None
+                return 0.0
             except BlockedWarmError as exc:
                 self._provenance_probe_failures = 0
-                self._capsule = None
                 self._last_slot = await self.store.freshness_lost(
                     slot,
                     code=exc.code,
                     now=self._clock(),
                 )
+                self._capsule = None
                 return 0.0
             self._provenance_probe_failures = 0
             if provenance_current:
@@ -4215,7 +4311,7 @@ class Round5WarmCoordinator:
                 now=self._clock(),
                 ttl=timedelta(seconds=PROVENANCE_FRESHNESS_SECONDS),
             )
-            self._last_slot = slot
+            self._observe_ready_renewal(slot)
             # 45-minute runner receipts are RENEWABLE, not a full-rewarm wall:
             # identity is immutable, provenance is renewable. When the credential
             # renew_by lands, or the receipt horizon approaches, republish fresh
@@ -4250,17 +4346,21 @@ class Round5WarmCoordinator:
                 # second process must not prepare the same runners while a refresh
                 # is in flight.
                 holder = [slot]
+                capsule = self._capsule
+                revision_lock = asyncio.Lock()
                 try:
 
-                    async def refresh_preparation() -> Round5WarmPreparation:
-                        return await self.provider.refresh_preparation(
-                            holder[0], self._capsule
+                    async def refresh_preparation() -> Round5WarmPreparation | None:
+                        return await self._refresh_with_provenance(
+                            holder, capsule, revision_lock
                         )
 
                     preparation = await self._run_holding_lease(
-                        holder, refresh_preparation
+                        holder, refresh_preparation, revision_lock=revision_lock
                     )
                     slot = holder[0]
+                    if preparation is None:
+                        return await self._reestablish_identity(slot)
                     refresh_now = self._clock()
                     if not preparation.capsule.meets_launch_margin(refresh_now):
                         raise BlockedWarmError("credential_margin_insufficient")
@@ -4271,7 +4371,7 @@ class Round5WarmCoordinator:
                         variants=preparation.variants,
                         now=refresh_now,
                     )
-                    self._last_slot = slot
+                    self._observe_ready_renewal(slot)
                     self._capsule = preparation.capsule
                 except asyncio.CancelledError:
                     raise
@@ -4284,21 +4384,21 @@ class Round5WarmCoordinator:
                     if self._capsule is None or not self._capsule.meets_launch_margin(
                         self._clock()
                     ):
-                        self._capsule = None
                         self._last_slot = await self.store.freshness_lost(
-                            slot,
+                            holder[0],
                             code="credential_refresh_retryable",
                             now=self._clock(),
                         )
+                        self._capsule = None
                         return 0.0
                     return max(0.1, PROVENANCE_PROBE_RETRY_SECONDS)
                 except BlockedWarmError as exc:
-                    self._capsule = None
                     self._last_slot = await self.store.freshness_lost(
-                        slot,
+                        holder[0],
                         code=exc.code,
                         now=self._clock(),
                     )
+                    self._capsule = None
                     return 0.0
             delay_now = self._clock()
             # Wake LEAD seconds before the launch-margin cliff so the lead-time refresh
@@ -4723,8 +4823,20 @@ class Round5WarmCoordinator:
         """
 
         now = self._clock()
-        self._identity_reestablish_failures += 1
-        failures = self._identity_reestablish_failures
+        # A claim might have won while the probe was in flight. Close local
+        # admission immediately, but win the READY CAS before retiring residents
+        # or discarding the capsule that a concurrent claim may already own.
+        self._readiness_degraded = True
+        failures = self._identity_reestablish_failures + 1
+        if failures >= MAX_IDENTITY_REESTABLISH_ATTEMPTS:
+            self._last_slot = await self.store.record_blocked(
+                slot, code="runner_identity_unstable", now=now
+            )
+        else:
+            self._last_slot = await self.store.freshness_lost(
+                slot, code="runner_provenance_changed", now=now
+            )
+        self._identity_reestablish_failures = failures
         # Discard the stale in-memory capsule and mark the recovery observable: the
         # named marker makes the ring un-claimable (``_claimable`` gates on it) and
         # public_status names WHY across the whole recovery INCLUDING the transient
@@ -4773,21 +4885,7 @@ class Round5WarmCoordinator:
             # self-recovers once the resident settles) instead of an invisible,
             # unbounded token/PRELOAD flood that only a full restart cleared.
             self._local_readiness_error_code = "runner_identity_unstable"
-            self._last_slot = await self.store.record_blocked(
-                slot,
-                code="runner_identity_unstable",
-                now=now,
-            )
             return self._coordinator_ttl.total_seconds() / 2
-        # A bounded, named freshness_lost -> WARMING drives the clean rewarm on the
-        # next cycle. Keep the durable slot code (``runner_provenance_changed``) that
-        # names the attested change; the persistent recovery marker above is what
-        # keeps it observable across the transient publish_ready.
-        self._last_slot = await self.store.freshness_lost(
-            slot,
-            code="runner_provenance_changed",
-            now=now,
-        )
         return 0.0
 
     def _select_warm_attempt_token(
@@ -4876,6 +4974,9 @@ class Round5WarmCoordinator:
             and capsule.broker_epoch == slot.broker_epoch
             and capsule.warm_attempt_token == slot.warm_attempt_token
             and capsule.meets_launch_margin(now)
+            # A late GCP claim keeps the old setup context, even when its
+            # dispatch sessions rotate. Don't offer an already unringable arm.
+            and (Round5Variant.ALLOYDB not in slot.variants or capsule.bell_deadline() > now)
         )
 
     def _capsule_belongs(self, slot: Round5WarmSlot) -> bool:

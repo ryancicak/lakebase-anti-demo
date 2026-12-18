@@ -172,6 +172,8 @@ class RecoveryProgress:
     error: str | None = None
     wire_call: str | None = None
     recovery_at: datetime | None = None
+    # The lane's own deadline, not an inner operation's TimeoutError.
+    timed_out: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,7 +229,7 @@ class RecoveryStoppedResult:
     competitor: CompetitorId
     started_ns: int
     cutoff_ns: int
-    launch_skew_ms: float
+    launch_skew_ms: float | None
     contract_sha256: str
     lanes: Mapping[str, RecoveryLaneResult]
     active_lane: str
@@ -542,23 +544,25 @@ class RecoveryEngine:
         stop_control: RecoveryStopControl | None = None,
     ) -> RecoveryRunResult | RecoveryStoppedResult:
         plans = self._validate_arm(arm)
-        checks = await asyncio.gather(
-            *(self._revalidate(arm.lanes[plan.lane_id], on_progress) for plan in plans),
-            return_exceptions=True,
-        )
-        errors = [str(item) for item in checks if isinstance(item, BaseException)]
-        if errors:
-            await asyncio.gather(
-                *(self._close(item) for item in checks if not isinstance(item, BaseException))
+        sources: dict[str, SafeChangeSqlConnection] = {}
+
+        async def revalidate(plan: RecoveryPlan) -> None:
+            # The check leaves this connection open for the timed DELETE. Take
+            # custody immediately: a sibling may still be retrying when cancelled.
+            sources[plan.lane_id] = await self._revalidate(arm.lanes[plan.lane_id], on_progress)
+
+        try:
+            checks = await asyncio.gather(
+                *(revalidate(plan) for plan in plans), return_exceptions=True
             )
-            raise RecoveryNotArmedError(
-                "Start state changed before the bell: " + " · ".join(errors)
-            )
-        sources = {
-            plan.lane_id: source
-            for plan, source in zip(plans, checks, strict=True)
-            if not isinstance(source, BaseException)
-        }
+            errors = [str(item) for item in checks if isinstance(item, BaseException)]
+            if errors:
+                raise RecoveryNotArmedError(
+                    "Start state changed before the bell: " + " · ".join(errors)
+                )
+        except BaseException:
+            await asyncio.gather(*(self._close(source) for source in sources.values()))
+            raise
         barrier = asyncio.Event()
         holder: dict[str, int] = {}
         tasks = {
@@ -603,11 +607,17 @@ class RecoveryEngine:
                     await asyncio.gather(stop_wait, return_exceptions=True)
                     stop_wait = None
                     cutoff_ns = stop_control.cutoff_ns or self._clock_ns()
+                    # A towel during revalidation can cancel a lane at the
+                    # barrier, before its own connection teardown takes over.
+                    await asyncio.gather(*(
+                        self._close(source) for lane_id, source in sources.items()
+                        if lane_id not in stop_control.first_action_ns
+                    ))
                     first_actions = list(stop_control.first_action_ns.values())
                     launch_skew_ms = (
                         (max(first_actions) - min(first_actions)) / 1_000_000
                         if len(first_actions) > 1
-                        else 0.0
+                        else None
                     )
                     return RecoveryStoppedResult(
                         competitor=arm.competitor,
@@ -877,18 +887,8 @@ class RecoveryEngine:
                 # Publish the authoritative terminal outcome before any cleanup or
                 # progress callback can block on the manager's session lock.
                 stop_control.terminal_lanes.add(plan.lane_id)
-        finally:
-            await asyncio.gather(
-                *(
-                    asyncio.shield(self._close(connection))
-                    for connection in (recovered, verification_source, delete_source)
-                    if connection is not None
-                ),
-                return_exceptions=True,
-            )
-
-        assert completed_ns is not None
-        if failure is not None:
+            # The towel freezes the public lane, not the stop control. A slow
+            # close must not let a failed operation look like a running clock.
             await self._emit(
                 on_progress,
                 plan,
@@ -902,6 +902,7 @@ class RecoveryEngine:
                 elapsed_ns=completed_ns,
                 error=failure,
                 recovery_at=recovery_at,
+                timed_out=timed_out,
             )
             return RecoveryLaneResult(
                 lane_id=plan.lane_id,
@@ -915,6 +916,15 @@ class RecoveryEngine:
                 recovery_at=recovery_at,
                 error=failure,
                 timed_out=timed_out,
+            )
+        finally:
+            await asyncio.gather(
+                *(
+                    asyncio.shield(self._close(connection))
+                    for connection in (recovered, verification_source, delete_source)
+                    if connection is not None
+                ),
+                return_exceptions=True,
             )
         assert verified_result is not None
         return verified_result
@@ -1045,6 +1055,11 @@ class RecoveryEngine:
                         wire_call=wire_call,
                     )
 
+                # A cluster positively reported gone has no row to remove. Its
+                # independent recovery copy can still exist and must be cleared.
+                absent = getattr(adapter, "source_absent_for_cleanup", None)
+                if not skip_source_rows and absent is not None:
+                    skip_source_rows = await absent(plan) is True
                 if not skip_source_rows:
                     source = await adapter.connect_source(plan)
                     try:
@@ -1115,6 +1130,7 @@ class RecoveryEngine:
         error: str | None = None,
         wire_call: str | None = None,
         recovery_at: datetime | None = None,
+        timed_out: bool = False,
     ) -> None:
         if callback is None:
             return
@@ -1133,6 +1149,7 @@ class RecoveryEngine:
                         error=error,
                         wire_call=wire_call,
                         recovery_at=recovery_at,
+                        timed_out=timed_out,
                     )
                 )
         except Exception:

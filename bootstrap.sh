@@ -503,22 +503,6 @@ fi
 
 TF_VERSION="$(terraform version -json 2>/dev/null | jq -r '.terraform_version' 2>/dev/null || echo unknown)"
 [[ -n "$TF_VERSION" ]] || TF_VERSION=unknown
-# The Azure edition's tree is infra/azure, which needs 1.12 (its versions.tf, and its init refuses
-# an older one); the AWS edition's needs 1.9.0, checked again below for its S3 backend.
-TF_TREE=infra/aws
-TF_MINIMUM=1.9.0
-if [[ "$AZURE_HOST_PEEK" == *.azuredatabricks.net* ]]; then
-  TF_TREE=infra/azure
-  TF_MINIMUM=1.12
-fi
-# The GCP edition's tree is infra/gcp, which needs 1.12 too (write-only variables keep the
-# clusters' password out of its state).
-if [[ "$AZURE_HOST_PEEK" == *.gcp.databricks.com* ]]; then
-  TF_TREE=infra/gcp
-  TF_MINIMUM=1.12
-fi
-[[ "$TF_VERSION" == unknown ]] && warn "could not read the Terraform version; $TF_TREE requires >= $TF_MINIMUM"
-[[ "$TF_VERSION" != unknown ]] && ok "terraform $TF_VERSION ($TF_TREE/versions.tf requires >= $TF_MINIMUM)"
 
 # Compare dotted versions without assuming sort -V is available everywhere.
 version_at_least() {
@@ -532,6 +516,17 @@ version_at_least() {
       }
       exit 0
     }'
+}
+
+# These two installers use write-only variables and provision workspace resources
+# before terraform init can reject an old version. Check the actual edition at dispatch.
+require_terraform_112() {
+  local TF_MINIMUM=1.12
+  if [[ ! "$TF_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(\+[0-9A-Za-z.-]+)?$ ]] ||
+    ! version_at_least "$TF_VERSION" "$TF_MINIMUM"; then
+    die "the $1 edition requires Terraform >= $TF_MINIMUM (found $TF_VERSION)"
+  fi
+  ok "terraform $TF_VERSION (infra/$2/versions.tf requires >= $TF_MINIMUM)"
 }
 
 # Two files this tree must not contain. Both are absent by design, both break
@@ -647,6 +642,7 @@ fi
 if [[ "${DATABRICKS_HOST:-}" == *.azuredatabricks.net* ]]; then
   [[ "$MODE" == "apply" ]] ||
     die "the Azure edition installs with --apply (preflight-only runs are the AWS path's)"
+  require_terraform_112 Azure azure
   # "Nothing to do with AWS" is a refusal, not a promise: an AWS value in the env file is
   # named and refused. One the launching shell exported is simply not handed on.
   if [[ -f "$ENV_FILE" ]]; then
@@ -674,6 +670,7 @@ fi
 if [[ "${DATABRICKS_HOST:-}" == *.gcp.databricks.com* ]]; then
   [[ "$MODE" == "apply" ]] ||
     die "the GCP edition installs with --apply (preflight-only runs are the AWS path's)"
+  require_terraform_112 GCP gcp
   # "Nothing to do with the other two" is a refusal, not a promise: an AWS or Azure value in the
   # env file is named and refused. One the launching shell exported is simply not handed on.
   if [[ -f "$ENV_FILE" ]]; then
@@ -691,6 +688,15 @@ if [[ "${DATABRICKS_HOST:-}" == *.gcp.databricks.com* ]]; then
     ANTI_DEMO_OWNER ANTI_DEMO_OPERATOR_IP
   say "GCP workspace: installing the GCP edition (./antidemo gcp-setup)"
   exec ./antidemo gcp-setup
+fi
+
+# The AWS S3 backend has its own, higher minimum checked below.
+if [[ "$TF_VERSION" == unknown ]]; then
+  warn "could not read the Terraform version; infra/aws requires >= 1.9.0"
+elif ! version_at_least "$TF_VERSION" 1.9.0; then
+  die "the AWS edition requires Terraform >= 1.9.0 (found $TF_VERSION)"
+else
+  ok "terraform $TF_VERSION (infra/aws/versions.tf requires >= 1.9.0)"
 fi
 
 # Name any sibling `.env.bootstrap*` this run is NOT reading, so a change to the

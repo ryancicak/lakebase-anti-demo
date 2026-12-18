@@ -3834,6 +3834,10 @@ async def test_round_two_public_timer_floor_matches_authoritative_towel_cutoff()
         "competitor": 21_250.0,
     }
     await wait_for_towel(manager, created.id, "ready")
+    events = [item.event for item in manager._records[created.id].event_log.events]
+    # The browser and SSE endpoint both stop on the first cooldown_ready.
+    assert events.index("towel_finished") < events.index("cooldown_ready")
+    assert events.count("cooldown_ready") == 1
 
 
 async def test_a_towel_thrown_mid_run_settles_each_rounds_own_engine() -> None:
@@ -6515,6 +6519,9 @@ async def test_round_three_towel_freezes_cutoff_and_keeps_one_fenced_lease() -> 
 
     engine.allow_reset.set()
     finished = await wait_for_towel(manager, first.id, "ready")
+    events = [item.event for item in manager._records[first.id].event_log.events]
+    assert events.index("towel_finished") < events.index("cooldown_ready")
+    assert events.count("cooldown_ready") == 1
     # Lakebase finished and the towel stopped the other lane, so Lakebase wins (Ryan,
     # 2026-10-03).
     assert finished.remembered_result == (

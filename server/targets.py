@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import boto3
 import psycopg
@@ -181,6 +181,9 @@ class ConnectionMaterial:
     database: str
     user: str
     password: str = field(repr=False)
+    # Direct AlloyDB setup logins, including the replication role, require SCRAM.
+    # Do not impose that requirement on other providers' token authentication.
+    require_auth: Literal["scram-sha-256"] | None = None
 
 
 class CredentialProvider(Protocol):

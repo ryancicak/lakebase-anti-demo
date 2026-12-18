@@ -37,6 +37,7 @@ from .azure_identity import az_cli_token_source, service_credential_token_source
 from .azure_manifest import AzureManifest
 from .azure_recovery import AzurePostgresRecoveryAdapter
 from .azure_safe_change import RESTORES_SENT, AzurePostgresSafeChangeAdapter, config_from_manifest
+from .home_cloud import uses_app_identity as _app_mode
 from .manifest import PROJECT_ROOT, DemoManifest
 from .models import CompetitorId
 
@@ -47,20 +48,6 @@ ADMIN_PASSWORD_FILE = PROJECT_ROOT / ".anti-demo-azure" / "admin-password"
 
 class AzureRuntimeError(RuntimeError):
     """The Azure installation can't serve this round, for the reason named."""
-
-
-def _app_mode(env: Mapping[str, str]) -> bool:
-    """Whether this process is the deployed App, which only `app.azure.yaml` says.
-
-    The deploy ships that file as the App's `app.yaml` (`azure_deploy.stage_source`), and it sets
-    `ANTI_DEMO_ENV` in the same `env` list as the manifest's and the password's bindings, so a
-    process the App starts always has it. `DATABRICKS_APP_NAME` is no sign of the App: it is also
-    the operator's setting for the App's name, which `bootstrap.sh` exports to the installer. An
-    install whose env file named its App took itself for the App, ignored the generation's
-    password, and stopped at Round 4's writer role on a binding only the App has (2026-11-12).
-    """
-
-    return env.get("ANTI_DEMO_ENV", "").strip() == "databricks-app"
 
 
 def azure_section(manifest: DemoManifest) -> AzureManifest:

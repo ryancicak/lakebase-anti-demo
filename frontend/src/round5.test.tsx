@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { InstantReplay, RoundFiveProof, humanDuration, knockoutRatioLabel, linkedInReceipt, receiptPresentation } from './App'
+import { InstantReplay, RoundFiveProof, humanDuration, knockoutRatioLabel, linkedInReceipt, receiptPresentation, scorecardEntry } from './App'
 import type { DemoSession, LaneSnapshot } from './api/types'
 import { FALLBACK_CATALOG } from './catalog'
 import { replayTape } from './instant-replay'
@@ -2679,7 +2679,7 @@ it('preserves a lane\'s locked 10,000 time on a mid-hold towel and calls the hol
   expect(competitor.querySelector('.lane-time')).toHaveTextContent(/>32\.88s/)
 
   // Bout-level honesty is unchanged: no verified result, no winner, no margin.
-  expect(screen.getByRole('status', { name: 'Round 5 setup status' })).toHaveTextContent(
+  expect(screen.getByRole('status', { name: 'Round 5 fan-in status' })).toHaveTextContent(
     /no exact verified result · no declared winner · margin N\/A/i,
   )
 
@@ -2703,6 +2703,11 @@ it('keeps a hold-completed lane verified through a towel of the other lane', () 
     status: 'Exact 10,000-client retained gate verified',
   }
   s.lanes.lakebase.state = 'verified'
+  s.lanes.lakebase.elapsed_ms = 14_620
+  s.round5_setup!.lanes.lakebase!.setup_elapsed_ms = 10
+  s.round5_runtime!.lanes.competitor.elapsed_at_snapshot_ms = 52_880
+  s.towel!.censored_lower_bounds_ms = { competitor: 52_880 }
+  s.comparison = { kind: 'not_comparable', winner_lane_id: null, margin: null }
   const { container } = render(
     <RoundFiveProof session={s} {...twoPhaseArenaProps} />,
   )
@@ -2714,6 +2719,35 @@ it('keeps a hold-completed lane verified through a towel of the other lane', () 
   expect(lakebase).not.toHaveTextContent(/Hold not completed/i)
   expect(lakebase).not.toHaveTextContent(/Failed during the 30-second hold/i)
   expect(lakebase).not.toHaveTextContent(/Not timed/i)
+  const classified = classifyOutcome(s)
+  expect(classified).toMatchObject({
+    formalWinner: null, marginMs: null, contractComplete: false, status: 'comparison_incomplete',
+  })
+  expect(classified.outcome.outcome_id).not.toBe('one_sided_setup_verified_towel')
+  expect(screen.getByRole('status', { name: 'Round 5 fan-in status' })).toHaveTextContent(classified.headline)
+  expect(screen.getByRole('button', { name: /share the receipt/i })).toBeEnabled()
+  const receipt = receiptPresentation(s, 'round')
+  expect(receipt).toMatchObject({
+    winner: null, lakebaseValue: '14.62s', lakebaseStatus: 'EXACT VERIFIED', competitorValue: '>52.88s',
+  })
+  expect(receipt.knockout).toBeUndefined()
+  expect(receipt.healthBars).toBeUndefined()
+  const post = linkedInReceipt(s, 5)
+  expect(post).toContain('Lakebase · 14.62s · EXACT VERIFIED')
+  expect(post).toContain('>52.88s · NOT REACHED')
+  expect(post).toContain('NO DECLARED WINNER · COMPARISON INCOMPLETE · MARGIN N/A')
+  const briefing = buildRingsideBriefing(s, 'sre', ['performance'])
+  expect(briefing.result).toContain('Lakebase reached 10,000 clients at 14.62s and passed the 30-second hold and 64 checks')
+  expect(briefing.declared).toBe(false)
+  expect(replayTape(s).finalCall).toBe(briefing.result)
+  const scorecard = scorecardEntry(s)
+  expect(scorecard).toMatchObject({
+    round5_protocol: 'round5-bell-to-10k-v4', lakebase_ms: 14_620,
+    competitor_censored: true, competitor_ms: 52_880, formal_winner: null, margin_ms: null,
+  })
+  for (const text of [container.textContent, post, receipt.verdict, briefing.result, scorecard?.remembered_result]) {
+    expect(text).not.toMatch(/setup|fan-in never started|bounded check|0\.01s|sooner/i)
+  }
 })
 
 // --- Screenshot regression: V4 towel mid-hold, all surfaces must agree ---
@@ -2975,6 +3009,19 @@ it('companion verified V4 fixture still reads EXACT VERIFIED for both lanes', ()
   expect(receipt.lakebaseValue).toBe('3.11s')
   expect(receipt.winner).toBe('lakebase')
 })
+
+it.each(['aurora_serverless_v2', 'rds_postgres', 'azure_postgres'] as const)(
+  'replays both %s lanes opening retained clients in waves, with samples during the hold',
+  (competitor) => {
+    const session = verifiedBellRoundFiveSession()
+    session.competitor = { ...session.competitor, id: competitor }
+    render(<InstantReplay session={session} roundNumber={5} onClose={vi.fn()} />)
+    const steps = screen.getByLabelText('Exact proof sequence')
+    expect(steps.textContent?.match(/Workers open pooled clients in waves/g)).toHaveLength(2)
+    expect(steps).toHaveTextContent('64 sampled queries during the 30-second hold')
+    expect(steps).not.toHaveTextContent(/client 1\b|retained first client/i)
+  },
+)
 
 it('standing invariant: receipt status is EXACT VERIFIED iff the V4 lane is verified', () => {
   for (const session of [screenshotTowelRoundFiveSession(), verifiedBellRoundFiveSession()]) {

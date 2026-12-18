@@ -484,6 +484,8 @@ describe('replayTape', () => {
     expect(tape.metrics.map((metric) => metric.laneId)).toEqual(['lakebase'])
     expect(tape.calls[0].text).toMatch(/This install has no AWS lane/)
     expect(tape.calls.map((call) => call.text).join(' ')).toMatch(/no AWS clock and nothing to compare/)
+    expect(tape.calls.find((call) => call.who === 'Meanwhile')?.text).toContain('committed on Lakebase')
+    expect(tape.calls.map((call) => call.text).join(' ')).not.toContain('on each side')
     expect(tape.finalCall).toMatch(/nothing to compare it to/)
   })
 
@@ -514,7 +516,7 @@ describe('replayTape', () => {
     ['no-result recovery', noResultRecovery(), 'no-result', /^No result\./],
     ['one exact Round 5 setup', partialRoundFive(), 'partial', /no winner and no margin/],
     ['Round 4 errored lane', roundFourErroredLane(), 'partial', /never delivered it, so there is a result but no margin/],
-    ['Round 6 errored lane', roundSixErroredLane(), 'partial', /never delivered it, so there is a result but no margin/],
+    ['Round 6 errored lane', roundSixErroredLane(), 'partial', /^No result\..*1\.23s.*no confirmed Delta read.*No winner or margin/],
   ] as const)('adapts %s without claiming completed proof', (_name, session, state, copy) => {
     const tape = replayTape(session)
     expect(tape.state).toBe(state)
@@ -535,6 +537,84 @@ describe('replayTape', () => {
 })
 
 describe('InstantReplay', () => {
+  it('does not reuse stale checkout success text after both lanes fail', () => {
+    const session = verifiedSession('analyze_live_orders_without_slowing_checkout')
+    session.state = 'failed'
+    session.comparison = null
+    for (const lane of Object.values(session.lanes)) {
+      lane.state = 'failed'
+      lane.elapsed_ms = null
+      lane.evidence = { checkout_guardrail_failed: true }
+    }
+    render(<InstantReplay session={session} roundNumber={6} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Play-by-play')).toHaveTextContent(/No result\./)
+    expect(document.body).not.toHaveTextContent(/second checkout committed|separate checkout committed|LAKEBASE WINS/i)
+  })
+
+  it('names only the participating checkout source in a single-lane replay', () => {
+    render(<InstantReplay session={roundSixWithoutAwsLane()} roundNumber={6} onClose={() => undefined} />)
+    expect(document.body).toHaveTextContent('A second checkout committed on Lakebase')
+    expect(document.body).not.toHaveTextContent(/both sources|both Delta histories|on each side/)
+  })
+
+  it.each(['failed', 'towelled'] as const)('keeps both Round 6 clocks but no checkout claim when %s', (state) => {
+    const session = verifiedSession('analyze_live_orders_without_slowing_checkout')
+    session.state = state
+    session.comparison = { kind: 'not_comparable' }
+    if (state === 'towelled') {
+      session.towel = { state: 'ready', requested_at: session.updated_at, restore_started: false, cleanup_failure: null }
+    }
+    // Both statuses and the previous verdict still contain stale success words.
+    session.lanes.competitor.evidence!.checkout_guardrail_read_ms = null
+    render(<InstantReplay session={session} roundNumber={6} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Primary measured result')).toHaveTextContent(/1\.23s.*74\.10s/)
+    expect(screen.getByLabelText('Play-by-play')).toHaveTextContent(/No result\..*not confirmed/)
+    fireEvent.click(screen.getByText(/view full evidence/i))
+    expect(screen.getByLabelText('Required proof sequence · Incomplete')).toBeVisible()
+    expect(document.body).not.toHaveTextContent(/second checkout committed|separate checkout committed|LAKEBASE WINS/i)
+  })
+
+  it.each([
+    ['make_schema_change_safely', 'competitor', 'lakebase'],
+    ['recover_deleted_order', 'lakebase', 'competitor'],
+  ] as const)('keeps a declared %s timeout out of the completed proof sequence', (round, stopped, winner) => {
+    const session = verifiedSession(round)
+    session.lanes[stopped] = {
+      ...session.lanes[stopped], state: 'failed', elapsed_ms: 90_000,
+      status: 'Still running at its bound from the bell · stopped there',
+      evidence: { censored: true, lower_bound_ms: 90_000 },
+    }
+    session.comparison = { kind: 'adjudicated_stoppage', winner_lane_id: winner, margin: null }
+    render(<InstantReplay session={session} roundNumber={ROUND_NUMBERS[round]} onClose={() => undefined} />)
+    expect(screen.getByText('Stopped · Partial proof')).toBeVisible()
+    const story = screen.getByLabelText('Play-by-play')
+    expect(story).toHaveTextContent('>90.00s')
+    expect(story).toHaveTextContent(`${session.lanes[winner].name} won the bout.`)
+    fireEvent.click(screen.getByText(/view full evidence/i))
+    expect(screen.getByText('Required proof sequence · Incomplete')).toBeVisible()
+    expect(document.body).not.toHaveTextContent(/write committed and read back in each copy|Each clock stopped only after/)
+  })
+
+  it('shows the Datastream resume request and immediate Spark submission before waiting for delivery', () => {
+    const session = verifiedSession('analyze_live_orders_without_slowing_checkout')
+    session.competitor = {
+      id: 'alloydb_postgres', name: 'AlloyDB for PostgreSQL', short_name: 'AlloyDB', edition: 'GCP',
+    }
+    session.lanes.competitor.name = session.competitor.short_name
+    session.lanes.competitor.evidence = {
+      ...session.lanes.competitor.evidence,
+      stream_started_at: '2026-11-09T20:00:00Z',
+      spark_batch: 'test-batch',
+    }
+    render(<InstantReplay session={session} roundNumber={6} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Play-by-play')).toHaveTextContent(/request a resume and immediately submit the batch/i)
+    const steps = screen.getByLabelText('Exact proof sequence')
+    expect(steps).toHaveTextContent('Datastream.streams.patch(state=RUNNING) → Dataproc.batches.create(<merge job>)')
+    expect(steps).toHaveTextContent('Spark batch test-batch is submitted immediately after the resume request, without waiting for a file.')
+    expect(steps).toHaveTextContent('Stream resume requested 2026-11-09T20:00:00Z')
+    expect(steps).not.toHaveTextContent(/first file lands|stream resumed /i)
+  })
+
   it.each(Object.entries(ROUND_NUMBERS) as Array<[RoundId, number]>)(
     'renders the clean %s replay as a scoreboard, a tape, and one evidence disclosure',
     (roundId, roundNumber) => {

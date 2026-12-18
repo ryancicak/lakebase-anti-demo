@@ -60,7 +60,7 @@ variable "owner" {
 }
 
 variable "expires_at" {
-  description = "The lease, as seconds since the Unix epoch, recorded on every labeled resource. A label value cannot hold an RFC 3339 timestamp's colons, so this edition's lease is epoch seconds (design decision 13); server/lease.py decodes it for the gcp cloud only. The app moves it while the installation is in use."
+  description = "The lease, as seconds since the Unix epoch, recorded on every labeled resource. A label value cannot hold an RFC 3339 timestamp's colons, so server/gcp_lease.py reads epoch seconds via server/gcp_manifest.py. The app moves the lease while the installation is in use."
   type        = string
 
   validation {
@@ -109,6 +109,17 @@ variable "lease_date_label" {
   validation {
     condition     = var.lease_date_label == null || !contains(keys(var.policy_labels), coalesce(var.lease_date_label, "-"))
     error_message = "lease_date_label is the lease's; it can't also be a fixed policy label."
+  }
+}
+
+# Variable validation also runs on destroy, when older installations still supply this key.
+# A null output checks normal plans without adding a value to state or blocking teardown.
+output "copy_contract_label_guard" {
+  value = null
+
+  precondition {
+    condition     = !contains(keys(var.policy_labels), "anti-demo-contract") && var.lease_date_label != "anti-demo-contract"
+    error_message = "anti-demo-contract is reserved for recovery copies. Choose another policy or lease date label."
   }
 }
 

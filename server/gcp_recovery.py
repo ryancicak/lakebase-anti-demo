@@ -21,13 +21,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import UTC, datetime
 
-from .gcp_safe_change import AlloyDbSafeChangeAdapter
-from .recovery import RecoveryPlan
+from .gcp_safe_change import COPY_CONTRACT_LABEL, AlloyDbSafeChangeAdapter
+from .recovery import RecoveryPlan, deterministic_recovery_artifact_id
 from .safe_change import ArtifactInspection, SafeChangeSqlConnection
 
 #: The label the AWS and Azure recovery adapters add as a tag (server/recovery_live.py), so one
 #: ownership rule holds across the clouds.
-_CONTRACT_LABEL = "anti-demo-contract"
 _CONTRACT_VALUE = "recovery-v1"
 
 
@@ -48,10 +47,26 @@ def _rfc3339(moment: datetime) -> str:
 class AlloyDbRecoveryAdapter(AlloyDbSafeChangeAdapter):
     """The `RecoveryAdapter` for AlloyDB for PostgreSQL."""
 
-    extra_labels = {_CONTRACT_LABEL: _CONTRACT_VALUE}
+    round_key = "r3"
+    extra_labels = {COPY_CONTRACT_LABEL: _CONTRACT_VALUE}
+
+    @classmethod
+    def copy_id(cls, run_id: str) -> str:
+        return deterministic_recovery_artifact_id(run_id, cls.provider)
 
     async def inspect_recovery(self, plan: RecoveryPlan) -> ArtifactInspection | None:
         return await self.inspect_artifact(plan)  # type: ignore[arg-type]
+
+    async def source_absent_for_cleanup(self, plan: RecoveryPlan) -> bool:
+        """Only a 404 of the source cluster proves its synthetic row cannot remain.
+
+        A missing primary, an unavailable login or an API error proves nothing.
+        The timed lane still requires the entire source to be present and ready.
+        """
+        self._assert_plan(plan)  # type: ignore[arg-type]
+        return await self._call(
+            self._api.get_cluster, self.config.region, self.config.source_cluster,
+        ) is None
 
     async def wait_recovery_point(
         self, plan: RecoveryPlan, recovery_at: datetime, report
@@ -81,8 +96,3 @@ class AlloyDbRecoveryAdapter(AlloyDbSafeChangeAdapter):
 
     async def abandon_recovery(self, plan: RecoveryPlan) -> None:
         await self.abandon_isolated(plan)  # type: ignore[arg-type]
-
-    async def settle_pending_mutations(self) -> None:
-        """No mutation journal: every write is found again by deterministic name and labels."""
-
-        return None

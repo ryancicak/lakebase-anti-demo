@@ -297,10 +297,10 @@ function pooledPathCommentary(session: DemoSession, connected: boolean): LiveCom
       const reset = roundFiveServerResetNote(session.lanes[laneId])
       const resetNote = reset ? ` ${reset[0].toUpperCase()}${reset.slice(1)}.` : ''
       switch (lane.phase) {
-        case 'dispatching': return `${name}: the first client is on its way.`
-        case 'provisioning_proxy': return `${name}: ${pooler[0]} before its first client can connect. The clock is running.`
+        case 'dispatching': return `${name}: dispatching the runner.`
+        case 'provisioning_proxy': return `${name}: ${pooler[0]} before releasing clients. The clock is running.`
         case 'verifying_proxy': return `${name}: ${pooler[1]}. Checking it answers.`
-        case 'verifying_path': return `${name}: first client through the pooled path.`
+        case 'verifying_path': return `${name}: checking the pooled path before clients connect in waves.`
         case 'ramping': return `${name}: ${count(lane.held_clients)} of 10,000 clients connected and holding.${resetNote}`
         case 'holding': return `${name}: ${count(lane.held_clients)} connected and holding for 30 seconds. ${lane.sampled_queries_succeeded} of ${ROUND_FIVE_SAMPLED_QUERIES} checks passed.${resetNote}`
         case 'verified': return `${name}: 10,000 clients held and checked. Clock stopped${at(lane.bell_to_10000_observed_ms)}.${resetNote}`

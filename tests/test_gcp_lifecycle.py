@@ -17,15 +17,17 @@ from typing import Any
 
 import pytest
 from databricks.sdk.errors import NotFound
-from databricks.sdk.service.catalog import TableType
+from databricks.sdk.service.catalog import DataSourceFormat, SchemaInfo, TableInfo, TableType
+from databricks.sdk.service.pipelines import PipelinePermissions
+from databricks.sdk.service.postgres import Branch, Project, SyncedTable
 from test_gcp_api import PROJECT, client, ok
 from test_gcp_manifest import manifest as gcp_section
+from test_lifecycle import pipeline_payload
 from test_manifest import _round5_round4_resources
 from test_manifest_v9 import gcp_manifest
 
 from server import lifecycle
 from server.gcp_lifecycle import (
-    ADMIN_PASSWORD_SECRET,
     OPEN_DELTA_UNREADABLE_FEATURES,
     ROUND4_SOURCE_PROPERTIES,
     ROUND_KEYS,
@@ -36,6 +38,7 @@ from server.gcp_lifecycle import (
     Generation,
     ProvisionRecord,
     Terraform,
+    alloydb_material,
     backup_start_hour,
     default_zone,
     ensure_unity_catalog,
@@ -63,6 +66,7 @@ from server.gcp_lifecycle import (
 )
 from server.gcp_preflight import CDF_PREVIEW_CHECK, Finding, check_cdf_preview
 from server.manifest import DemoManifest, load_manifest, save_manifest
+from server.model_score import ModelScoreContract
 
 REPO = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 11, 9, 20, 57, tzinfo=UTC)
@@ -148,6 +152,13 @@ def test_the_inputs_are_four_values_and_the_optional_ones_and_no_other_clouds() 
     bare = inputs_from_environment({"DATABRICKS_PROFILE": "p", "GCP_PROJECT": PROJECT,
                                     "ANTI_DEMO_OPERATOR_IP": "192.0.2.10"})
     assert bare.zone is None and bare.policy_labels == {} and bare.app_name == "lakebase-anti-demo"
+    for prefix in ("custom-install", bare.name_prefix):
+        settings = inputs_from_environment({**env, "TF_VAR_name_prefix": prefix})
+        variables = terraform_vars(record(), settings, storage_credential_service_account="s",
+                                    service_credential_service_account="a")
+        assert variables["name_prefix"] == prefix
+    with pytest.raises(GcpSetupError, match="TF_VAR_name_prefix"):
+        inputs_from_environment({**env, "TF_VAR_name_prefix": "invalid--prefix"})
     with pytest.raises(GcpSetupError, match="needs DATABRICKS_PROFILE, GCP_PROJECT"):
         inputs_from_environment({})
     assert not any(name.startswith(("AWS_", "AZURE_")) for name in GcpInputs.__dataclass_fields__)
@@ -267,6 +278,11 @@ class Shell:
             return subprocess.CompletedProcess(arguments, 0, "", "")
         if command == "plan":
             return subprocess.CompletedProcess(arguments, self.plan, "", "")
+        if command == "show":
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({
+                "complete": True, "applyable": True, "errored": False,
+                "resource_changes": [{"change": {"actions": ["create"]}}],
+            }), "")
         if command == "apply":
             code = self.applies.pop(0)
             return subprocess.CompletedProcess(
@@ -293,7 +309,10 @@ def test_the_password_reaches_terraform_as_a_write_only_variable_and_nothing_els
     Terraform(_generation(tmp_path), inputs(), run=shell, sleep=lambda _: None,
               echo=echoed.append).apply()
     commands = [arguments[1] for arguments, _ in shell.calls]
-    assert commands == ["init", "plan", "apply"]
+    assert commands == ["init", "plan", "show", "apply"]
+    (_, _), (plan, _), (show, _), (apply, _) = shell.calls
+    assert f"-out={show[-1]}" in plan and apply[-1] == show[-1]
+    assert not Path(show[-1]).parent.exists()
     init, _ = shell.calls[0]
     assert f"-backend-config=path={tmp_path / '.anti-demo-gcp' / 'terraform.tfstate'}" in init
     for arguments, env in shell.calls:
@@ -303,6 +322,31 @@ def test_the_password_reaches_terraform_as_a_write_only_variable_and_nothing_els
     tfvars = (tmp_path / ".anti-demo-gcp" / "terraform.tfvars.json").read_text(encoding="utf-8")
     assert "alloydb_password" not in tfvars
     assert echoed == ["APPLY infra/gcp (attempt 1 of 3)"]
+
+
+@pytest.mark.parametrize("actions", [
+    ["delete"], ["delete", "create"], ["create", "delete"], ["forget"], [], ["unexpected"],
+])
+def test_setup_does_not_apply_destructive_terraform_plans(tmp_path, actions):
+    shell = Shell(plan=2, applies=[])
+
+    def run(args, **kwargs):
+        result = shell(args, **kwargs)
+        if args[1] == "show":
+            payload = json.loads(result.stdout)
+            payload["resource_changes"].append({"change": {"actions": actions}})
+            result.stdout = json.dumps(payload)
+        return result
+
+    with pytest.raises(GcpSetupError, match="deletion, replacement"):
+        Terraform(_generation(tmp_path), inputs(), run=run).apply()
+    assert [args[1] for args, _ in shell.calls] == ["init", "plan", "show"]
+
+
+@pytest.mark.parametrize("document", ["", "null", "{}", '{"resource_changes":[null]}'])
+def test_unreadable_plans_are_not_approved(document):
+    with pytest.raises(GcpSetupError, match="Cannot verify"):
+        Terraform._require_safe_plan(subprocess.CompletedProcess([], 0, document, ""))
 
 
 def test_a_plan_with_nothing_to_change_applies_nothing(tmp_path) -> None:
@@ -319,6 +363,7 @@ def test_a_queued_refusal_is_applied_again_within_the_bound(tmp_path) -> None:
     Terraform(_generation(tmp_path), inputs(), run=shell, sleep=slept.append,
               echo=lambda _: None).apply()
     assert [arguments[1] for arguments, _ in shell.calls].count("apply") == 2 and slept == [60.0]
+    assert [arguments[1] for arguments, _ in shell.calls].count("show") == 2
     exhausted = Shell(plan=2, applies=[1] * TERRAFORM_ATTEMPTS)
     with pytest.raises(GcpSetupError, match="terraform apply failed"):
         Terraform(_generation(tmp_path), inputs(), run=exhausted, sleep=lambda _: None,
@@ -357,7 +402,7 @@ def test_each_rounds_cluster_is_sealed_from_terraforms_output() -> None:
     # first install (2026-11-10) sealed the key and every restore bout would have read a 404.
     assert {seal.password_secret for seal in sealed.values()} == {
         "lakebase-anti-demo-i0000-alloydb-password"}
-    assert ADMIN_PASSWORD_SECRET not in {seal.password_secret for seal in sealed.values()}
+    assert "alloydb-admin-password" not in {seal.password_secret for seal in sealed.values()}
     with pytest.raises(GcpSetupError, match="expected"):
         seal_clusters({**OUTPUTS, "alloydb_clusters": {"value": {"r2": _cluster("r2", 2)}}})
     with pytest.raises(GcpSetupError, match="alloydb_password"):
@@ -383,10 +428,16 @@ def test_the_first_manifest_is_v9_gcp_sealed_from_the_outputs_and_builds_no_roun
     assert manifest.round_environments is None and manifest.round4 is None
 
 
+def test_the_first_manifest_cannot_seal_terraform_outputs_from_another_project() -> None:
+    with pytest.raises(GcpSetupError, match="GCP_PROJECT"):
+        new_manifest(record(), inputs(), {**OUTPUTS, "project": {"value": "another-project"}})
+
+
 def test_a_sealed_installations_settings_are_read_back_from_its_manifest(tmp_path) -> None:
     generation = Generation(tmp_path / ".anti-demo-gcp")
     generation.ensure()
-    generation.app_record.write_text(json.dumps({"name": "my-app", "client_id": "c"}))
+    generation.app_record.write_text(json.dumps({"name": "my-app", "created": True,
+                                                  "client_id": "c"}))
     manifest = gcp_manifest()
     values = inputs_from_manifest(manifest, generation)
     assert values.project_id == manifest.gcp.project_id and values.zone == "us-west1-b"
@@ -467,7 +518,7 @@ class Collection:
 
     def get(self, name: str) -> Any:
         if name not in self.items:
-            raise RuntimeError(f"{self.kind} {name} does not exist")
+            raise NotFound(f"{self.kind} {name} does not exist")
         return self._made(name)
 
     def get_credential(self, name: str) -> Any:
@@ -539,23 +590,52 @@ def test_unity_catalog_is_made_on_the_installations_own_bucket_and_sealed() -> N
 
 # --- Round 4's source ----------------------------------------------------------------------------
 
-#: Round 4's names for `gcp_manifest()` (run gcp-20261109-test) once Round 4 is sealed on the
-#: catalog `catalog`: the source schema, the source, and the synced table's Postgres API name.
+#: Round 4's source and synced table on the catalog of `gcp_manifest()`'s run.
+CATALOG = "anti_demo_gcp_20261109_test"
 SOURCE_SCHEMA = "anti_demo_gcp_20261109_test"
-SEALED_SOURCE = f"`catalog`.`{SOURCE_SCHEMA}`.`model_scores_source`"
-SYNCED_TABLE = "synced_tables/catalog.anti_demo_online_gcp_20261109_test.model_scores"
+ONLINE_SCHEMA = "anti_demo_online_gcp_20261109_test"
+SEALED_SOURCE = f"`{CATALOG}`.`{SOURCE_SCHEMA}`.`model_scores_source`"
+SYNCED_TABLE = f"synced_tables/{CATALOG}.{ONLINE_SCHEMA}.model_scores"
+OPERATOR = "operator@example.com"
 
 
 def sealed_round4(**gcp_overrides: Any) -> DemoManifest:
     """A READY installation with Round 4's Lakebase half sealed, as the first install's was when
     run 7 (2026-11-10) stopped on the proof batch."""
 
+    gcp_overrides.setdefault("unity_catalog", {
+        "storage_credential": f"{CATALOG}_uc", "catalog": CATALOG,
+        "app_service_credential": f"{CATALOG}_app",
+        "external_locations": {"r4_source": f"{CATALOG}_r4_source"}})
     manifest = gcp_manifest(gcp=gcp_section(**gcp_overrides))
+    manifest.databricks.user = OPERATOR
     lakebase = manifest.round_lakebase(4)
+    source = SEALED_SOURCE.replace("`", "")
     round4 = _round5_round4_resources().model_copy(update={
+        "warehouse_id": inputs().warehouse_id, "setup_principal": OPERATOR,
+        "source_table_full_name": source, "storage_catalog": CATALOG,
+        "storage_schema": "anti_demo_sync_gcp_20261109_test", "physical_schema": ONLINE_SCHEMA,
+        "synced_table_id": SYNCED_TABLE.removeprefix("synced_tables/"),
+        "synced_table_resource_name": SYNCED_TABLE,
+        "contract_sha256": ModelScoreContract(
+            pipeline_id="pipeline-id", source_table=source,
+            synced_table=f"anti_demo.{ONLINE_SCHEMA}.model_scores").sha256,
         "project_uid": lakebase.project_uid, "branch_uid": lakebase.branch_uid,
         "branch": lakebase.branch_name, "endpoint_name": lakebase.endpoint_name})
     return manifest.model_copy(update={"round4": round4})
+
+
+def source_table(kind: TableType = TableType.EXTERNAL) -> TableInfo:
+    location = (f"gs://example-anti-demo-bucket/r4-source/external/{SOURCE_SCHEMA}/"
+                "model_scores_source")
+    if kind == TableType.MANAGED:
+        location = (f"gs://example-anti-demo-bucket/r4-source/{SOURCE_SCHEMA}/"
+                    "__unitystorage/schemas/schema-placeholder/tables/table-placeholder")
+    return TableInfo(
+        full_name=SEALED_SOURCE.replace("`", ""), name="model_scores_source", catalog_name=CATALOG,
+        schema_name=SOURCE_SCHEMA, owner=OPERATOR, created_by=OPERATOR, table_type=kind,
+        table_id="table-placeholder", data_source_format=DataSourceFormat.DELTA,
+        storage_location=location)
 
 
 class Warehouse:
@@ -588,19 +668,94 @@ class SyncedTables:
     def __init__(self, journal: list[tuple[str, str]], *, present: bool = True,
                  lingers: int = 2) -> None:
         self.journal, self.present, self.lingers = journal, present, lingers
+        self.deleting = False
+        lakebase = sealed_round4().round_lakebase(4)
+        project = f"projects/{lakebase.project_id}"
+        self.project = Project.from_dict({
+            "name": project, "project_id": lakebase.project_id, "uid": lakebase.project_uid,
+            "status": {"pg_version": 17, "project_id": lakebase.project_id}})
+        self.branch = Branch(name=lakebase.branch_name, branch_id="production", parent=project,
+                             uid=lakebase.branch_uid)
+        # GCP's GET can omit spec and flatten fields into status the typed SDK does not retain.
+        self.sync = SyncedTable.from_dict({
+            "name": SYNCED_TABLE, "uid": "synced-table-uid",
+            "synced_table_id": SYNCED_TABLE.removeprefix("synced_tables/"),
+            "status": {"project": project, "pipeline_id": "pipeline-id",
+                       "source_table_full_name": SEALED_SOURCE.replace("`", ""),
+                       "branch": lakebase.branch_name}})
+
+    def get_project(self, name: str) -> Project:
+        assert name == "projects/install-r4"
+        return self.project
+
+    def get_branch(self, name: str) -> Branch:
+        assert name == "projects/install-r4/branches/production"
+        return self.branch
 
     def delete_synced_table(self, name: str) -> Any:
         self.journal.append(("delete", name))
         if not self.present:
             raise NotFound(f"Synced table {name} does not exist")
+        self.deleting = True
         return SimpleNamespace(name=f"operations/delete-{name}")  # the SDK's operation, unread
 
     def get_synced_table(self, name: str) -> Any:
         self.journal.append(("get", name))
-        if self.present and self.lingers > 0:
-            self.lingers -= 1
-            return SimpleNamespace(name=name)
+        if self.present and (not self.deleting or self.lingers > 0):
+            if self.deleting:
+                self.lingers -= 1
+            return self.sync
+        self.present = False
         raise NotFound(f"Synced table {name} does not exist")
+
+
+class RepairWorkspace:
+    """SDK-shaped UC and Postgres reads, and the complete GET the typed pipeline omits."""
+
+    def __init__(self, table: TableInfo | Exception | None, postgres: SyncedTables) -> None:
+        self.postgres = postgres
+        self.source = table
+        self.schema = SchemaInfo(full_name=f"{CATALOG}.{SOURCE_SCHEMA}",
+                                 owner=OPERATOR, created_by=OPERATOR)
+        self.sink = TableInfo(
+            full_name=SYNCED_TABLE.removeprefix("synced_tables/"), owner=OPERATOR,
+            created_by=OPERATOR, pipeline_id="pipeline-id") if postgres.present else None
+        self.tables = SimpleNamespace(get=self.get_table)
+        self.schemas = SimpleNamespace(get=lambda name: self.schema)
+        manifest = sealed_round4()
+        self.pipeline = (pipeline_payload(manifest, lifecycle._round4_names(manifest))
+                         if postgres.present else None)
+        self.api_client = SimpleNamespace(do=self.read_pipeline)
+        self.acl = PipelinePermissions.from_dict({
+            "object_id": "/pipelines/pipeline-id",
+            "access_control_list": [{"user_name": OPERATOR, "all_permissions": [
+                {"permission_level": "IS_OWNER", "inherited": False}]}]})
+        self.pipelines = SimpleNamespace(get_permissions=lambda pipeline_id: self.acl,
+                                         delete=self.delete_pipeline)
+
+    def get_table(self, name: str) -> TableInfo:
+        if name == SEALED_SOURCE.replace("`", ""):
+            table = self.source
+            if ("sql", f"DROP TABLE IF EXISTS {SEALED_SOURCE}") in self.postgres.journal:
+                table = None
+        else:
+            assert name == SYNCED_TABLE.removeprefix("synced_tables/")
+            table = None if self.postgres.deleting and not self.postgres.present else self.sink
+        if table is None:
+            raise NotFound(f"Table '{name}' does not exist.")
+        if isinstance(table, Exception):
+            raise table
+        return table
+
+    def read_pipeline(self, method: str, path: str) -> dict[str, Any]:
+        assert method == "GET" and path == "/api/2.0/pipelines/pipeline-id"
+        if self.pipeline is None:
+            raise NotFound("Pipeline pipeline-id does not exist.")
+        return self.pipeline
+
+    def delete_pipeline(self, pipeline_id: str) -> None:
+        self.postgres.journal.append(("pipeline", pipeline_id))
+        self.pipeline = None
 
 
 class Ticks:
@@ -622,17 +777,31 @@ def run_repair(
 ) -> DemoManifest:
     """`repair_round4_source` against a workspace whose source is `table` (None: no source)."""
 
-    def get(name: str) -> Any:
-        if table is None:
-            raise NotFound(f"Table '{name}' does not exist.")
-        return table
-
     ticks = ticks or Ticks()
-    workspace = SimpleNamespace(tables=SimpleNamespace(get=get), postgres=postgres)
+    workspace = RepairWorkspace(table, postgres)
     return repair_round4_source(
-        manifest, workspace, warehouse_id="warehouse-test", outputs=OUTPUTS,
+        manifest, workspace, warehouse_id=inputs().warehouse_id, outputs=OUTPUTS,
         generation=generation, echo=echo.append if echo is not None else (lambda _line: None),
         sleep=ticks.sleep, clock=ticks.clock)
+
+
+async def test_install_logins_pin_scram_only_for_alloydb(monkeypatch) -> None:
+    from dataclasses import replace
+
+    from server.targets import ConnectionMaterial
+
+    calls = []
+
+    async def connect(**options):
+        calls.append(options)
+
+    monkeypatch.setattr(lifecycle.psycopg.AsyncConnection, "connect", connect)
+    direct = alloydb_material(gcp_manifest(), "r2", "fixture", database="postgres")
+    await lifecycle._connect(direct)
+    await lifecycle._connect(replace(direct, user="replication_role"), autocommit=True)
+    await lifecycle._connect(ConnectionMaterial("db.test", 5432, "postgres", "user", "fixture"))
+    assert [call.get("require_auth") for call in calls] == ["scram-sha-256", "scram-sha-256", None]
+    assert all(call["sslmode"] == "require" for call in calls)
 
 
 def test_round_4s_source_is_an_external_table_the_open_delta_reader_can_read(monkeypatch) -> None:
@@ -641,13 +810,15 @@ def test_round_4s_source_is_an_external_table_the_open_delta_reader_can_read(mon
     # external, in a folder of its own beside the schema's managed location (Unity Catalog refuses
     # an external table inside managed storage), with Azure's properties word for word, and a
     # feature it carries anyway is dropped before anything syncs from it.
-    monkeypatch.setenv(lifecycle.ROUND4_CATALOG_ENV, "example_catalog")
+    monkeypatch.setenv(lifecycle.ROUND4_CATALOG_ENV, CATALOG)
     warehouse = Warehouse({"delta.enableChangeDataFeed": "true",
                            "delta.feature.vacuumProtocolCheck": "supported"})
     monkeypatch.setattr(lifecycle, "_sql_statement", warehouse)
-    manifest = gcp_manifest()
-    prepare_round4_source(manifest, "warehouse-test", OUTPUTS)
-    table = f"`example_catalog`.`{SOURCE_SCHEMA}`.`model_scores_source`"
+    manifest = sealed_round4()
+    manifest.round4 = None
+    prepare_round4_source(manifest, "warehouse-test", OUTPUTS,
+                          workspace=RepairWorkspace(source_table(), SyncedTables([])))
+    table = SEALED_SOURCE
     schema_location = f"gs://example-anti-demo-bucket/r4-source/{SOURCE_SCHEMA}/"
     table_location = (f"gs://example-anti-demo-bucket/r4-source/external/{SOURCE_SCHEMA}/"
                       "model_scores_source")
@@ -657,9 +828,9 @@ def test_round_4s_source_is_an_external_table_the_open_delta_reader_can_read(mon
         "'delta.enableChangeDataFeed' = 'true', 'delta.checkpointPolicy' = 'classic', "
         "'delta.autoOptimize.optimizeWrite' = 'false', 'delta.autoOptimize.autoCompact' = 'false'")
     assert warehouse.statements == [
-        f"CREATE SCHEMA IF NOT EXISTS `example_catalog`.`{SOURCE_SCHEMA}` MANAGED LOCATION "
+        f"CREATE SCHEMA IF NOT EXISTS `{CATALOG}`.`{SOURCE_SCHEMA}` MANAGED LOCATION "
         f"'{schema_location}'",
-        f"ALTER SCHEMA `example_catalog`.`{SOURCE_SCHEMA}` DISABLE PREDICTIVE OPTIMIZATION",
+        f"ALTER SCHEMA `{CATALOG}`.`{SOURCE_SCHEMA}` DISABLE PREDICTIVE OPTIMIZATION",
         f"CREATE TABLE IF NOT EXISTS {table} (\n"
         "  entity_id STRING NOT NULL,\n"
         "  score DOUBLE NOT NULL,\n"
@@ -671,6 +842,7 @@ def test_round_4s_source_is_an_external_table_the_open_delta_reader_can_read(mon
         f"TBLPROPERTIES ({ROUND4_SOURCE_PROPERTIES})",
         f"SHOW TBLPROPERTIES {table}",
         f"ALTER TABLE {table} DROP FEATURE vacuumProtocolCheck",
+        f"SHOW TBLPROPERTIES {table}",
     ]
 
 
@@ -682,8 +854,9 @@ def test_only_the_features_a_source_carries_are_dropped_in_azures_order(monkeypa
     lines: list[str] = []
     dropped = make_source_readable("p", "w", "c.s.t", echo=lines.append)
     assert dropped == ("catalogManaged", "vacuumProtocolCheck", "v2Checkpoint")
-    assert warehouse.statements[1:] == [f"ALTER TABLE `c`.`s`.`t` DROP FEATURE {feature}"
-                                        for feature in dropped]
+    assert warehouse.statements[1:-1] == [f"ALTER TABLE `c`.`s`.`t` DROP FEATURE {feature}"
+                                          for feature in dropped]
+    assert warehouse.statements[-1] == "SHOW TBLPROPERTIES `c`.`s`.`t`"
     assert len(lines) == 3 and all(line.startswith("ALTER Round 4's source") for line in lines)
     # deletionVectors, which the reader reads (FINDINGS 18), stays; a readable table drops nothing.
     assert make_source_readable("p", "w", "c.s.t", echo=lines.append) == ()
@@ -805,13 +978,10 @@ def test_the_repair_job_refuses_a_gcp_source_it_cant_give_a_path_by_name(monkeyp
 
 def test_an_external_source_is_left_alone_or_fixed_where_it_stands(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv(lifecycle.ROUND4_CATALOG_ENV, raising=False)
-    monkeypatch.setattr(lifecycle, "_delete_round4_pipeline",
-                        lambda _manifest: pytest.fail("an external source reset Round 4"))
     generation = Generation(tmp_path / ".anti-demo-gcp")
     manifest = sealed_round4()
     sealed = manifest.round4
-    table = SimpleNamespace(table_type=TableType.EXTERNAL,
-                            storage_location=round4_source_location(manifest, OUTPUTS))
+    table = source_table()
     journal: list[tuple[str, str]] = []
     monkeypatch.setattr(lifecycle, "_sql_statement",
                         Warehouse({"delta.enableChangeDataFeed": "true"}, journal=journal))
@@ -826,7 +996,88 @@ def test_an_external_source_is_left_alone_or_fixed_where_it_stands(tmp_path, mon
         {"delta.feature.vacuumProtocolCheck": "supported"}, journal=journal))
     assert run_repair(manifest, table, SyncedTables(journal), generation).round4 is sealed
     assert journal == [("sql", f"SHOW TBLPROPERTIES {SEALED_SOURCE}"),
-                       ("sql", f"ALTER TABLE {SEALED_SOURCE} DROP FEATURE vacuumProtocolCheck")]
+                       ("sql", f"ALTER TABLE {SEALED_SOURCE} DROP FEATURE vacuumProtocolCheck"),
+                       ("sql", f"SHOW TBLPROPERTIES {SEALED_SOURCE}")]
+
+
+def test_a_successful_alter_that_left_the_feature_cannot_prove_readability(
+    tmp_path, monkeypatch,
+) -> None:
+    warehouse = Warehouse({"delta.feature.v2Checkpoint": "supported"})
+    monkeypatch.setattr(lifecycle, "_sql_statement", lambda *args: (
+        warehouse(*args) if args[2].startswith("SHOW") else {}))
+    manifest = sealed_round4()
+    seal = manifest.round4
+    with pytest.raises(GcpSetupError, match="still carries v2Checkpoint"):
+        run_repair(manifest, source_table(), SyncedTables([]), Generation(tmp_path))
+    assert manifest.round4 is seal and len(warehouse.statements) == 2
+
+
+@pytest.mark.parametrize(("state", "message", "attempts"), [
+    ("CANCELED", "user canceled", 1),
+    ("CLOSED", "warehouse closed", 1),
+    ("timeout", "HTTP request timed out", 1),
+    ("FAILED", "service unavailable", 4),
+    ("FAILED", "[DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD] TRUNCATE HISTORY", 1),
+])
+def test_a_failed_show_never_authorizes_a_round4_reset(
+    tmp_path, monkeypatch, state, message, attempts,
+) -> None:
+    monkeypatch.delenv(lifecycle.ROUND4_CATALOG_ENV, raising=False)
+    generation = Generation(tmp_path)
+    manifest = sealed_round4()
+    save_manifest(manifest, generation.manifest)
+    before, seal = generation.manifest.read_bytes(), manifest.round4
+    journal: list[tuple[str, str]] = []
+
+    def api(_profile, _method, _path, *, body, **_):
+        journal.append(("sql", body["statement"]))
+        if state == "timeout":
+            raise TimeoutError(message)
+        return {"status": {"state": state, "error": {"message": message}}}
+
+    monkeypatch.setattr(lifecycle, "_databricks_api", api)
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda _: None)
+    with pytest.raises((RuntimeError, TimeoutError), match=re.escape(message)):
+        run_repair(manifest, source_table(), SyncedTables(journal), generation)
+    assert journal == [("sql", f"SHOW TBLPROPERTIES {SEALED_SOURCE}")] * attempts
+    assert manifest.round4 is seal and generation.manifest.read_bytes() == before
+
+
+@pytest.mark.parametrize("failure", ["PERMISSION_DENIED", "connection timed out", "CANCELED",
+                                     "PERMISSION_DENIED: TRUNCATE HISTORY not allowed"])
+def test_an_unrelated_alter_failure_keeps_the_source_sync_pipeline_and_seal(
+    tmp_path, monkeypatch, failure,
+) -> None:
+    monkeypatch.delenv(lifecycle.ROUND4_CATALOG_ENV, raising=False)
+    generation = Generation(tmp_path)
+    manifest = sealed_round4()
+    seal = manifest.round4
+    journal: list[tuple[str, str]] = []
+    monkeypatch.setattr(lifecycle, "_sql_statement", Warehouse(
+        {"delta.feature.v2Checkpoint": "supported"}, refusal=failure, journal=journal))
+    with pytest.raises(RuntimeError, match=failure):
+        run_repair(manifest, source_table(), SyncedTables(journal), generation)
+    assert journal == [("sql", f"SHOW TBLPROPERTIES {SEALED_SOURCE}"),
+                       ("sql", f"ALTER TABLE {SEALED_SOURCE} DROP FEATURE v2Checkpoint")]
+    assert manifest.round4 is seal and not generation.manifest.exists()
+
+
+def test_only_a_confirmed_missing_owned_source_can_finish_a_reset(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv(lifecycle.ROUND4_CATALOG_ENV, raising=False)
+    generation = Generation(tmp_path)
+    manifest = sealed_round4()
+    seal = manifest.round4
+    journal: list[tuple[str, str]] = []
+    monkeypatch.setattr(lifecycle, "_sql_statement", lambda *_: pytest.fail("unexpected SQL"))
+    with pytest.raises(RuntimeError, match="profile not found"):
+        run_repair(manifest, RuntimeError("profile not found"), SyncedTables(journal), generation)
+    with pytest.raises(GcpSetupError, match="unknown type"):
+        run_repair(manifest, TableInfo(), SyncedTables(journal), generation)
+    seal.source_table_full_name = "another.schema.source"
+    with pytest.raises(GcpSetupError, match="differs from its seal"):
+        run_repair(manifest, None, SyncedTables(journal), generation)
+    assert not journal and manifest.round4 is seal and not generation.manifest.exists()
 
 
 def test_the_first_installs_managed_source_resets_round_4_for_the_run_to_make_again(
@@ -850,22 +1101,20 @@ def test_the_first_installs_managed_source_resets_round_4_for_the_run_to_make_ag
     monkeypatch.setattr(lifecycle, "_sql_statement", Warehouse(
         {"delta.feature.catalogManaged": "supported", "delta.feature.v2Checkpoint": "supported",
          "delta.checkpointPolicy": "v2"}, refusal=refusal, journal=journal))
-    monkeypatch.setattr(lifecycle, "_delete_round4_pipeline",
-                        lambda sealed: journal.append(("pipeline", sealed.round4.pipeline_id)))
-    table = SimpleNamespace(
-        table_type=TableType.MANAGED,
-        storage_location=(f"gs://example-anti-demo-bucket/r4-source/{SOURCE_SCHEMA}/"
-                          "__unitystorage/schemas/schema-placeholder/tables/table-placeholder"))
+    table = source_table(TableType.MANAGED)
     ticks = Ticks()
     lines: list[str] = []
     repaired = run_repair(manifest, table, SyncedTables(journal), generation, echo=lines,
                           ticks=ticks)
     assert journal == [
         ("sql", f"SHOW TBLPROPERTIES {SEALED_SOURCE}"),
+        ("get", SYNCED_TABLE),  # verify before the first ALTER
         ("sql", f"ALTER TABLE {SEALED_SOURCE} DROP FEATURE catalogManaged"),  # tried, refused
+        ("get", SYNCED_TABLE),  # verify again before deleting
         ("delete", SYNCED_TABLE),
         ("get", SYNCED_TABLE), ("get", SYNCED_TABLE), ("get", SYNCED_TABLE),
         ("pipeline", "pipeline-id"),  # asked while the seal still names it
+        ("get", SYNCED_TABLE),  # no replacement while removing the pipeline
         ("sql", f"DROP TABLE IF EXISTS {SEALED_SOURCE}"),
     ]
     assert ticks.slept == [10.0, 10.0]
@@ -877,73 +1126,71 @@ def test_the_first_installs_managed_source_resets_round_4_for_the_run_to_make_ag
 
 def test_whatever_an_earlier_reset_already_removed_is_no_error(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv(lifecycle.ROUND4_CATALOG_ENV, raising=False)
-    monkeypatch.setattr(lifecycle, "_delete_round4_pipeline", lambda _manifest: None)
     generation = Generation(tmp_path / ".anti-demo-gcp")
     journal: list[tuple[str, str]] = []
     monkeypatch.setattr(lifecycle, "_sql_statement", Warehouse({}, journal=journal))
     # A synced table already gone: the MANAGED source is still reset, with nothing to wait for.
-    managed = SimpleNamespace(table_type="MANAGED",
-                              storage_location="gs://example-anti-demo-bucket/r4-source/managed")
+    managed = source_table(TableType.MANAGED)
     ticks = Ticks()
     repaired = run_repair(sealed_round4(), managed, SyncedTables(journal, present=False),
                           generation, ticks=ticks)
     assert repaired.round4 is None and ticks.slept == []
-    assert journal == [("sql", f"SHOW TBLPROPERTIES {SEALED_SOURCE}"), ("delete", SYNCED_TABLE),
-                       ("sql", f"DROP TABLE IF EXISTS {SEALED_SOURCE}")]
+    assert journal == [("sql", f"SHOW TBLPROPERTIES {SEALED_SOURCE}"), ("get", SYNCED_TABLE),
+                       ("get", SYNCED_TABLE), ("sql", f"DROP TABLE IF EXISTS {SEALED_SOURCE}")]
     # The source itself gone under a sealed Round 4: a reset that stopped part way, finished.
     journal.clear()
     repaired = run_repair(sealed_round4(), None, SyncedTables(journal, present=False), generation)
     assert repaired.round4 is None and load_manifest(generation.manifest).round4 is None
-    assert journal == [("delete", SYNCED_TABLE), ("sql", f"DROP TABLE IF EXISTS {SEALED_SOURCE}")]
+    assert journal == [("get", SYNCED_TABLE), ("get", SYNCED_TABLE)]
     # No source and no seal is a first install: `prepare_round4_source` makes it.
     journal.clear()
-    monkeypatch.setenv(lifecycle.ROUND4_CATALOG_ENV, "example_catalog")
-    fresh = gcp_manifest()
+    monkeypatch.setenv(lifecycle.ROUND4_CATALOG_ENV, CATALOG)
+    fresh = sealed_round4()
+    fresh.round4 = None
     assert run_repair(fresh, None, SyncedTables(journal), generation) is fresh and journal == []
 
 
-def test_an_external_source_whose_drop_is_refused_is_reset_and_its_files_named(
+def test_external_history_refusal_keeps_the_source_pipeline_and_seal(
     tmp_path, monkeypatch,
 ) -> None:
-    # An external table's files outlive DROP TABLE, and a source made at the same path would
-    # register the same log, features and all: the run stops after the reset and says so.
+    # Recreating an external table at the same path cannot change its log.
     monkeypatch.delenv(lifecycle.ROUND4_CATALOG_ENV, raising=False)
-    monkeypatch.setattr(lifecycle, "_delete_round4_pipeline", lambda _manifest: None)
     generation = Generation(tmp_path / ".anti-demo-gcp")
     manifest = sealed_round4()
+    save_manifest(manifest, generation.manifest)
+    before = generation.manifest.read_bytes()
     location = round4_source_location(manifest, OUTPUTS)
     journal: list[tuple[str, str]] = []
     monkeypatch.setattr(lifecycle, "_sql_statement", Warehouse(
         {"delta.feature.v2Checkpoint": "supported"}, journal=journal,
         refusal="[DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD] Dropping v2Checkpoint was "
                 "partially successful."))
-    table = SimpleNamespace(table_type=TableType.EXTERNAL, storage_location=f"{location}/")
-    with pytest.raises(GcpSetupError,
-                       match=re.escape(f"gcloud storage rm --recursive '{location}'")):
+    table = source_table()
+    table.storage_location = f"{location}/"
+    with pytest.raises(GcpSetupError, match="Keep the source and its files"):
         run_repair(manifest, table, SyncedTables(journal, present=False), generation)
-    assert journal[-1] == ("sql", f"DROP TABLE IF EXISTS {SEALED_SOURCE}")
-    assert load_manifest(generation.manifest).round4 is None  # saved before it stopped
+    assert journal == [("sql", f"SHOW TBLPROPERTIES {SEALED_SOURCE}"),
+                       ("sql", f"ALTER TABLE {SEALED_SOURCE} DROP FEATURE v2Checkpoint")]
+    assert manifest.round4 and generation.manifest.read_bytes() == before
 
 
 def test_the_wait_for_a_deleted_synced_table_is_bounded_and_keeps_the_seal(
     tmp_path, monkeypatch,
 ) -> None:
     monkeypatch.delenv(lifecycle.ROUND4_CATALOG_ENV, raising=False)
-    monkeypatch.setattr(lifecycle, "_delete_round4_pipeline",
-                        lambda _manifest: pytest.fail("the reset went past the wait"))
     generation = Generation(tmp_path / ".anti-demo-gcp")
     manifest = sealed_round4()
     save_manifest(manifest, generation.manifest)
     journal: list[tuple[str, str]] = []
     monkeypatch.setattr(lifecycle, "_sql_statement", Warehouse({}, journal=journal))
-    managed = SimpleNamespace(table_type=TableType.MANAGED,
-                              storage_location="gs://example-anti-demo-bucket/r4-source/managed")
+    managed = source_table(TableType.MANAGED)
     ticks = Ticks()
     with pytest.raises(GcpSetupError, match="still there 600s after its delete"):
         run_repair(manifest, managed, SyncedTables(journal, lingers=10_000), generation,
                    ticks=ticks)
     assert sum(ticks.slept) <= 600
     # Nothing was dropped or cleared, so the next run's repair starts the same reset again.
+    assert ("pipeline", "pipeline-id") not in journal
     assert ("sql", f"DROP TABLE IF EXISTS {SEALED_SOURCE}") not in journal
     assert load_manifest(generation.manifest).round4 is not None
 
@@ -985,10 +1232,10 @@ def test_the_run_repairs_round_4s_source_before_it_decides_to_prepare_round_4(
 
     monkeypatch.setattr(gcp_lifecycle, "repair_round4_source", repair)
     monkeypatch.setattr(gcp_lifecycle, "prepare_round4_source",
-                        lambda *args: order.append("prepare"))
+                        lambda *args, **kwargs: order.append("prepare"))
     monkeypatch.setattr(lifecycle, "_prepare_and_reseal_round4", reseal)
     with pytest.raises(Stop):
-        GcpSetup(inputs(), generation=generation)._rounds(manifest, "password-placeholder")
+        GcpSetup(inputs(), generation=generation)._rounds(manifest)
     assert order == ["repair", "prepare", "reseal"]
 
 
@@ -1003,19 +1250,30 @@ def _operation(name: str, *, done: bool, error: str | None = None) -> dict[str, 
     return body
 
 
+def proof_cluster() -> dict[str, Any]:
+    return {"name": f"projects/{PROJECT}/locations/us-west1/clusters/r2-src-proof",
+            "uid": "proof-uid", "state": "READY",
+            "labels": {"anti-demo-run-id": "gcp-20261109-test", "owner": "operator_at_example_com",
+                       "anti-demo-purpose": "restore-proof", "managed-by": "terraform",
+                       "expires-at": "1790000000"}}
+
+
 def test_the_restore_proof_waits_out_the_first_backup_then_deletes_its_cluster() -> None:
     manifest = gcp_manifest()
     proof = "/clusters/r2-src-proof"
     api, transport, _ = client([
-        ("GET", proof, ok({})),  # a proof an earlier run left behind is deleted first
+        ("GET", proof, ok(proof_cluster())),  # left behind before the lease was extended
         ("DELETE", proof, ok(_operation("del-0", done=True))),
+        ("GET", proof, _absent()),
         ("POST", "clusters:restore", ok(_operation("op-1", done=False))),
         ("GET", "/operations/op-1", ok(_operation(
             "op-1", done=True, error="FAILED_PRECONDITION: no restorable point"))),
         ("GET", proof, _absent()),
         ("POST", "clusters:restore", ok(_operation("op-2", done=False))),
         ("GET", "/operations/op-2", ok(_operation("op-2", done=True))),
+        ("GET", proof, ok(proof_cluster())),
         ("DELETE", proof, ok(_operation("del-1", done=True))),
+        ("GET", proof, _absent()),
     ])
     ticks = [0.0]
     slept: list[float] = []
@@ -1038,12 +1296,65 @@ def test_the_restore_proof_waits_out_the_first_backup_then_deletes_its_cluster()
     assert source["pointInTime"] == "2026-11-09T20:56:55.000000Z"
     assert restores[0][2]["cluster"]["labels"]["anti-demo-purpose"] == "restore-proof"
     assert restores[0][2]["cluster"]["labels"]["anti-demo-run-id"] == "gcp-20261109-test"
+    assert all("force=true" not in url for verb, url, _ in transport.calls if verb == "DELETE")
 
 
 def _absent() -> Any:
     from server.gcp_api import Response
 
     return Response(404, {"error": {"code": 404, "status": "NOT_FOUND", "message": "no"}}, {})
+
+
+@pytest.mark.parametrize("already_gone", [True, False])
+def test_a_proof_cluster_confirmed_gone_is_idempotent_even_after_a_failed_delete(already_gone):
+    proof = "/clusters/r2-src-proof"
+    deleted = [("DELETE", proof, _absent())] if already_gone else [
+        ("DELETE", proof, ok(_operation("delete", done=True, error="already deleted"))),
+        ("GET", proof, _absent()),
+    ]
+    api, transport, _ = client([("GET", proof, _absent()),
+                                ("POST", "clusters:restore", ok(_operation("op", done=True))),
+                                ("GET", proof, ok(proof_cluster())),
+                                *deleted])
+    assert prove_restore(api, gcp_manifest(), clock=lambda: 0.0, now=lambda: NOW) == 0
+    assert not transport.script
+
+
+@pytest.mark.parametrize("after_restore", [False, True])
+@pytest.mark.parametrize("changed", [
+    {"name": "projects/example-other/locations/us-west1/clusters/r2-src-proof"},
+    {"name": "projects/example-project/locations/us-west1/clusters/another-proof"},
+    {"labels": None}, {"labels": {}}, {"error": {"status": "PERMISSION_DENIED"}},
+    *({"labels": {**proof_cluster()["labels"], key: "other"}} for key in (
+        "anti-demo-run-id", "owner", "managed-by", "anti-demo-purpose", "anti-demo-round")),
+])
+def test_the_restore_proof_never_deletes_a_name_match_without_ownership(after_restore, changed):
+    proof = "/clusters/r2-src-proof"
+    prior = [("GET", proof, _absent()),
+             ("POST", "clusters:restore", ok(_operation("op", done=True)))] if after_restore else []
+    api, transport, _ = client([*prior, ("GET", proof, ok({**proof_cluster(), **changed}))])
+    with pytest.raises(GcpSetupError, match="ownership.*r2-src-proof"):
+        prove_restore(api, gcp_manifest(), now=lambda: NOW)
+    assert not transport.script and all(verb != "DELETE" for verb, *_ in transport.calls)
+
+
+def test_a_replaced_proof_cluster_is_refused_even_if_it_has_the_expected_labels():
+    proof = "/clusters/r2-src-proof"
+    restored = {**_operation("op", done=True), "response": {"uid": "restored-uid"}}
+    api, transport, _ = client([("GET", proof, _absent()),
+                                ("POST", "clusters:restore", ok(restored)),
+                                ("GET", proof, ok(proof_cluster()))])
+    with pytest.raises(GcpSetupError, match="changed identity"):
+        prove_restore(api, gcp_manifest(), now=lambda: NOW)
+    assert not transport.script
+
+
+def test_the_restore_client_must_be_bound_to_the_sealed_project():
+    from server.gcp_api import GcpClient
+
+    api = GcpClient("other-project", token_source=lambda: pytest.fail("unexpected request"))
+    with pytest.raises(GcpSetupError, match="different project"):
+        prove_restore(api, gcp_manifest())
 
 
 def test_the_restore_proof_is_bounded_and_names_what_to_check() -> None:
@@ -1073,6 +1384,8 @@ def test_the_restore_proof_stops_at_once_on_a_request_alloydb_cannot_parse() -> 
                'Cannot find field.')
 
     class Client:
+        project = PROJECT
+
         def get_cluster(self, *_a: Any, **_k: Any) -> None:
             return None
 
@@ -1087,7 +1400,12 @@ def test_the_restore_proof_stops_at_once_on_a_request_alloydb_cannot_parse() -> 
 
 
 def test_readyz_is_asked_with_the_operators_token_until_the_ring_is_ready() -> None:
-    answers = [(503, {"ring_ready": False}), (200, {"ring_ready": True, "rounds": 6})]
+    answers = [
+        (503, {"ring_ready": False}),
+        (200, {"ring_ready": True, "installation_state": "never_checked"}),
+        (200, {"ring_ready": True, "installation_state": "unverified"}),
+        (200, {"ring_ready": True, "installation_state": "verified_present", "rounds": 6}),
+    ]
     asked: list[tuple[str, str]] = []
 
     def fetch(url: str, token: str) -> tuple[int, Any]:
@@ -1106,7 +1424,10 @@ def test_readyz_is_asked_with_the_operators_token_until_the_ring_is_ready() -> N
     payload = verify_readyz("https://app.example.com/", "p", run=run, fetch=fetch, sleep=sleep,
                             clock=lambda: ticks[0])
     assert payload["rounds"] == 6
-    assert asked == [("https://app.example.com/readyz", "tok")] * 2
+    assert asked == [("https://app.example.com/readyz", "tok")] * 4
+    with pytest.raises(GcpSetupError, match="missing GCP resources"):
+        verify_readyz("https://app.example.com", "p", run=run, fetch=lambda *_: (
+            200, {"ring_ready": True, "installation_state": "verified_missing"}))
     with pytest.raises(GcpSetupError, match="did not report ring_ready"):
         verify_readyz("https://app.example.com", "p", run=run,
                       fetch=lambda *_: (503, {}), sleep=sleep, clock=lambda: ticks[0],
@@ -1284,6 +1605,7 @@ def test_a_manifest_of_another_cloud_or_another_user_is_refused(tmp_path, monkey
     manifest = gcp_manifest()
     manifest.databricks.user = "someone-else@example.com"
     save_manifest(manifest, generation.manifest)
+    monkeypatch.setattr("server.gcp_lifecycle._require_terraform_version", lambda: None)
     monkeypatch.setattr("server.gcp_lifecycle.lifecycle._verify_databricks_identity",
                         lambda profile: "operator@example.com")
     monkeypatch.setenv("AWS_PROFILE", "someone-elses")

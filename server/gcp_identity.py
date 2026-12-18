@@ -71,11 +71,21 @@ def gcloud_token_source(
         command.extend(["--account", account])
 
     def mint() -> AccessToken:
+        # A pinned installation is not permission to select a different signed-in
+        # account. Check on each mint, then pin the command even if the default
+        # changes between these calls.
+        if account:
+            selected = run(["gcloud", "config", "get-value", "account"],
+                           capture_output=True, text=True, timeout=60, check=False)
+            if selected.returncode or (selected.stdout or "").strip() != account:
+                raise GcpError("Select the original Google operator before continuing",
+                               code="GCLOUD_OPERATOR_CHANGED")
         result = run(command, capture_output=True, text=True, timeout=60, check=False)
         token = (result.stdout or "").strip()
         if result.returncode != 0 or not token:
+            # The release checks print the code, never the potentially sensitive CLI output.
             raise GcpError("gcloud could not mint an access token: run 'gcloud auth login', "
-                           "then try again")
+                           "then try again", code="GCLOUD_AUTH_LOGIN_REQUIRED")
         return AccessToken(token)
 
     return mint

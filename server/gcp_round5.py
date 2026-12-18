@@ -73,12 +73,16 @@ from .gcp_round5_pool import (
     LakebaseWake,
     LakebaseWakeError,
     PoolGateSpec,
+    check_watcher,
+    gather_warm,
+    run_probe,
 )
 from .gcp_round5_runner import (
     GCP_RUNNER_PATH,
     POOLED_PORT,
     RunnerChannel,
     RunnerInstallError,
+    RunnerTimeoutError,
     gcp_runner_sha256,
     queue_address,
     run_runner_request,
@@ -374,13 +378,11 @@ class GcpConnectionSpikeAdapter(LiveConnectionSpikeAdapter):
             expires_at=self._clock() + timedelta(seconds=CAPSULE_LIFETIME_SECONDS))
 
     async def _preflight_runner(self, clients: Any) -> None:
-        ready = await asyncio.to_thread(self._channel.watcher_ready,
-                                        self.config.runner_instance_id)
-        if ready is None:
+        vm = self.config.runner_instance_id
+        if await check_watcher(self._channel, vm) is None:
             # AWS's "temporarily absent from SSM": retried, never a configuration fault.
             raise ConnectionSpikeLiveTransientError(
-                f"Round 5's runner VM {self.config.runner_instance_id} is not running with its "
-                "watcher ready")
+                f"Round 5's runner VM {vm} is not running with its watcher ready")
 
     async def _preflight_targets(self, rds: Any, *,
                                  targets: Sequence[ConnectionSpikeTarget] | None = None) -> None:
@@ -406,13 +408,22 @@ class GcpConnectionSpikeAdapter(LiveConnectionSpikeAdapter):
                 json.dumps(request, sort_keys=True, separators=(",", ":")).encode(),
                 mtime=0)).decode()
             try:
-                status, output = await asyncio.to_thread(
-                    run_runner_request, self._channel, self.config.runner_instance_id,
-                    encoded=encoded)
+                # Withdraw queued work, but keep the dispatch lock until a submitted
+                # harness has drained, even if setup or the other lane failed.
+                status, output = await run_probe(lambda cancel: run_runner_request(
+                    self._channel, self.config.runner_instance_id, encoded=encoded,
+                    cancel_event=cancel))
+            except RunnerTimeoutError as exc:
+                raise ConnectionSpikeLiveTransientError(str(exc)) from exc
             except RunnerInstallError as exc:
                 raise ConnectionSpikeLiveOperationError(str(exc)) from exc
             if status != 0:
                 code = _runner_error_code(output)
+                # The watcher's subprocess timeout is exit 124, with its diagnostic on stderr.
+                # No capacity evidence was returned. Only a later warm can supply it.
+                if status == 124 or code == "request_timed_out":
+                    raise ConnectionSpikeLiveTransientError(
+                        "Round 5 runner capacity preflight timed out")
                 raise ConnectionSpikeLiveOperationError(
                     "Round 5 runner command did not succeed"
                     + (f": the runner refused with {code}" if code else ""))
@@ -525,7 +536,7 @@ def build_gcp_connection_spike_engine(
         for lane in ("lakebase", "competitor")
     }
     return LiveConnectionSpikeEngine(adapters["lakebase"], lane_adapters=adapters,
-                                     setup_orchestrator=setup)
+                                     setup_orchestrator=setup, warm_gather=gather_warm)
 
 
 def build_gcp_round5_engine(manifest: DemoManifest, *, journal: Any, fence: Any,
@@ -564,10 +575,10 @@ class GcpRound5WarmProvider(LiveRound5WarmProvider):
 
     #: How long before a READY capsule's launch-margin cliff the coordinator's keep-alive starts
     #: refreshing it (AWS and Azure state nothing and get the 60 s
-    #: `round5_warm.RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS`). Google's refresh is the setup
-    #: orchestrator's warm, whose database-only proof asks the competitor runner's gate, beside
-    #: each lane's runner check, all through the runners' metadata request channel, one request
-    #: at a time per VM. It took about 66 to 70 s on the live installation (FINDINGS 64), so a
+    #: `round5_warm.RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS`). Google's refresh checks each
+    #: lane's watcher, then asks the competitor runner's gate for the database-only proof.
+    #: They share a guest-read budget per VM. A refresh took about 66 to 70 s on the live
+    #: installation before the watcher checks were shared (FINDINGS 64), so a
     #: 60 s lead lets the capsule pass its cliff 6 to 10 s before the new one is published. 240 s
     #: is about three and a half times that refresh, and still far inside a capsule's launchable
     #: life (its control context's 3600 s less the 1860 s launch margin: 29 minutes), so a
@@ -581,9 +592,9 @@ class GcpRound5WarmProvider(LiveRound5WarmProvider):
     def _retryable(error: BaseException) -> bool:
         """AWS's taxonomy, with Google's own failures in passing beside it.
 
-        A Google API that gave no answer, throttled (429), was busy (409) or answered from its
-        gateway or the service behind it (5xx); and the network under either. A refusal (403,
-        404, a bad request) still fails closed, as AWS's does.
+        A runner that gave no timely answer, a Google API that timed out, throttled (429),
+        was busy (409) or answered from its gateway or the service behind it (5xx); and the
+        network under either. A refusal or malformed answer still fails closed.
         """
 
         if LiveRound5WarmProvider._retryable(error):
@@ -592,8 +603,10 @@ class GcpRound5WarmProvider(LiveRound5WarmProvider):
         seen: set[int] = set()
         while current is not None and id(current) not in seen:
             seen.add(id(current))
+            if isinstance(current, RunnerTimeoutError):  # also through the pooled gate's wrapper
+                return True
             if isinstance(current, GcpError) and (
-                current.status is None or current.status in (409, 429) or current.status >= 500
+                current.status is None or current.status in (408, 409, 429) or current.status >= 500
             ):
                 return True
             if isinstance(current, OSError):  # urllib's URLError, socket timeouts

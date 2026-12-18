@@ -39,9 +39,10 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from .gcp_api import DATASTREAM, GcpClient
+from .gcp_api import DATASTREAM, GcpClient, GcpError
 from .gcp_spark import SparkBatchJob, batch_id
 from .live_orders import LiveOrder
+from .reconcile import GCP_RESUME_COMMAND
 from .round6_adf_lane import History, OrderStore, WarehouseHistory
 from .round6_race import COMPETITOR_LANE, Notify, Round6RaceError
 
@@ -251,13 +252,14 @@ def wait_stream_state(
         state = stream_state(api, region, stream)
         if state in accepted:
             return str(state)
-        if state in STREAM_FAILED_STATES:
-            raise DatastreamLaneError(f"the stream {stream} is {state}")
         if state is None:
             raise DatastreamLaneError(f"the stream {stream} does not exist")
+        if state not in STREAM_ACTIVE_STATES and state not in (STREAM_PAUSED, STREAM_NOT_STARTED):
+            raise DatastreamLaneError(f"the stream {stream} is {state or 'UNKNOWN'}")
         if clock() - started >= bound_seconds:
-            raise DatastreamLaneError(f"the stream {stream} was still {state} after "
-                                      f"{bound_seconds:.0f}s")
+            raise DatastreamLaneError(
+                f"the stream {stream} was still {state} after {bound_seconds:.0f}s "
+                f"waiting for {', '.join(sorted(accepted))}")
         sleep(STATE_POLL_SECONDS)
 
 
@@ -274,6 +276,8 @@ def set_stream_state(
         outcome, detail = api.wait_operation(DATASTREAM, operation, bound_seconds=bound_seconds)
         if outcome == "Failed":
             raise DatastreamLaneError(f"the stream {stream} could not be set {state}: {detail}")
+        if outcome != "Succeeded":
+            raise DatastreamLaneError(f"the stream {stream}'s change to {state}: {outcome}")
         wait_stream_state(api, region, stream, (state,), bound_seconds=bound_seconds,
                           sleep=sleep, clock=clock)
     return operation
@@ -296,33 +300,57 @@ def gs_split(uri: str) -> tuple[str, str]:
 def new_objects(objects: Iterable[Mapping[str, Any]], since: datetime) -> list[dict[str, Any]]:
     """The objects created at or after `since`, oldest first."""
 
-    found = []
+    found: list[tuple[datetime, dict[str, Any]]] = []
     for item in objects:
         created = item.get("timeCreated")
         if not isinstance(created, str):
             continue
-        moment = datetime.fromisoformat(created.replace("Z", "+00:00"))
-        if moment >= since:
-            found.append(dict(item))
-    return sorted(found, key=lambda item: str(item.get("timeCreated")))
+        try:
+            moment = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if moment.tzinfo is not None and moment >= since:
+            found.append((moment, dict(item)))
+    return [item for _, item in sorted(found, key=lambda pair: pair[0])]
+
+
+def avro_objects(api: GcpClient, bucket: str, prefix: str) -> list[dict[str, Any]]:
+    """Inputs the merge can see. A GCS prefix is a string, not a directory boundary."""
+
+    folder = prefix.rstrip("/") + "/"
+    return [item for item in api.list_objects(bucket, folder)
+            if isinstance(name := item.get("name"), str) and name.startswith(folder)
+            and name.endswith(".avro") and str(item.get("size")) != "0"]
+
+
+def first_avro_object(
+    api: GcpClient, bucket: str, prefix: str, since: datetime, *, require_single: bool = False,
+) -> dict[str, Any] | None:
+    """The first eligible input. A one-row backfill must not guess between files."""
+
+    candidates = new_objects(avro_objects(api, bucket, prefix), since)
+    if require_single and len(candidates) > 1:
+        raise DatastreamLaneError(f"multiple Avro files under gs://{bucket}/{prefix} "
+                                  "could be the baseline backfill")
+    return candidates[0] if candidates else None
 
 
 def wait_for_new_object(
     api: GcpClient, bucket: str, prefix: str, since: datetime, *,
     bound_seconds: float = FILE_WAIT_BOUND_SECONDS, poll_seconds: float = FILE_POLL_SECONDS,
     sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    require_single: bool = False,
 ) -> dict[str, Any]:
-    """The first object written under `prefix` since `since` (the installer's proof of a start);
-    the bound raises."""
+    """The first Avro file written under `prefix` since `since`; the bound raises."""
 
     started = clock()
     while True:
-        fresh = new_objects(api.list_objects(bucket, prefix), since)
-        if fresh:
-            return fresh[0]
+        fresh = first_avro_object(api, bucket, prefix, since, require_single=require_single)
+        if fresh is not None:
+            return fresh
         if clock() - started >= bound_seconds:
-            raise DatastreamLaneError(f"no file landed under gs://{bucket}/{prefix} within "
-                                      f"{bound_seconds:.0f}s")
+            raise DatastreamLaneError(f"no new Avro file landed under gs://{bucket}/{prefix} "
+                                      f"within {bound_seconds:.0f}s")
         sleep(poll_seconds)
 
 
@@ -344,6 +372,7 @@ class StreamControl:
         self.stream = stream
         self._clock = clock
         self._sleep = sleep
+        self._pending_resume: dict[str, Any] | None = None
 
     def state(self) -> str | None:
         return stream_state(self._api, self.region, self.stream)
@@ -351,20 +380,59 @@ class StreamControl:
     def resume(self) -> dict[str, Any]:
         """The bell's call: ask for ``RUNNING`` and return at once; the slot replays the commit."""
 
-        return set_stream_state(self._api, self.region, self.stream, STREAM_RUNNING, wait=False)
+        if self._pending_resume is not None:
+            raise DatastreamLaneError(f"the stream {self.stream} already has a pending resume")
+        # Mark intent before the PATCH: losing its response doesn't cancel the resume.
+        self._pending_resume = {}
+        try:
+            operation = set_stream_state(self._api, self.region, self.stream, STREAM_RUNNING,
+                                         wait=False)
+        except GcpError as error:
+            if error.write_refused:
+                self._pending_resume = None
+            raise
+        self._pending_resume = operation or {}
+        return operation
 
-    def pause(self, notify: Callable[[str], None] | None = None) -> str | None:
+    def _state_for_park(self) -> str | None:
+        """PAUSED can still be the pre-bell reading, even as Spark cancellation finishes."""
+
+        pending = self._pending_resume
+        if pending is None:
+            return self.state()
+        if pending.get("name"):
+            outcome, _ = self._api.wait_operation(DATASTREAM, pending,
+                                                  bound_seconds=STATE_BOUND_SECONDS)
+            if outcome == "Failed":  # terminal, but still check what actually runs
+                self._pending_resume = None
+                return self.state()
+            if outcome != "Succeeded":
+                raise DatastreamLaneError(f"the stream {self.stream}'s resume: {outcome}")
+        # The stream read can lag the operation. With no operation handle this is
+        # our only evidence the request landed. Keep the intent if the wait fails.
+        state = wait_stream_state(self._api, self.region, self.stream,
+                                  STREAM_ACTIVE_STATES - {"STARTING"},
+                                  sleep=self._sleep, clock=self._clock)
+        self._pending_resume = None
+        return state
+
+    def pause(self, notify: Callable[[str], None] | None = None) -> str:
         """Park: a reading stream is paused and seen paused; a paused or never-started one is left
         alone. Returns the state the stream ended in."""
 
         say = notify or (lambda _message: None)
-        state = self.state()
+        state = self._state_for_park()
         if state is None:
             raise DatastreamLaneError(f"the stream {self.stream} does not exist")
-        if state in STREAM_FAILED_STATES:
-            raise DatastreamLaneError(f"the stream {self.stream} is {state}")
-        if state not in STREAM_ACTIVE_STATES:
+        if state == "STARTING":  # a pause during a start can be refused
+            state = wait_stream_state(self._api, self.region, self.stream,
+                                      (STREAM_RUNNING, STREAM_PAUSED),
+                                      sleep=self._sleep, clock=self._clock)
+        if state in (STREAM_PAUSED, STREAM_NOT_STARTED):
             return state
+        if state not in STREAM_ACTIVE_STATES:
+            raise DatastreamLaneError(f"the stream {self.stream} is {state or 'UNKNOWN'}, "
+                                      "not confirmed paused")
         say(f"Pausing the Datastream stream {self.stream}")
         set_stream_state(self._api, self.region, self.stream, STREAM_PAUSED, wait=True,
                          sleep=self._sleep, clock=self._clock)
@@ -421,15 +489,34 @@ class Round6DatastreamLane:
 
         return say
 
+    async def _park_both(self, notify: Notify) -> None:
+        """Neither a failed cancellation nor its wait can keep the stream reading."""
+
+        say = self._threaded_notify(notify)
+        batches, state = await asyncio.gather(
+            asyncio.to_thread(self._job.park, say),
+            asyncio.to_thread(self._stream.pause, say),
+            return_exceptions=True,
+        )
+        if isinstance(batches, BaseException):
+            if isinstance(state, BaseException):
+                raise Round6RaceError(f"Spark park failed: {batches}; Datastream pause failed: "
+                                      f"{state}") from batches
+            raise batches
+        if isinstance(state, BaseException):
+            raise state
+        if state == STREAM_NOT_STARTED:
+            raise Round6RaceError(
+                "Round 6's Datastream stream has never started. Check its installation and "
+                f"resume incomplete setup with '{GCP_RESUME_COMMAND}' in the original checkout."
+            )
+        if state != STREAM_PAUSED:
+            raise Round6RaceError("Round 6's Datastream stream is not confirmed paused")
+
     async def confirm_parked(self, notify: Notify) -> None:
         """Park (Prepare): no batch in flight, the stream paused and healthy."""
 
-        say = self._threaded_notify(notify)
-        await asyncio.to_thread(lambda: self._job.park(say))
-        state = await asyncio.to_thread(lambda: self._stream.pause(say))
-        if state == STREAM_NOT_STARTED:
-            raise Round6RaceError("Round 6's Datastream stream has never started, so it has no "
-                                  "replication slot to resume from; run 'antidemo gcp-setup' again")
+        await self._park_both(notify)
 
     async def read_source(self, order_id: str) -> LiveOrder | None:
         return await self._orders.read(order_id)
@@ -477,9 +564,7 @@ class Round6DatastreamLane:
         return f"The Spark batch ended {run.state.capitalize()}"
 
     async def park(self, notify: Notify) -> None:
-        say = self._threaded_notify(notify)
-        await asyncio.to_thread(lambda: self._job.park(say))
-        await asyncio.to_thread(lambda: self._stream.pause(say))
+        await self._park_both(notify)
 
     async def delete(self, order: LiveOrder) -> None:
         await self._orders.delete(order)
@@ -528,8 +613,10 @@ __all__ = [
     "DatastreamLaneError",
     "Round6DatastreamLane",
     "StreamControl",
+    "avro_objects",
     "certificate_verifies",
     "destination_profile_body",
+    "first_avro_object",
     "gs_split",
     "new_objects",
     "server_certificate",

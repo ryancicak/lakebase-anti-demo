@@ -494,8 +494,17 @@ function stackRoundSession(
     detail: '',
   },
 ): DemoSession {
+  const base = roundOneSession(lakebaseMs, competitorMs, status)
+  if (roundId === 'analyze_live_orders_without_slowing_checkout') {
+    for (const lane of Object.values(base.lanes)) {
+      lane.evidence = {
+        order_id: 'order-42', total_display: '$84.50', proof_nonce: 'r6-bout-card',
+        checkout_guardrail_order_id: 'order-43', checkout_guardrail_commit_ms: 10, checkout_guardrail_read_ms: 4,
+      }
+    }
+  }
   return {
-    ...roundOneSession(lakebaseMs, competitorMs, status),
+    ...base,
     round: FALLBACK_CATALOG.rounds.find((round) => round.id === roundId)!,
     // One bell starts both integrations, so neither round records a gap between starts.
     fairness: { same_client: true, same_transaction: true, same_nonce: true, launch_skew_ms: null },

@@ -114,7 +114,8 @@ describe('merging the record with what is running now', () => {
     const [roundOne] = summariseRounds([flattering, latest])
 
     expect(roundOne.lakebaseMs).toBe(8000)
-    expect(roundOne.status).toBe('lakebase_finished')
+    expect(roundOne.status).toBe('no_result')
+    expect(roundOne.opponentIsLowerBound).toBe(true)
     // The buried bout's margin must not leak through onto the newer run.
     expect(roundOne.marginMs).toBeNull()
     expect(roundOne.boutsOnRecord).toBe(2)
@@ -191,13 +192,28 @@ describe('merging the record with what is running now', () => {
     expect(results[1].status).toBe('abandoned')
   })
 
+  it('acknowledges earlier measured runs without displaying their win after an untimed towel', async () => {
+    const prior = receipt({ round_id: 'recover_deleted_order' })
+    const untimed = { state: 'incomplete' as const, ms: null, lower_bound: false, reason: null }
+    stubReceipts([prior, {
+      ...prior, receipt: 'NEW', outcome: 'stopped_short', sealing_event: 'towel_finished',
+      has_measurements: false, lakebase: untimed, opponent_lane: untimed,
+      sealed_at: '2026-08-21T02:00:00Z', margin_ms: null,
+    }])
+    render(<Summary onBack={() => {}} />)
+    const row = (await screen.findByText(/1 earlier measured run/)).closest('li')!
+    expect(row).toHaveTextContent('NO RESULT DECLARED')
+    expect(row).not.toHaveTextContent(/LAKEBASE|2\.40s|14\.57s/)
+  })
+
   it('reads an unfinished opponent lane as a floor, not a finish time', () => {
     const bounded = receipt({
       round_id: 'recover_deleted_order',
       round_title: 'RECOVER A DELETED ORDER',
       outcome: 'stopped_short',
+      sealing_event: 'towel_finished',
       lakebase: { ms: 19635.3, state: 'verified', lower_bound: false, reason: null },
-      opponent_lane: { ms: 123104.0, state: 'failed', lower_bound: true, reason: null },
+      opponent_lane: { ms: 123104.0, state: 'incomplete', lower_bound: true, reason: null },
       margin_ms: null,
     })
 
@@ -207,6 +223,78 @@ describe('merging the record with what is running now', () => {
     expect(roundThree.opponentIsLowerBound).toBe(true)
     // A margin was never measured, so none may be shown.
     expect(roundThree.marginMs).toBeNull()
+  })
+
+  it.each([
+    ['declared', 'run_finished', 'verified', '1m 30s'],
+    ['declared', 'run_finished', 'failed', '>1m 30s'],
+    ['stopped_short', 'towel_finished', 'incomplete', '>1m 30s'],
+  ] as const)('pairs the opponent win with its own clock when Lakebase is %s / %s / %s', async (
+    outcome, sealing_event, state, expected,
+  ) => {
+    stubReceipts([receipt({
+      round_id: 'recover_deleted_order', opponent: 'AlloyDB', opponent_id: 'alloydb_postgres',
+      outcome, sealing_event, margin_ms: state === 'verified' ? 77_700 : null,
+      lakebase: { ms: 90_000, state, lower_bound: state !== 'verified', reason: null },
+      opponent_lane: { ms: 12_300, state: 'verified', lower_bound: false, reason: null },
+    })])
+    render(<Summary onBack={() => {}} />)
+    const row = (await screen.findByText('ALLOYDB')).closest('li')!
+    expect(row.querySelector('.summary-time')).toHaveTextContent('12.30s')
+    expect(row.querySelector('.summary-against')).toHaveTextContent(`vs ${expected} Lakebase`)
+  })
+})
+
+describe('Round 5 gate and hold', () => {
+  it.each([
+    ['incomplete', 'cleanup_update', 'hold interrupted'],
+    ['failed', 'run_finished', 'hold not confirmed'],
+  ] as const)('shows the observed gate separately from an %s hold', async (state, sealing_event, hold) => {
+    const stopped = receipt({
+      round_id: 'survive_connection_spike', metric: 'bell_to_10000_observed_ms',
+      opponent: 'AlloyDB', opponent_id: 'alloydb_postgres',
+      outcome: 'stopped_short', sealing_event, margin_ms: null,
+      lakebase: { ms: 14_150, state, lower_bound: false, reason: null },
+      opponent_lane: { ms: 23_890, state: 'incomplete', lower_bound: true, reached_10000: false, reason: null },
+    })
+    const result = summariseRounds([stopped])[4]
+    expect(result).toMatchObject({ status: 'no_result', marginMs: null })
+    expect(finaleLaneBars(result)).toEqual({
+      lakebase: { share: null, label: '14.15s' },
+      opponent: { share: null, label: '>23.89s', lowerBound: true },
+    })
+    const note = `10,000 clients · Lakebase: reached, ${hold} · AlloyDB: not reached`
+    expect(verdictFor(result, 'read')).toMatchObject({ winner: null, figure: null, laneNote: note })
+    stubReceipts([stopped])
+    render(<Summary onBack={() => {}} />)
+    const row = (await screen.findByText(note)).closest('li')!
+    expect(row).toHaveTextContent('NO RESULT DECLARED')
+    expect(row).not.toHaveTextContent(/>14\.15s|hold passed/)
+
+    const siblingFinished = summariseRounds([{
+      ...stopped, opponent_lane: { ...stopped.opponent_lane, state: 'verified', lower_bound: false, reached_10000: true },
+    }])[4]
+    expect(siblingFinished).toMatchObject({ status: 'no_result', marginMs: null })
+    expect(verdictFor(siblingFinished, 'read').laneNote).toContain(`Lakebase: reached, ${hold} · AlloyDB: hold passed`)
+  })
+
+  it('does not deny either gate when a legacy V4 record lacks the runtime evidence', async () => {
+    const legacy = receipt({
+      round_id: 'survive_connection_spike', metric: 'bell_to_10000_observed_ms',
+      opponent: 'AlloyDB', opponent_id: 'alloydb_postgres',
+      outcome: 'stopped_short', sealing_event: 'cleanup_update', margin_ms: null,
+      lakebase: { ms: 14_150, state: 'incomplete', lower_bound: true, reason: null },
+      opponent_lane: { ms: null, state: 'failed', lower_bound: false, reason: null },
+    })
+    const note = '10,000 clients · Lakebase: gate unknown · AlloyDB: gate unknown'
+    expect(verdictFor(summariseRounds([legacy])[4], 'read')).toMatchObject({
+      winner: null, figure: null, laneNote: note,
+    })
+    stubReceipts([legacy])
+    render(<Summary onBack={() => {}} />)
+    const row = (await screen.findByText(note)).closest('li')!
+    expect(row).toHaveTextContent('NO RESULT DECLARED')
+    expect(row).not.toHaveTextContent(/not reached|hold passed|hold interrupted/i)
   })
 })
 

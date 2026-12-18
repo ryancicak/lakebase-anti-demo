@@ -26,7 +26,7 @@ import threading
 import time
 from collections.abc import Awaitable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -34,6 +34,7 @@ import pytest
 from test_gcp_safe_change import (
     CONFIG,
     NOW,
+    OWN_LABELS,
     PLAN,
     PROJECT,
     SCOPE,
@@ -41,6 +42,7 @@ from test_gcp_safe_change import (
     Reports,
     _sleep,
     cluster,
+    instance,
 )
 from test_recovery import FakeRecoveryAdapter
 from test_safe_change import FakeAdapter
@@ -224,6 +226,49 @@ def bout(round_number: int, **bounds: float) -> Bout:
     return Bout(round_number, api, engine, plan)
 
 
+@pytest.mark.parametrize("round_number", [2, 3])
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("label", [
+    "owner", "safe-change-source-id", "anti-demo-round", "anti-demo-purpose", "anti-demo-contract",
+])
+async def test_missing_source_never_authorizes_a_foreign_copy_or_child(round_number, child, label):
+    current = bout(round_number)
+    api = current.api
+    api.clusters.pop(current.plan.source_id)
+    labels = dict(OWN_LABELS)
+    if round_number == 3:
+        labels["anti-demo-contract"] = "recovery-v1"
+    live = api.clusters[api.copy] = cluster(api.copy, labels=labels)
+    primary = api.instances[(api.copy, f"{api.copy}-primary")] = instance(api.copy, labels=labels)
+    (primary if child else live)["labels"][label] = "different"
+
+    refusal = SafeChangeResetError if round_number == 2 else RecoveryResetError
+    with pytest.raises(refusal) as pending:
+        await current.cleanup()
+    assert not pending.value.result.lanes["competitor"].ok
+    lane = current.engine.competitors[ALLOYDB]
+    if round_number == 3:
+        assert f"get-cluster:{current.plan.source_id}" in api.calls
+        await lane.abandon_recovery(current.plan)
+    else:
+        await lane.abandon_isolated(current.plan)
+    assert not api.delete_force and api.copy in api.clusters
+
+
+@pytest.mark.parametrize("has_primary", [False, True])
+async def test_recovery_reset_can_clear_a_verified_copy_after_the_source_is_gone(has_primary):
+    current = bout(3)
+    api = current.api
+    api.clusters.pop(current.plan.source_id)
+    labels = {**OWN_LABELS, "anti-demo-contract": "recovery-v1"}
+    api.clusters[api.copy] = cluster(api.copy, labels=labels)
+    if has_primary:
+        api.instances[(api.copy, f"{api.copy}-primary")] = instance(api.copy, labels=labels)
+    result = await current.cleanup()
+    assert result.lanes["competitor"].ok and not result.lanes["competitor"].already_absent
+    assert api.copy not in api.clusters and api.delete_force == [has_primary]
+
+
 async def stop_lane_mid_request(current: Bout, stop: str) -> None:
     """Run the lane from the bell and stop it while its restore request is on its way: by the
     towel's cancellation, or by the lane's own bound."""
@@ -264,7 +309,7 @@ async def test_a_copy_google_accepts_after_the_lane_stopped_is_deleted_before_cl
     assert lane.ok
     # Not "already absent": cleanup found the copy Google accepted, and deleted it.
     assert not lane.already_absent
-    assert api.delete_force == [True]
+    assert api.delete_force == [False]  # The interrupted restore never created a primary.
     assert api.copy not in api.clusters
 
 
@@ -293,7 +338,7 @@ async def test_cleanup_calls_nothing_clean_while_the_request_has_not_answered(
 
     lane = result.lanes["competitor"]
     assert lane.ok and not lane.already_absent
-    assert api.delete_force == [True]
+    assert api.delete_force == [False]
     assert api.copy not in api.clusters
 
 
@@ -354,3 +399,94 @@ async def test_a_request_whose_thread_had_not_begun_is_never_sent_and_never_wait
         api.answer.set()
     assert inspected is None
     assert not api.sent.is_set() and api.restore_points == []
+
+
+@pytest.mark.parametrize("round_number", [2, 3])
+@pytest.mark.parametrize("pause", ["inspection", "delete", "absent"])
+async def test_reset_drains_the_whole_shielded_abandon_after_its_wait_expires(
+    round_number, pause, monkeypatch,
+):
+    current = bout(round_number, cancel_teardown_timeout_seconds=0.01)
+    lane = current.engine.competitors[ALLOYDB]
+    api = current.api
+    api.clusters[api.copy] = cluster(api.copy, labels=lane._labels(current.plan))
+    read, delete = api.get_cluster, api.delete_cluster
+    entered, finish = threading.Event(), threading.Event()
+
+    def hold(phase):
+        if pause == phase and not entered.is_set():
+            entered.set()
+            assert finish.wait(5)
+
+    def get_cluster(region, name):
+        result = read(region, name)
+        hold("inspection")
+        return result
+
+    def delete_cluster(region, name, **options):
+        operation = delete(region, name, **options)
+        hold("delete")
+        api.clusters.pop(name, None)
+        hold("absent")  # A GET would already see a 404, but the worker hasn't answered.
+        return operation
+
+    monkeypatch.setattr(api, "get_cluster", get_cluster)
+    monkeypatch.setattr(api, "delete_cluster", delete_cluster)
+    try:
+        await current.engine._abandon_lane(current.plan, lane)
+        assert await asyncio.to_thread(entered.wait, 2)
+        # A second teardown must not replace the first pending attempt or send another DELETE.
+        await current.engine._abandon_lane(current.plan, lane)
+        waiting = asyncio.create_task(lane.settle_pending_mutations())
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        # A cancelled waiter and a bounded reset must both leave the original attempt intact.
+        lane.config = replace(CONFIG, request_settle_seconds=0)
+        refusal = SafeChangeControlPlaneError if round_number == 2 else RecoveryResetError
+        with pytest.raises(refusal):
+            await current.engine.reset(ALLOYDB)
+        assert api.calls.count(f"get-cluster:{api.copy}") == 1
+    finally:
+        lane.config = CONFIG
+        finish.set()
+    result = await asyncio.wait_for(current.cleanup(), 2)
+    assert result.lanes["competitor"].already_absent and api.delete_force == [False]
+
+
+@pytest.mark.parametrize("abandon", [False, True])
+async def test_a_cancelled_delete_worker_must_settle_before_reusing_the_copy(abandon) -> None:
+    api = FakeAlloyDb()
+    api.clusters[PLAN.artifact_id] = cluster(PLAN.artifact_id, labels=OWN_LABELS)
+    lane = AlloyDbSafeChangeAdapter(
+        CONFIG, api=api, password=lambda: "", connector=source_connector, sleep=_sleep,  # type: ignore[arg-type]
+    )
+    entered, finish = threading.Event(), threading.Event()
+
+    def held_delete(region, name, *, force, etag):
+        assert not force and etag is None
+        entered.set()
+        assert finish.wait(5)
+        api.clusters.pop(name)
+        return None
+
+    api.delete_cluster = held_delete  # type: ignore[method-assign]
+    artifact = await lane.inspect_artifact(PLAN)
+    assert artifact is not None
+    deleting = asyncio.create_task(lane.abandon_isolated(PLAN) if abandon else
+                                   lane.delete_isolated(PLAN, artifact, Reports()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+        settling = asyncio.create_task(lane.settle_pending_mutations())
+        await asyncio.sleep(0)
+        assert not settling.done() and PLAN.artifact_id in api.clusters
+    finally:
+        finish.set()
+    await asyncio.wait_for(settling, 2)
+    assert await lane.inspect_artifact(PLAN) is None

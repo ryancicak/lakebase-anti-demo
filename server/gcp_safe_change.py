@@ -20,11 +20,9 @@ AlloyDB's real workflow, so both are on AlloyDB's clock:
 * **One operation per instance at a time** (FINDINGS 25, 26): a write refused with ``ABORTED``
   "unable to queue the operation" ran nothing and is sent again within a bound.
 
-**Ownership rests on the copy's name and its labels.** The copy sits in the installation's project
-and region under the run's deterministic name (`adsc-<run>-alloydb`), and its labels, which the
-restore request writes and AlloyDB keeps, name this run, this provider and this manager. A label
-that merely is missing proves nothing either way (a copy from an older build of this adapter); one
-that names another run, provider or manager is a refusal.
+**A name locates a copy, it does not prove ownership.** The cluster and its only possible child,
+the primary, must carry the adapter's identity labels. A force delete removes every instance, so
+each attempt checks the entire list and the identities selected before the delete.
 
 **A stopped lane's restore request is waited for.** Cancelling the lane (a towel, or its bound)
 cannot stop a request already in its thread, and Google may accept it after cleanup's first read of
@@ -55,12 +53,15 @@ from typing import Any, Literal
 import psycopg
 
 from .gcp_api import ALLOYDB, WRITE_TIMEOUT_SECONDS, GcpClient, GcpError
-from .gcp_manifest import MANAGED_BY, GcpManifest, label_value, lease_label_value
+from .gcp_manifest import GcpManifest, label_value, lease_label_value
 from .safe_change import (
     ArtifactInspection,
     SafeChangePlan,
     SafeChangeProvider,
     SafeChangeSqlConnection,
+    artifact_in_transition,
+    deterministic_artifact_id,
+    ownership_refusal,
 )
 from .safe_change_live import (
     _SAFE_CHANGE_MANAGER,
@@ -81,6 +82,7 @@ from .safe_change_live import (
 )
 
 _LABEL = "AlloyDB for PostgreSQL"
+COPY_CONTRACT_LABEL = "anti-demo-contract"
 #: The newest point Round 2 asks for first: now minus this. A point five seconds old was accepted
 #: on a cluster whose automated backup had run six minutes earlier (FINDINGS 25).
 NEWEST_POINT_LAG_SECONDS = 5.0
@@ -218,6 +220,7 @@ class AlloyDbSafeChangeAdapter:
 
     provider = SafeChangeProvider.ALLOYDB_POSTGRES
     name = _LABEL
+    round_key = "r2"
     #: Labels a subclass adds to every copy it makes, and requires on every copy it calls its own
     #: (Round 3 adds its contract label, as the AWS and Azure recovery adapters do).
     extra_labels: Mapping[str, str] = {}
@@ -247,9 +250,11 @@ class AlloyDbSafeChangeAdapter:
         #: read at preflight.
         self._source_network: Mapping[str, Any] | None = None
         self._source_primary: Mapping[str, Any] | None = None
-        #: Restore requests a stopped lane left on their way, each still in its thread, until
-        #: Google answers them (`_send_restore`).
+        # Restore submissions are waited out inside the reset lane's own
+        # timeout. Other writes must also drain before a startup lease is released.
         self._restores_in_flight: set[asyncio.Future[Any]] = set()
+        self._writes_in_flight: set[asyncio.Future[Any]] = set()
+        self._abandon_task: asyncio.Task[None] | None = None
 
     # Calls ----------------------------------------------------------------------------------------
 
@@ -283,7 +288,7 @@ class AlloyDbSafeChangeAdapter:
         started = self._clock()
         while True:
             try:
-                return await asyncio.to_thread(function, *args, **kwargs)
+                return await self._submit(self._writes_in_flight, function, *args, **kwargs)
             except GcpError as exc:
                 queued = exc.code == "ABORTED" or _QUEUE_REFUSED.search(str(exc)) is not None
                 if not queued or self._clock() - started >= bound_seconds:
@@ -294,10 +299,13 @@ class AlloyDbSafeChangeAdapter:
 
     def _assert_plan(self, plan: SafeChangePlan) -> None:
         scope = plan.scope
-        if plan.provider != self.provider or plan.source_id != self.source_id:
+        if (plan.provider != self.provider or plan.source_id != self.source_id
+                or plan.artifact_id != self.copy_id(scope.run_id)
+                or plan.artifact_id == self.source_id):
             raise SafeChangeLiveConfigurationError(f"{_LABEL} plan is for another lane")
         if (scope.cloud != "gcp" or scope.gcp_project_id != self.config.project_id
-                or scope.gcp_region != self.config.region):
+                or scope.gcp_region != self.config.region
+                or getattr(self._api, "project", None) != self.config.project_id):
             raise SafeChangeLiveConfigurationError(
                 f"{_LABEL} plan scope does not match the installation's project and region")
 
@@ -371,37 +379,88 @@ class AlloyDbSafeChangeAdapter:
         if self.config.lease_date_label:
             labels[self.config.lease_date_label] = plan.scope.expires_at[:10]
         expiry = datetime.fromisoformat(plan.scope.expires_at.replace("Z", "+00:00"))
-        labels.update({
-            _TAG_RUN_ID: label_value(plan.scope.run_id),
-            _TAG_OWNER: label_value(plan.scope.owner),
-            _TAG_EXPIRY: lease_label_value(expiry),
-            _TAG_SOURCE: label_value(plan.source_id),
-            _TAG_PROVIDER: plan.provider.value,
-            _TAG_MANAGED_BY: _SAFE_CHANGE_MANAGER,
-            **{name: label_value(value) for name, value in self.extra_labels.items()},
-        })
+        labels[_TAG_EXPIRY] = lease_label_value(expiry)
+        labels.update(self._identity_labels(plan.scope.run_id, plan.scope.owner, plan.source_id))
         return labels
 
-    def _labels_contradict(self, plan: SafeChangePlan, labels: Mapping[str, str]) -> bool:
-        """Whether a copy's labels say it belongs to someone else.
+    @classmethod
+    def copy_id(cls, run_id: str) -> str:
+        return deterministic_artifact_id(run_id, cls.provider)
 
-        Ownership rests on the copy's deterministic name (it carries the run ID) in the
-        installation's project and region; a label that is merely missing proves nothing either
-        way, and one naming a different run, provider or manager is a refusal. Terraform's own
-        ``managed-by`` is the installation's, and allowed.
-        """
+    @classmethod
+    def _identity_labels(cls, run_id: str, owner: str, source: str) -> dict[str, str]:
+        """The labels written on both resources. Lease and policy values can change."""
 
-        run = labels.get(_TAG_RUN_ID)
-        provider = labels.get(_TAG_PROVIDER)
-        manager = labels.get(_TAG_MANAGED_BY)
-        if run and run != label_value(plan.scope.run_id):
-            return True
-        if provider and provider != plan.provider.value:
-            return True
-        if manager and manager not in (_SAFE_CHANGE_MANAGER, MANAGED_BY, "terraform"):
-            return True
-        return any(labels.get(key) not in (None, label_value(value))
-                   for key, value in self.extra_labels.items())
+        return {
+            _TAG_RUN_ID: label_value(run_id),
+            _TAG_OWNER: label_value(owner),
+            _TAG_SOURCE: label_value(source),
+            _TAG_PROVIDER: cls.provider.value,
+            _TAG_MANAGED_BY: _SAFE_CHANGE_MANAGER,
+            **{name: label_value(value) for name, value in cls.extra_labels.items()},
+        }
+
+    @classmethod
+    def verify_copy(
+        cls, api: GcpClient, cluster: Mapping[str, Any], *, project: str, region: str,
+        run_id: str, owner: str, source: str, primary_name: str,
+        sealed_labels: Mapping[str, str] | None = None,
+    ) -> tuple[bool, Mapping[str, Any] | None]:
+        """Shared by the live lanes and uninstall. A failed census is never an empty one."""
+
+        copy = cls.copy_id(run_id)
+        path = f"projects/{project}/locations/{region}/clusters/{copy}"
+        expected = cls._identity_labels(run_id, owner, source)
+        # Older installations could use the contract key for a policy value or lease date.
+        # Round 2 wrote that exact value; Round 3 always overwrote it with its own contract.
+        if cls.round_key == "r2" and sealed_labels and COPY_CONTRACT_LABEL in sealed_labels:
+            expected[COPY_CONTRACT_LABEL] = sealed_labels[COPY_CONTRACT_LABEL]
+
+        def owned(resource: Any, target: str) -> bool:
+            if (not isinstance(resource, Mapping)
+                    or {"error", "errors", "code", "status"}.intersection(resource)):
+                return False
+            name = resource.get("name")
+            if isinstance(name, str) and (alias := re.match(r"projects/([0-9]+)/", name)):
+                if alias[1] != api.project_number():
+                    return False
+                name = f"projects/{project}/{name[alias.end():]}"
+            labels = resource.get("labels")
+            # The copy ID and Round 3's contract distinguish rounds. Copies need not
+            # have Terraform's round label, but it must agree if present.
+            return (name == target and isinstance(labels, Mapping)
+                    and isinstance(resource.get("uid"), str) and bool(resource["uid"].strip())
+                    and ("etag" not in resource
+                         or isinstance(resource["etag"], str) and bool(resource["etag"].strip()))
+                    and all(labels.get(key) == value for key, value in expected.items())
+                    and labels.get("anti-demo-round", cls.round_key) == cls.round_key
+                    and "anti-demo-purpose" not in labels
+                    and (COPY_CONTRACT_LABEL in expected or COPY_CONTRACT_LABEL not in labels))
+
+        if (api.project != project or copy == source or not owned(cluster, path)
+                or cluster.get("clusterType", "PRIMARY") != "PRIMARY"):
+            return False, None
+        if str(cluster.get("state") or "").upper() in _BEING_DELETED:
+            return True, None  # Only wait for absence; never send another delete.
+        response = api.request("GET", f"{ALLOYDB}/{path}/instances")
+        if response.status != 200:
+            raise GcpError("AlloyDB instances could not be listed", status=response.status)
+        body = response.body
+        # Google omits empty repeated fields. One complete page must account for 0 or 1 child.
+        if (not isinstance(body, dict)
+                or body.keys() - {"instances", "nextPageToken", "unreachable"}
+                or body.get("nextPageToken", "") != "" or body.get("unreachable", []) != []):
+            return False, None
+        rows = body.get("instances", [])
+        if not isinstance(rows, list) or len(rows) > 1:
+            return False, None
+        if not rows:
+            return True, None
+        primary = rows[0]
+        if (not owned(primary, f"{path}/instances/{primary_name}")
+                or primary.get("instanceType") != "PRIMARY"):
+            return False, None
+        return True, primary
 
     @staticmethod
     def primary_name(cluster: str) -> str:
@@ -412,27 +471,28 @@ class AlloyDbSafeChangeAdapter:
     async def inspect_artifact(self, plan: SafeChangePlan) -> ArtifactInspection | None:
         self._assert_plan(plan)
         # The copy reads absent only once no restore request into it is still on its way.
-        await self._settle_restores()
+        await self._settle(self._restores_in_flight, "restore")
+        await self.settle_pending_mutations()
         return await self._read_copy(plan)
 
-    async def _settle_restores(self) -> None:
-        """Wait for the restore requests stopped lanes left on their way, within
-        `request_settle_seconds`.
+    async def settle_pending_mutations(self) -> None:
+        """Drain a cancelled instance create or cluster delete before reusing the copy name."""
 
-        Once a request has answered, a copy Google accepted stands under the copy's name, where the
-        read that follows finds it and cleanup deletes it. A request still unanswered at the bound
-        has an outcome nobody knows yet, so the copy's absence is unproven: cleanup is refused and
-        stays pending, and its next attempt waits again.
-        """
+        if self._abandon_task is not None:
+            await self._settle({self._abandon_task}, "abandon")
+        await self._settle(self._writes_in_flight, "mutation")
 
-        in_flight = [request for request in self._restores_in_flight if not request.done()]
+    async def _settle(self, pending: set[asyncio.Future[Any]], kind: str) -> None:
+        """A submission with no answer may still land. Never cancel it to prove absence."""
+
+        in_flight = [request for request in pending if not request.done()]
         if not in_flight:
             return
         _answered, unanswered = await asyncio.wait(
             in_flight, timeout=self.config.request_settle_seconds)
         if unanswered:
             raise SafeChangeControlPlaneError(
-                f"{_LABEL} restore request sent before the lane stopped has not answered within "
+                f"{_LABEL} {kind} request sent before the lane stopped has not answered within "
                 f"{self.config.request_settle_seconds:.0f} s; cleanup cannot report the copy gone")
 
     async def _read_copy(self, plan: SafeChangePlan) -> ArtifactInspection | None:
@@ -441,18 +501,21 @@ class AlloyDbSafeChangeAdapter:
         cluster = await self._call(self._api.get_cluster, self.config.region, plan.artifact_id)
         if cluster is None:
             return None
-        project, region, cluster_id = _cluster_name(cluster)
+        if not isinstance(cluster, Mapping):
+            raise SafeChangeControlPlaneError(f"{_LABEL} returned an invalid cluster")
+        owned, primary = await self._call(
+            self.verify_copy, self._api, cluster, project=self.config.project_id,
+            region=self.config.region, run_id=plan.scope.run_id, owner=plan.scope.owner,
+            source=plan.source_id, primary_name=self.primary_name(plan.artifact_id),
+            sealed_labels=self._labels(plan))
+        project, region, cluster_id = (
+            (self.config.project_id, self.config.region, plan.artifact_id)
+            if owned else _cluster_name(cluster))
         labels = _labels_of(cluster)
-        owned = ((project, region, cluster_id)
-                 == (self.config.project_id, self.config.region, plan.artifact_id)
-                 and not self._labels_contradict(plan, labels))
         cluster_state = str(cluster.get("state") or "").upper()
-        primary = None
-        if cluster_state not in _BEING_DELETED:
-            primary = await self._call(self._api.get_instance, self.config.region,
-                                       plan.artifact_id, self.primary_name(plan.artifact_id))
         if primary is not None:
-            state = str(primary.get("state") or "").upper()
+            state = (str(primary.get("state") or "").upper() if cluster_state in _SERVING_STATES
+                     else cluster_state)
             endpoint = str(primary.get("publicIpAddress") or "")
             machine = primary.get("machineConfig") or {}
             sku = (f"{int(machine.get('cpuCount') or 0)} vCPU "
@@ -460,7 +523,7 @@ class AlloyDbSafeChangeAdapter:
         else:
             # A restored cluster serves nothing until its primary exists: AlloyDB's own word for
             # a cluster with no instance is READY, which would read as servable here.
-            state = cluster_state if cluster_state not in _SERVING_STATES else "NO_PRIMARY"
+            state = "NO_PRIMARY" if owned and cluster_state in _SERVING_STATES else cluster_state
             endpoint, sku = "", ""
         return ArtifactInspection(
             artifact_id=cluster_id,
@@ -477,6 +540,9 @@ class AlloyDbSafeChangeAdapter:
                 "restore_type": "pitr",
                 "sku": sku.strip(),
                 "instance": self.primary_name(plan.artifact_id) if primary is not None else "",
+                "cluster_uid": cluster.get("uid"),
+                "instance_uid": primary["uid"] if primary is not None else None,
+                "etag": cluster.get("etag"),
             },
         )
 
@@ -546,7 +612,10 @@ class AlloyDbSafeChangeAdapter:
         while True:
             asked = point if point is not None else self._now() - timedelta(seconds=lag)
             try:
-                operation = await self._send_restore(plan, asked, cluster_body)
+                operation = await self._submit(
+                    self._restores_in_flight, self._api.restore_cluster,
+                    self.config.region, plan.artifact_id, source_cluster=self.config.source_cluster,
+                    point_in_time=asked, cluster_body=cluster_body)
             except GcpError as exc:
                 # A point AlloyDB refuses before it starts the operation comes back here with the
                 # same codes as one it refuses inside it.
@@ -611,16 +680,9 @@ class AlloyDbSafeChangeAdapter:
                 f"{_LABEL} restore is not a ready copy (state {artifact.state or 'unknown'})")
         return artifact
 
-    async def _send_restore(self, plan: SafeChangePlan, asked: datetime,
-                            cluster_body: Mapping[str, Any]) -> Any:
-        """One restore request, sent from a worker thread by the same `asyncio.to_thread` await.
-
-        Cancelling the lane (a towel, or its bound) cannot stop a request whose thread has begun,
-        and Google may accept it after cleanup's first read of the copy's name. So a request the
-        lane stops waiting for is kept in `_restores_in_flight` until it answers, and cleanup reads
-        the copy only after that (`_settle_restores`). A request whose thread had not begun is
-        never sent.
-        """
+    async def _submit(self, pending: set[asyncio.Future[Any]], function: Callable[..., Any],
+                      *args: Any, **kwargs: Any) -> Any:
+        """Cancel an unsent write or keep its worker tracked until Google answers."""
 
         sent: concurrent.futures.Future[Any] = concurrent.futures.Future()
 
@@ -628,29 +690,26 @@ class AlloyDbSafeChangeAdapter:
             if not sent.set_running_or_notify_cancel():
                 return None  # the lane stopped before this thread began: nothing is sent
             try:
-                operation = self._api.restore_cluster(
-                    self.config.region, plan.artifact_id,
-                    source_cluster=self.config.source_cluster, point_in_time=asked,
-                    cluster_body=cluster_body)
+                operation = function(*args, **kwargs)
             except BaseException as exc:
                 sent.set_exception(exc)
                 raise
             sent.set_result(operation)
             return operation
 
+        def answered(future: asyncio.Future[Any]) -> None:
+            pending.discard(future)
+            if not future.cancelled():
+                future.exception()  # the stopped lane cannot read the refusal
+
         try:
             return await asyncio.to_thread(send)
         except asyncio.CancelledError:
             if not sent.cancel():
                 in_flight = asyncio.wrap_future(sent)
-                self._restores_in_flight.add(in_flight)
-                in_flight.add_done_callback(self._restore_answered)
+                pending.add(in_flight)
+                in_flight.add_done_callback(answered)
             raise
-
-    def _restore_answered(self, in_flight: asyncio.Future[Any]) -> None:
-        self._restores_in_flight.discard(in_flight)
-        if not in_flight.cancelled():
-            in_flight.exception()  # read here: the stopped lane is not there to read a refusal
 
     # Connections ----------------------------------------------------------------------------------
 
@@ -697,36 +756,72 @@ class AlloyDbSafeChangeAdapter:
         self, plan: SafeChangePlan, artifact: ArtifactInspection
     ) -> SafeChangeSqlConnection:
         current = await self.inspect_artifact(plan)
-        if current is None or not current.owner or current.artifact_id != artifact.artifact_id:
+        if (current is None or not self._same_copy(artifact, current)
+                or current.state not in _SERVING_STATES
+                or current.metadata["instance_uid"] != artifact.metadata.get("instance_uid")):
             raise SafeChangeLiveConfigurationError(f"{_LABEL} copy is no longer the owned one")
         return await self._connect(str(current.metadata.get("endpoint") or ""))
 
     # Deletion -------------------------------------------------------------------------------------
 
+    @staticmethod
+    def _same_copy(selected: ArtifactInspection, current: ArtifactInspection) -> bool:
+        """The fresh proof must also identify the copy the caller originally inspected."""
+
+        return (bool(current.owner) and selected.artifact_id == current.artifact_id
+                and selected.provider == current.provider
+                and selected.source_id == current.source_id
+                and selected.owner == current.owner and selected.run_id == current.run_id
+                and selected.gcp_project_id == current.gcp_project_id
+                and selected.gcp_region == current.gcp_region
+                and (not selected.metadata.get("instance")
+                     or bool(selected.metadata.get("instance_uid")))
+                and selected.metadata.get("cluster_uid") == current.metadata["cluster_uid"])
+
+    async def _submit_delete(self, plan: SafeChangePlan, current: ArtifactInspection) -> Any:
+        self._assert_plan(plan)
+        return await self._submit(
+            self._writes_in_flight, self._api.delete_cluster, self.config.region,
+            plan.artifact_id, force=current.metadata["instance_uid"] is not None,
+            etag=current.metadata["etag"])
+
     async def delete_isolated(
         self, plan: SafeChangePlan, artifact: ArtifactInspection, report
     ) -> None:
-        current = await self.inspect_artifact(plan)
-        if current is None:
-            return
-        if not current.owner or current.run_id != plan.scope.run_id:
-            raise SafeChangeLiveConfigurationError(
-                f"{_LABEL} refused to delete a copy this installation does not own")
         deadline = self._clock() + self.config.delete_bound_seconds
-        if current.state in _BEING_DELETED:
-            # Already on its way out (a towel's abandon, or a crashed bout's): a second delete would
-            # be refused for the operation already running, so the copy is waited out.
-            await report(f"The {_LABEL} copy is already being deleted; waiting for it to go",
-                         "AlloyDB.Clusters.Get")
-            await self._wait_gone(plan, deadline)
-            return
-        await report(f"Deleting the owned {_LABEL} copy, its primary with it",
-                     "AlloyDB.Clusters.Delete")
-        operation = await self._write_when_queued(
-            self._api.delete_cluster, self.config.region, plan.artifact_id, force=True,
-            bound_seconds=self.config.delete_bound_seconds)
+        primary_uid = artifact.metadata.get("instance_uid")
+        while True:
+            current = await self.inspect_artifact(plan)
+            if current is None:
+                return
+            # The primary can appear during a restore. Once seen, don't follow a replacement.
+            uid = current.metadata["instance_uid"]
+            if (not self._same_copy(artifact, current)
+                    or (primary_uid and uid and uid != primary_uid)):
+                message = f"{_LABEL} refused to delete a copy this installation does not own"
+                if artifact_in_transition(current.state):
+                    raise ownership_refusal(message, current.state)
+                raise SafeChangeLiveConfigurationError(message)
+            if current.state in _BEING_DELETED:
+                await report(f"The {_LABEL} copy is already being deleted; waiting for it to go",
+                             "AlloyDB.Clusters.Get")
+                await self._wait_gone(plan, deadline)
+                return
+            primary_uid = primary_uid or uid
+            try:
+                operation = await self._submit_delete(plan, current)
+                break
+            except GcpError as exc:
+                queued = exc.code == "ABORTED" or _QUEUE_REFUSED.search(str(exc)) is not None
+                delay = max(self.config.queue_retry_seconds, exc.retry_after)
+                if (not queued and exc.status != 429) or self._clock() + delay >= deadline:
+                    raise SafeChangeControlPlaneError(
+                        f"{_LABEL} control plane refused a request "
+                        f"({exc.code or exc.status})") from exc
+            await self._sleep(delay)
         if operation is None:
             return  # gone between the inspection and the delete
+        await report(f"Deleting the owned {_LABEL} copy", "AlloyDB.Clusters.Delete")
         status, payload = await self._wait(
             operation, bound_seconds=max(deadline - self._clock(), self.config.queue_retry_seconds),
             what="copy's delete")
@@ -751,16 +846,26 @@ class AlloyDbSafeChangeAdapter:
         """Issue the delete of a cancelled lane's copy and return at once."""
 
         self._assert_plan(plan)
+        # The engine can stop waiting without cancelling us. Track the whole attempt,
+        # including the initial GET, before yielding; a second caller joins the first.
+        if self._abandon_task is None:
+            self._abandon_task = asyncio.create_task(self._abandon_copy(plan))
+            self._abandon_task.add_done_callback(self._abandon_done)
+        await asyncio.shield(self._abandon_task)
+
+    def _abandon_done(self, task: asyncio.Task[None]) -> None:
+        self._abandon_task = None
+        if not task.cancelled():
+            task.exception()  # the caller may already have stopped waiting
+
+    async def _abandon_copy(self, plan: SafeChangePlan) -> None:
         # Without waiting for a restore request still on its way: cleanup waits for that one.
-        current = await self._read_copy(plan)
-        if current is None or not current.owner or current.run_id != plan.scope.run_id:
-            return
-        if current.state in _BEING_DELETED:
-            return
         try:
-            await asyncio.to_thread(self._api.delete_cluster, self.config.region,
-                                    plan.artifact_id, force=True)
-        except GcpError:
+            current = await self._read_copy(plan)
+            if current is None or not current.owner or current.state in _BEING_DELETED:
+                return
+            await self._submit_delete(plan, current)
+        except (GcpError, SafeChangeControlPlaneError):
             # Best effort inside a short shield: the next Prepare finds the copy by name and
             # deletes it, and the inventory lists it until then.
             return

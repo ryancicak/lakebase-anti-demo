@@ -152,7 +152,7 @@ function gcpSession(roundId: RoundId): DemoSession {
   if (roundId === 'analyze_live_orders_without_slowing_checkout') {
     const evidence = {
       order_id: 'order-42', total_cents: 8_450, total_display: '$84.50', proof_nonce: 'r6-bout-0123456789abcdef',
-      checkout_guardrail_order_id: 'order-43',
+      checkout_guardrail_order_id: 'order-43', checkout_guardrail_commit_ms: 10, checkout_guardrail_read_ms: 4,
     }
     session.lanes.lakebase.evidence = { ...evidence, history_lsn: 42 }
     session.lanes.competitor.evidence = { ...evidence }

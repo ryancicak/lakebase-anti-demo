@@ -139,8 +139,8 @@ const ROUND_COPY: Record<string, RoundCopy> = {
     bell: 'Both integrations cold start at the bell, so each clock contains its own start. One bout, not a benchmark — and no model serving is tested.',
   },
   survive_connection_spike: {
-    brief: 'Setup is the score. We bring nothing to pool with; the burst afterwards only checks it.',
-    bell: 'Real changes to a real AWS account, made and removed, on one thirty-minute deadline. The burst is never added to the setup time.',
+    brief: 'One bell starts both clocks. Each stops when the server observes exactly 10,000 authenticated clients held at once.',
+    bell: 'Each clock includes its own pool setup. Both lanes must pass a 30-second hold with 64 sampled queries each.',
   },
   // Only AWS cold starts: Lakebase's feed is part of the database and never stops.
   // That is the condition the result travels with, so it is said before the bell.

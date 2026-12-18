@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -287,6 +288,8 @@ async def check_source[C: SafeChangeSqlConnection, T](
 
     tries = 0
     last = ""
+    task = asyncio.current_task()
+    cancels_on_entry = task.cancelling() if task is not None else 0
 
     def log(last_error: str, outcome: str) -> None:
         LOGGER.warning(
@@ -309,6 +312,11 @@ async def check_source[C: SafeChangeSqlConnection, T](
                 cut = connection_cut(error, connection)
                 last = cut or last
                 await _close_quietly(connection)
+                # psycopg can surface the socket's death as OperationalError
+                # while it is processing a cancellation. Retrying then runs
+                # after the deadline or after the lane has lost its lease.
+                if cut and task is not None and task.cancelling() > cancels_on_entry:
+                    raise asyncio.CancelledError from error
                 if cut is None or tries >= SOURCE_CHECK_TRIES:
                     raise
             else:
@@ -486,6 +494,10 @@ class SafeChangeProgress:
     elapsed_ms: float | None = None
     error: str | None = None
     wire_call: str | None = None
+    # The lane's own deadline, not an inner operation's TimeoutError.
+    timed_out: bool = False
+    # Process-local barrier, so the manager's towel uses the same clock as this lane.
+    started_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1191,6 +1203,9 @@ class SafeChangeEngine:
                 wire_call=wire_call,
             )
 
+        # A failed SQL operation must stop the clock and publish its cause
+        # before a slow connection close can be mistaken for a running proof.
+        connections = AsyncExitStack()
         bound = asyncio.timeout(self.run_timeout_seconds)
         try:
             async with bound:
@@ -1201,6 +1216,7 @@ class SafeChangeEngine:
                     on_progress,
                     started_ns,
                     report,
+                    connections,
                 )
         except asyncio.CancelledError:
             # `create_isolated` shields its mutations but not the readiness polls
@@ -1232,7 +1248,9 @@ class SafeChangeEngine:
                     else "The isolated schema change could not be verified"
                 ),
                 started_ns,
+                elapsed_ns=completed_ns,
                 error=error,
+                timed_out=timed_out,
             )
             return SafeChangeLaneResult(
                 lane_id=plan.lane_id,
@@ -1246,6 +1264,14 @@ class SafeChangeEngine:
                 error=error,
                 timed_out=timed_out,
             )
+        finally:
+            # On failure the proof deadline has already been left. Keep the
+            # outstanding close bounded without changing the recorded outcome.
+            try:
+                async with asyncio.timeout(self.cancel_teardown_timeout_seconds):
+                    await connections.aclose()
+            except TimeoutError:
+                LOGGER.warning("SQL close timed out after the proof stopped lane=%s", plan.lane_id)
 
         completed_ns = self._clock_ns()
         await self._emit(
@@ -1289,31 +1315,31 @@ class SafeChangeEngine:
         on_progress: ProgressCallback | None,
         started_ns: int,
         report: AdapterReporter,
+        connections: AsyncExitStack,
     ) -> None:
         artifact = await adapter.create_isolated(plan, report)
         self._validate_artifact(plan, artifact)
 
         isolated = await adapter.connect_isolated(plan, artifact)
-        try:
-            await self._assert_unmigrated_copy(isolated)
-            await self._emit(
-                on_progress,
-                plan,
-                SafeChangePhase.MIGRATING,
-                "Applying the identical schema migration",
-                started_ns,
-            )
-            await self._apply_migration(isolated)
-            await self._emit(
-                on_progress,
-                plan,
-                SafeChangePhase.VERIFYING_APPLICATION,
-                "Committing and reading back the identical application transaction",
-                started_ns,
-            )
-            await self._verify_application(isolated, nonce)
-        finally:
-            await self._close(isolated)
+        connections.push_async_callback(self._close, isolated)
+        await self._assert_unmigrated_copy(isolated)
+        await self._emit(
+            on_progress,
+            plan,
+            SafeChangePhase.MIGRATING,
+            "Applying the identical schema migration",
+            started_ns,
+        )
+        await self._apply_migration(isolated)
+        await self._emit(
+            on_progress,
+            plan,
+            SafeChangePhase.VERIFYING_APPLICATION,
+            "Committing and reading back the identical application transaction",
+            started_ns,
+        )
+        await self._verify_application(isolated, nonce)
+        await connections.aclose()
 
         await self._emit(
             on_progress,
@@ -1323,10 +1349,9 @@ class SafeChangeEngine:
             started_ns,
         )
         source = await adapter.connect_source(plan)
-        try:
-            await self._assert_source_clean(source, nonce=nonce)
-        finally:
-            await self._close(source)
+        connections.push_async_callback(self._close, source)
+        await self._assert_source_clean(source, nonce=nonce)
+        await connections.aclose()
 
     async def _assert_source_clean(
         self,
@@ -1589,6 +1614,7 @@ class SafeChangeEngine:
         elapsed_ns: int | None = None,
         error: str | None = None,
         wire_call: str | None = None,
+        timed_out: bool = False,
     ) -> None:
         if callback is None:
             return
@@ -1608,6 +1634,8 @@ class SafeChangeEngine:
                         elapsed_ms=elapsed_ms,
                         error=error,
                         wire_call=wire_call,
+                        timed_out=timed_out,
+                        started_ns=started_ns,
                     )
                 )
         except Exception:

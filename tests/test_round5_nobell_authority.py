@@ -3116,9 +3116,73 @@ async def test_handoff_cancel_local_raises_still_enters_cleaning(
 
 
 # ---------------------------------------------------------------------------
-# Bounded shutdown handoff: close() must not wait unbounded for a shielded AWS
-# call past the platform graceful-shutdown grace (Databricks Apps/Uvicorn 60s).
+# Bounded shutdown handoff for supervised warm and cleanup work.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stop", ["deadline", "cancel_close", "orderly"])
+async def test_shutdown_bounds_supervised_warm_while_its_worker_drains(stop, caplog) -> None:
+    import threading
+
+    from server.gcp_round5_pool import run_probe
+
+    clock, events = Clock(), []
+    loop = asyncio.get_running_loop()
+    submitted, draining, beat = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    finish = threading.Event()
+
+    def harness(cancel):
+        loop.call_soon_threadsafe(submitted.set)
+        if cancel.wait(5):
+            loop.call_soon_threadsafe(draining.set)
+        if finish.wait(5):  # A submitted harness cannot abandon its reply.
+            events.append("worker_done")
+
+    class ProviderWithWorker(_CloseDrainProvider):
+        async def prepare(self, **kwargs):
+            await run_probe(harness)
+            pytest.fail("the supervised warm should propagate cancellation")
+
+    class Store(_CloseRecordingStore):
+        async def heartbeat_coordinator(self, *args, **kwargs):
+            renewed = await super().heartbeat_coordinator(*args, **kwargs)
+            beat.set()
+            return renewed
+
+    provider = ProviderWithWorker(clock, events)
+    coord = coordinator(clock, provider, Store(events))
+    coord._coordinator_ttl = timedelta(milliseconds=60)
+    coord.adopt_claimed_engine("held", object())
+    supervised = await coord.start()
+    await asyncio.wait_for(submitted.wait(), timeout=2)
+    deadline = 0 if stop == "deadline" else 30
+    closing = asyncio.create_task(coord.close(shutdown_deadline_seconds=deadline))
+    try:
+        await asyncio.wait_for(draining.wait(), timeout=2)
+        if stop == "deadline":
+            await asyncio.wait_for(asyncio.shield(closing), timeout=1)
+            assert "round5_shutdown_blocked" in caplog.text
+            assert "supervised_pending=True" in caplog.text
+        elif stop == "cancel_close":
+            closing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(closing), timeout=1)
+        else:
+            assert not closing.done()
+        beat.clear()
+        await asyncio.wait_for(beat.wait(), timeout=1)
+        assert coord._task is supervised and not supervised.done()
+        assert coord._closed and not coord._authority_revoked
+        assert "held" in provider._adopted and not events
+        await coord._authority_guard()
+    finally:
+        finish.set()
+        await asyncio.gather(supervised, closing, return_exceptions=True)
+    assert supervised.cancelled() and events[0] == "worker_done"
+    if stop == "orderly":
+        await closing
+        assert coord._authority_revoked and coord._task is None
+        assert events == ["worker_done", "release_all", "store_close"]
 
 
 async def test_shutdown_fast_reconcile_still_closes_orderly() -> None:

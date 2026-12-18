@@ -1685,6 +1685,22 @@ def test_a_wait_on_the_socket_is_for_its_own_event_and_never_with_no_time_left()
         assert gcp_runner.socket_ready(left.fileno(), write=False, seconds=5.0)  # readable now
 
 
+class MetadataClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def calls(self) -> gcp_io.MetadataCalls:
+        return gcp_io.MetadataCalls(clock=self, sleep=self.sleep)
+
+
 def test_the_watcher_answers_each_request_once_in_guest_attributes() -> None:
     requests = iter([
         (json.dumps({"id": "ping-abc123", "kind": "ping"}), "e1"),
@@ -1702,9 +1718,9 @@ def test_the_watcher_answers_each_request_once_in_guest_attributes() -> None:
     def write(key: str, value: str) -> None:
         written.append((key, value))
 
-    credential = object()
-    gcp_runner.watch(credential=credential, once=True, attribute=attribute, write=write,
-                     clear=lambda: None)
+    clock = MetadataClock()
+    gcp_runner.watch(credential=object(), once=True, attribute=attribute, write=write,
+                     clear=lambda: None, clock=clock, sleep=clock.sleep)
     keys = [key for key, _ in written]
     # Every key is one segment under the namespace: run 9 (2026-11-10) wrote `watcher/ready`,
     # which the metadata server refused with 400, and the watcher crash-looped on it.
@@ -1787,7 +1803,8 @@ def test_a_reply_is_written_in_one_segment_keys_with_its_status_last() -> None:
         written.append((key, value))
 
     stdout = "".join(f"SETUP_RESULT:{index:05d}:{index * 7919 % 10007}\n" for index in range(600))
-    gcp_io.publish_reply("harness-0a1b2c", 3, stdout, "x" * 300 + "tail", write=write)
+    gcp_io.publish_reply("harness-0a1b2c", 3, stdout, "x" * 300 + "tail", write=write,
+                         metadata=MetadataClock().calls())
     values = dict(written)
     count = int(values["harness-0a1b2c__n"])
     assert 1 < count <= gcp_io.REPLY_MAX_CHUNKS
@@ -1821,7 +1838,8 @@ def test_clearing_earlier_answers_keeps_the_watchers_attestation_alone() -> None
     listed = ["watcher__ready", "watcher__gcp", "ping-0a1b2c__status", "ping-0a1b2c__o__0",
               "watcher__status", "not/one-segment"]
     deleted: list[str] = []
-    gcp_runner.clear_replies(keys=lambda: listed, delete=deleted.append)
+    gcp_runner.clear_replies(keys=lambda: listed, delete=deleted.append,
+                             metadata=MetadataClock().calls())
     # A reply to a request named "watcher" is an answer like any other; a listed name that is not
     # one key segment was never written here and cannot be deleted by name.
     assert deleted == ["ping-0a1b2c__status", "ping-0a1b2c__o__0", "watcher__status"]
@@ -1857,29 +1875,31 @@ def watched(key: RequestKey, **kwargs: Any) -> tuple[list[str], list[float]]:
     order, and the pauses it took."""
 
     written: list[tuple[str, str]] = []
-    sleeps: list[float] = []
+    clock = MetadataClock()
     with pytest.raises(Stopped):
         gcp_runner.watch(credential=object(), attribute=key,
                          write=lambda name, value: written.append((name, value)),
-                         clear=lambda: None, sleep=sleeps.append, **kwargs)
+                         clear=lambda: None, sleep=clock.sleep, clock=clock, **kwargs)
     return [name.removesuffix("__status") for name, _ in written
-            if name.endswith("__status")], sleeps
+            if name.endswith("__status")], clock.slept
 
 
 def test_a_request_already_in_metadata_is_answered_without_waiting() -> None:
     # Written before this watcher started: a plain read finds it and its ETag, it is answered at
     # once, and only then does the watcher wait for a change, naming that ETag.
     key = RequestKey((ping("ping-abc123"), "etag-1"))
-    assert watched(key) == (["ping-abc123"], [])
+    # Attestation and cleanup consume the first three guest calls; the three reply PUTs
+    # wait for the next second. This is not a wait_for_change on an absent ETag.
+    assert watched(key) == (["ping-abc123"], [1.0])
     assert key.reads == [(False, None), (True, "etag-1")]
     # Absent at start (a first install): read plainly again every 2 s, never a 60 s wait without
     # an ETag, so the first request is answered within one poll of being written.
     key = RequestKey((None, None), (None, None), (ping("ping-def456"), "etag-2"))
-    assert watched(key) == (["ping-def456"], [gcp_runner.UNWATCHED_READ_SECONDS] * 2)
+    assert watched(key) == (["ping-def456"], [gcp_runner.UNWATCHED_READ_SECONDS] * 2 + [1.0])
     assert key.reads == [(False, None), (False, None), (False, None), (True, "etag-2")]
     # A value that came back without an ETag is read again plainly, after the same pause.
     key = RequestKey((ping("ping-0a1b2c"), None), (ping("ping-0a1b2c"), "etag-3"))
-    assert watched(key) == (["ping-0a1b2c"], [gcp_runner.UNWATCHED_READ_SECONDS])
+    assert watched(key) == (["ping-0a1b2c"], [1.0, gcp_runner.UNWATCHED_READ_SECONDS])
     assert key.reads == [(False, None), (False, None), (True, "etag-3")]
 
 
@@ -1913,6 +1933,143 @@ def test_a_request_the_watcher_died_under_is_not_run_again() -> None:
     assert runs == []
 
 
+def metadata_error(status: int, retry_after: str = "") -> urllib.error.HTTPError:
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    return urllib.error.HTTPError("metadata", status, "failed", headers, None)  # type: ignore[arg-type]
+
+
+def test_metadata_retry_after_uses_the_existing_backoff_budget() -> None:
+    clock = MetadataClock()
+    waits = iter(["17", "60"])
+
+    def throttled() -> None:
+        raise metadata_error(429, next(waits))
+
+    with pytest.raises(urllib.error.HTTPError):
+        clock.calls().send(throttled)
+    assert clock.slept == [17]  # the second requested pause no longer fits
+
+
+def test_a_throttled_reply_retries_only_the_failed_field_never_the_harness() -> None:
+    clock = MetadataClock()
+    request_id = "harness-abc123"
+    request = json.dumps({"id": request_id, "kind": "harness", "payload": "QUJD"})
+    reads: list[tuple[bool, str | None]] = []
+    sent: list[float] = []
+    puts: list[tuple[str, str]] = []
+    clears: list[float] = []
+    runs: list[str] = []
+
+    def read(_key: str, **options: Any) -> tuple[str, str]:
+        reads.append((options["wait_for_change"], options["last_etag"]))
+        if len(reads) == 1:
+            return "{}", "old"
+        if len(reads) == 2:
+            raise metadata_error(503)
+        return request, "new"
+
+    def clear() -> None:
+        assert gcp_runner.last_request_id() is None
+        sent.append(clock())
+        clears.append(clock())
+        if len(clears) == 1:
+            raise TimeoutError
+
+    def run(command: list[str], **_options: Any) -> Any:
+        assert gcp_runner.last_request_id() == request_id
+        runs.append(command[1])
+        return SimpleNamespace(returncode=0, stdout="exact output", stderr="diagnostic")
+
+    def write(key: str, value: str) -> None:
+        sent.append(clock())
+        puts.append((key, value))
+        if puts.count((key, value)) == 1:
+            raise metadata_error(429 if key.endswith(("__ready", "__n", "__status")) else 503)
+
+    assert gcp_runner.watch(credential=object(), once=True, attribute=read, clear=clear,
+                            write=write, run=run, sleep=clock.sleep, clock=clock) == 0
+    assert reads == [(False, None), (True, "old"), (True, "old")]
+    assert len(clears) == 2 and runs == ["QUJD"]
+    assert puts[::2] == puts[1::2]  # same field and bytes, even for a lost status acknowledgement
+    assert [key for key, _ in puts[::2]] == [
+        "watcher__ready", "watcher__gcp", f"{request_id}__o__0", f"{request_id}__n",
+        f"{request_id}__err", f"{request_id}__status"]
+    assert gcp_io.decode_reply(list(gcp_io.iter_chunks(dict(puts), request_id))) == "exact output"
+    assert puts[-1] == (f"{request_id}__status", "done:0")
+    # Attempts, not just successful writes, count against both rolling windows.
+    assert all(sent[i] - sent[i - 3] >= 1 for i in range(3, len(sent)))
+    assert all(sent[i] - sent[i - 10] >= 60 for i in range(10, len(sent)))
+    assert watched(RequestKey((request, "new")), run=run)[0] == [] and runs == ["QUJD"]
+
+
+def test_cleanup_retries_the_individual_list_and_delete_and_bounds_legacy_debt() -> None:
+    old = [f"old-id__o__{n}" for n in range(96)]
+    calls: list[str] = []
+
+    def keys() -> list[str]:
+        calls.append("list")
+        if len(calls) == 1:
+            raise metadata_error(503)
+        return [*gcp_io.WATCHER_KEYS, *old]
+
+    def delete(key: str) -> None:
+        calls.append(key)
+        if key == old[1] and calls.count(key) == 1:
+            raise ConnectionResetError
+
+    gcp_runner.clear_replies(keys=keys, delete=delete, metadata=MetadataClock().calls())
+    assert calls == ["list", "list", old[0], old[1], *old[1:gcp_io.REPLY_MAX_CHUNKS + 3]]
+
+
+@pytest.mark.parametrize("status", [403, 429, 503])
+def test_a_permanent_or_exhausted_chunk_failure_never_commits_a_partial_reply(status: int) -> None:
+    clock = MetadataClock()
+    request = json.dumps({"id": "harness-abc123", "kind": "harness", "payload": "QUJD"})
+    puts: list[str] = []
+    runs: list[str] = []
+
+    def run(command: list[str], **_options: Any) -> Any:
+        runs.append(command[1])
+        return SimpleNamespace(returncode=0, stdout="one answer", stderr="")
+
+    def write(key: str, _value: str) -> None:
+        puts.append(key)
+        if key.endswith("__o__0"):
+            raise metadata_error(status)
+
+    with pytest.raises(urllib.error.HTTPError) as failure:
+        gcp_runner.watch(credential=object(), once=True, attribute=RequestKey((request, "e")),
+                         clear=lambda: None, write=write, run=run, sleep=clock.sleep, clock=clock)
+    assert failure.value.code == status
+    attempts = 1 if status == 403 else 1 + len(gcp_io.METADATA_RETRY_SECONDS)
+    assert puts[2:] == ["harness-abc123__o__0"] * attempts
+    assert clock() == 1 + (0 if status == 403 else sum(gcp_io.METADATA_RETRY_SECONDS))
+    assert watched(RequestKey((request, "e")), run=run)[0] == [] and runs == ["QUJD"]
+
+
+def test_a_failed_clear_does_not_consume_an_id_and_a_failed_marker_never_runs_it(
+        tmp_path: Path) -> None:
+    request = json.dumps({"id": "harness-abc123", "kind": "harness", "payload": "QUJD"})
+    runs: list[str] = []
+
+    def run(command: list[str], **_options: Any) -> Any:
+        runs.append(command[1])
+        return SimpleNamespace(returncode=0, stdout="one answer", stderr="")
+
+    def refused() -> None:
+        raise metadata_error(400)
+
+    with pytest.raises(urllib.error.HTTPError):
+        gcp_runner.watch(credential=object(), attribute=RequestKey((request, "e")),
+                         clear=refused, write=lambda *_: None, run=run)
+    assert gcp_runner.last_request_id() is None and runs == []
+    with pytest.raises(FileNotFoundError):
+        watched(RequestKey((request, "e")), run=run, last_request=tmp_path / "missing" / "id")
+    assert runs == []
+    assert watched(RequestKey((request, "e")), run=run)[0] == ["harness-abc123"]
+    assert runs == ["QUJD"]
+
+
 def test_the_last_request_is_kept_whole_read_back_or_ignored(tmp_path: Path) -> None:
     path = tmp_path / "state" / "last-request-id"
     path.parent.mkdir()
@@ -1923,10 +2080,11 @@ def test_the_last_request_is_kept_whole_read_back_or_ignored(tmp_path: Path) -> 
     assert gcp_runner.last_request_id(path) == "ping-abc123"
     assert path.stat().st_mode & 0o777 == 0o600
     assert [entry.name for entry in path.parent.iterdir()] == ["last-request-id"]
-    # A file that cannot be written is journaled, and the watcher answers on.
+    # A file that cannot be written is journaled, and the watcher cannot run the command.
     lines: list[str] = []
-    gcp_runner.remember_request_id("ping-def456", tmp_path / "gone" / "last-request-id",
-                                   report=lines.append)
+    with pytest.raises(FileNotFoundError):
+        gcp_runner.remember_request_id("ping-def456", tmp_path / "gone" / "last-request-id",
+                                       report=lines.append)
     assert lines == ["WATCHER_LAST_REQUEST_UNSAVED:FileNotFoundError"]
     # On a VM it sits under the install root, beside the runner's files, and in no digest.
     assert INSTALLED_LAST_REQUEST_PATH == RUNNER / "last-request-id"

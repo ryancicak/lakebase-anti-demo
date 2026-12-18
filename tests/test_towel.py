@@ -133,6 +133,8 @@ def test_v4_bell_towel_keeps_a_genuinely_verified_lane_verified() -> None:
     assert result.lanes["lakebase"].state == LaneState.VERIFIED
     assert result.lanes["lakebase"].elapsed_ms == 14_150.0
     assert result.lanes["lakebase"].evidence["verified"] is True
+    assert "Lakebase completed the 10,000-client hold" in result.public_result
+    assert "No declared winner" in result.public_result and result.comparison.margin is None
 
 
 def _lane(lane_id: str, state: LaneState, elapsed_ms: float | None = None) -> LaneSnapshot:
@@ -348,6 +350,26 @@ def test_round_five_towel_does_not_compare_two_exact_setups_without_the_spike() 
             False,
         ),
         (
+            RoundId.RECOVER_DELETED_ORDER,
+            LaneState.FAILED,
+            LaneState.VERIFIED,
+            None,
+            ComparisonKind.NOT_COMPARABLE,
+            None,
+            set(),
+            False,
+        ),
+        (
+            RoundId.MAKE_SCHEMA_CHANGE_SAFELY,
+            LaneState.VERIFIED,
+            LaneState.FAILED,
+            None,
+            ComparisonKind.NOT_COMPARABLE,
+            None,
+            set(),
+            False,
+        ),
+        (
             RoundId.PUT_MODEL_SCORE_IN_APP,
             LaneState.VERIFIED,
             LaneState.NOT_SUPPORTED,
@@ -433,6 +455,36 @@ def test_universal_towel_adjudication_table(
             assert lane.elapsed_ms is None
 
 
+def _checked_sources(lanes: dict[str, LaneSnapshot]) -> None:
+    for lane in lanes.values():
+        lane.evidence.update(
+            order_id="primary",
+            checkout_guardrail_order_id="separate",
+            checkout_guardrail_commit_ms=2.0,
+            checkout_guardrail_read_ms=1.0,
+        )
+
+
+@pytest.mark.parametrize("incomplete", [
+    {}, {"checkout_guardrail_read_ms": None}, {"checkout_guardrail_commit_ms": False},
+    {"checkout_guardrail_order_id": "primary"}, {"checkout_guardrail_order_id": "other"},
+])
+def test_history_proof_alone_cannot_win_a_towel(incomplete) -> None:
+    lanes = {
+        "lakebase": _lane("lakebase", LaneState.VERIFIED, 15_000.0),
+        "competitor": _lane("competitor", LaneState.VERIFYING, 48_000.0),
+    }
+    if incomplete:
+        _checked_sources(lanes)
+        lanes["competitor"].evidence.update(incomplete)
+    result = adjudicate_towel(
+        round_id=RoundId.ANALYZE_LIVE_ORDERS, lanes=lanes, cutoff_ms=50_000.0,
+    )
+    assert result.comparison.kind == ComparisonKind.NOT_COMPARABLE
+    assert result.comparison.winner_lane_id is result.comparison.margin is None
+    assert result.lanes["lakebase"].elapsed_ms == 15_000.0
+
+
 def test_the_lane_that_finished_wins_over_one_the_towel_stopped() -> None:
     # Ryan (2026-10-03): "if round 6 finishes in say 15 seconds and AWS is still running after
     # 50 seconds and i throw the towel - Lakebase should be deemed the winner!"
@@ -440,6 +492,7 @@ def test_the_lane_that_finished_wins_over_one_the_towel_stopped() -> None:
         "lakebase": _lane("lakebase", LaneState.VERIFIED, 15_000.0),
         "competitor": _lane("competitor", LaneState.VERIFYING, 48_000.0),
     }
+    _checked_sources(lanes)
 
     result = adjudicate_towel(
         round_id=RoundId.ANALYZE_LIVE_ORDERS, lanes=lanes, cutoff_ms=50_000.0
@@ -460,6 +513,7 @@ def test_a_lane_still_running_at_the_towel_is_never_handed_the_win() -> None:
         "lakebase": _lane("lakebase", LaneState.CONNECTING, 48_000.0),
         "competitor": _lane("competitor", LaneState.VERIFIED, 30_000.0),
     }
+    _checked_sources(lanes)
 
     result = adjudicate_towel(
         round_id=RoundId.ANALYZE_LIVE_ORDERS, lanes=lanes, cutoff_ms=50_000.0

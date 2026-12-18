@@ -40,6 +40,7 @@ from . import lifecycle
 from .gcp_api import _UNANSWERED, SERVICE_USAGE, THROTTLE_WAIT_SECONDS, GcpClient, GcpError
 from .gcp_lifecycle import SUPPORTED_REGIONS, GcpSetupError
 from .gcp_manifest import LABEL_KEY_PATTERN, LABEL_VALUE_PATTERN, OWN_LABELS
+from .gcp_safe_change import COPY_CONTRACT_LABEL
 from .targets import TargetConfigurationError, lakebase_region_from_host
 
 CLOUD_RESOURCE_MANAGER = "https://cloudresourcemanager.googleapis.com/v1"
@@ -122,8 +123,8 @@ CDF_PREVIEW_PAGE = ("the workspace's Previews page: the profile menu at the top 
                     "Previews")
 #: How the Lakebase API words the preview being off (FINDINGS 8).
 CDF_OFF_MARKER = "not enabled"
-#: A parent no installation owns, for the probe: when the preview is on, listing it answers with
-#: anything but "not enabled" (a not-found, or an empty list).
+#: A parent no installation owns: a successful list or a NotFound for that parent proves the
+#: preview API answered. An unreadable API proves neither on nor off.
 CDF_PROBE_PARENT = ("projects/anti-demo-preflight/branches/production/databases/"
                     "databricks-postgres")
 CDF_WAIT_BOUND_SECONDS = 2 * 3600.0
@@ -145,6 +146,7 @@ class Finding:
     ok: bool
     detail: str
     remedy: str | None = None
+    wait_for_admin: bool = False
 
 
 # --- Databricks ----------------------------------------------------------------------------------
@@ -294,18 +296,28 @@ def check_privileges(workspace: Any, user: str) -> Finding:
 def check_cdf_preview(workspace: Any, *, parent: str = CDF_PROBE_PARENT) -> Finding:
     """Whether the Lakebase Change Data Feed preview is on, read from the API's own answer."""
 
+    from databricks.sdk.errors import NotFound
+
     try:
-        list(workspace.postgres.list_cdf_configs(parent=parent))
+        next(iter(workspace.postgres.list_cdf_configs(parent=parent)), None)
     except Exception as error:
-        text = f"{type(error).__name__} {error}"
-        if CDF_OFF_MARKER in text.lower():
+        text = str(error).strip().lower()
+        if CDF_OFF_MARKER in text and (text.rstrip(".") == CDF_OFF_MARKER
+                                       or "cdf" in text or "change data feed" in text):
             return Finding(
                 CDF_PREVIEW_CHECK, False,
                 "the preview is off on this workspace (Round 6's Lakebase lane needs it)",
                 f"Turn on \"{CDF_PREVIEW_NAME}\" in {CDF_PREVIEW_PAGE}. There is no API for it; "
-                "the installer waits until it is on, then continues by itself.")
-        return Finding(CDF_PREVIEW_CHECK, True,
-                       f"the API answers for the preview ({text.splitlines()[0][:80]})")
+                "the installer waits until it is on, then continues by itself.",
+                wait_for_admin=True)
+        missing = isinstance(error, NotFound) or text.startswith("not_found:")
+        target = re.search(r"\b(parent|project|branch|database|cdfconfig)\b", text)
+        if missing and "no api found" not in text and (target or parent.lower() in text):
+            return Finding(CDF_PREVIEW_CHECK, True, "the API answered: probe parent not found")
+        detail = lifecycle._redact_databricks_secrets(f"{type(error).__name__}: {error}")
+        return Finding(CDF_PREVIEW_CHECK, False,
+                       f"could not verify the preview ({detail.splitlines()[0][:160]})",
+                       "Check the Databricks profile and Lakebase API access, then retry.")
     return Finding(CDF_PREVIEW_CHECK, True, "the API answers for the preview")
 
 
@@ -321,7 +333,7 @@ def set_preview_apart(findings: Iterable[Finding]) -> tuple[list[Finding], bool]
     kept: list[Finding] = []
     off = False
     for finding in findings:
-        if finding.check == CDF_PREVIEW_CHECK and not finding.ok:
+        if finding.check == CDF_PREVIEW_CHECK and finding.wait_for_admin:
             off = True
         else:
             kept.append(finding)
@@ -347,6 +359,8 @@ def wait_for_cdf_preview(
             if asked:
                 echo(f"OK    {CDF_PREVIEW_NAME}: the preview is on; continuing")
             return finding
+        if not finding.wait_for_admin:
+            raise GcpSetupError(f"{finding.check}: {finding.detail}. {finding.remedy}")
         if not asked:
             echo(f"WAIT  {CDF_PREVIEW_NAME} is off on this workspace, and no API can turn it on.")
             echo(f"      Turn it on in {CDF_PREVIEW_PAGE}, as a workspace admin, under the name "
@@ -542,13 +556,15 @@ def check_zone(zone: str, region: str) -> Finding:
 def check_labels(policy_labels: Mapping[str, str], lease_date_label: str | None) -> Finding:
     """Every policy label is label-safe and none collides with the installation's own."""
 
+    # Reserve the copy contract at input, not when reading older manifests for cleanup.
+    reserved = OWN_LABELS | {COPY_CONTRACT_LABEL}
     problems: list[str] = []
     for name, value in policy_labels.items():
         if re.fullmatch(LABEL_KEY_PATTERN, name) is None:
             problems.append(f"{name!r} is not a label-safe key")
         elif re.fullmatch(LABEL_VALUE_PATTERN, value) is None:
             problems.append(f"{name}'s value {value!r} is not label-safe")
-        if name in OWN_LABELS:
+        if name in reserved:
             problems.append(f"{name!r} is one of the installation's own labels")
     if lease_date_label:
         if re.fullmatch(LABEL_KEY_PATTERN, lease_date_label) is None:
@@ -556,7 +572,7 @@ def check_labels(policy_labels: Mapping[str, str], lease_date_label: str | None)
         if lease_date_label in policy_labels:
             problems.append(f"{lease_date_label!r} is both the lease's date label and a fixed "
                             "policy label")
-        if lease_date_label in OWN_LABELS:
+        if lease_date_label in reserved:
             problems.append(f"{lease_date_label!r} would write a date over an installation label")
     if problems:
         return Finding("labels", False, "; ".join(problems),

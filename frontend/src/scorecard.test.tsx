@@ -92,6 +92,21 @@ const card = (entries: ScorecardEntry[]) => render(
   <FinalScorecard entries={entries} credits={credits} onBack={() => {}} />,
 )
 
+it('marks the Lakebase floor when only the opponent finished a recovery', () => {
+  const stopped = row({
+    lakebase_ms: null, lakebase_lower_bound_ms: 90_000, competitor_ms: 15_410,
+    contract_status: 'adjudicated_stoppage', formal_winner: 'competitor', margin_ms: null,
+    remembered_result: 'RDS POSTGRESQL WINS · TOWEL THROWN AT 90.00s · MARGIN IS A LOWER BOUND',
+  })
+  const { container } = card([stopped])
+  expect(container.querySelector('.scorecard-row')).toHaveTextContent('>90.00s LB · LOWER BOUND · 15.41s OPP')
+  expect(creditsTally([stopped])).toMatchObject({ lakebaseWins: 0, uncontested: 0, abandoned: 0 })
+  // A later cleanup failure retains the winner; it cannot become "no winner declared".
+  expect(creditsTally([{ ...stopped, contract_status: 'cleanup_failure' }])).toMatchObject({
+    lakebaseWins: 0, incomplete: 0,
+  })
+})
+
 describe('the final scorecard on a capability-gap round', () => {
   it('numbers Round 6 by its place in the six, not by its place in the list', () => {
     // Round 6 alone on the card. The old lookup returned null for it and the

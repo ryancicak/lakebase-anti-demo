@@ -17,6 +17,8 @@ import {
   scorecardEntry,
 } from './App'
 import { FALLBACK_CATALOG } from './catalog'
+import { byCompetitor } from './competitor-kind'
+import { replayTape } from './instant-replay'
 import {
   LENS_LINE_RECORDS,
   LENS_LINES_SHA256,
@@ -66,13 +68,17 @@ function verifiedSession(
   competitorId: CompetitorId = 'aurora_serverless_v2',
 ): DemoSession {
   const round = FALLBACK_CATALOG.rounds.find((candidate) => candidate.id === roundId)!
-  // The fallback catalog is the AWS edition's; an Azure bout borrows Aurora's shape.
+  // The fallback catalog is the AWS edition's; the other editions borrow its shape.
   const competitor = FALLBACK_CATALOG.competitors.find((candidate) => candidate.id === competitorId)
     ?? {
       ...FALLBACK_CATALOG.competitors.find((candidate) => candidate.id === 'aurora_serverless_v2')!,
       id: competitorId,
-      name: 'Azure Database for PostgreSQL',
-      short_name: 'Azure PostgreSQL',
+      name: byCompetitor(competitorId, {
+        aurora: 'Aurora', rds: 'RDS', azure: 'Azure Database for PostgreSQL', alloydb: 'AlloyDB for PostgreSQL',
+      }),
+      short_name: byCompetitor(competitorId, {
+        aurora: 'Aurora', rds: 'RDS', azure: 'Azure PostgreSQL', alloydb: 'AlloyDB',
+      }),
     }
   const primary = FALLBACK_CATALOG.personas.find((persona) => persona.id === 'software_engineer')!
   const session: DemoSession = {
@@ -268,6 +274,8 @@ function verifiedSession(
       total_display: '$84.50',
       proof_nonce: 'r6-bout-0123456789abcdef',
       checkout_guardrail_order_id: 'order-43',
+      checkout_guardrail_commit_ms: 12,
+      checkout_guardrail_read_ms: 4,
     }
     session.lanes.lakebase.evidence = { ...order, history_lsn: 42 }
     session.lanes.competitor.evidence = { ...order, glue_run: 'jr_fixture' }
@@ -294,6 +302,7 @@ function oneSided(roundId: RoundId): DemoSession {
   session.state = 'failed'
   session.lanes.competitor.state = 'failed'
   session.lanes.competitor.elapsed_ms = null
+  session.comparison = null
   session.remembered_result = null
   return session
 }
@@ -492,6 +501,7 @@ function roundSixNoResultTowel(): DemoSession {
 function oneSidedTowel(): DemoSession {
   const session = oneSided('recover_deleted_order')
   session.state = 'towelled'
+  session.lanes.competitor.state = 'towelled'
   session.towel = {
     state: 'cleaning',
     requested_at: session.updated_at,
@@ -966,8 +976,9 @@ describe('one generic evidence classifier with six round contracts', () => {
     ['R6 stoppage at the bound', roundSixStoppage(), 'lakebase_only_exact', 'adjudicated_stoppage', 'lakebase', null],
     ['R6 errored lane', roundSixPartial, 'lakebase_only_exact', 'comparison_incomplete', null, null],
     ['R6 both bounds', roundSixNoResultTowel(), 'both_lower_bounds', 'no_verified_evidence', null, null],
-    ['R2 Lakebase only', oneSided('make_schema_change_safely'), 'lakebase_only_exact', 'adjudicated_stoppage', 'lakebase', null],
-    ['R2 competitor only', competitorOnly('make_schema_change_safely'), 'competitor_only_exact', 'adjudicated_stoppage', 'competitor', null],
+    ['R1 Lakebase only', oneSided('wake_idle_app'), 'lakebase_only_exact', 'comparison_incomplete', null, null],
+    ['R2 Lakebase only', oneSided('make_schema_change_safely'), 'lakebase_only_exact', 'comparison_incomplete', null, null],
+    ['R2 failed with stale adjudication', competitorOnly('make_schema_change_safely'), 'competitor_only_exact', 'comparison_incomplete', null, null],
     ['R3 exact plus bound', oneSidedTowel(), 'exact_and_censored_lower_bound', 'adjudicated_stoppage', 'lakebase', null],
     ['R3 both bounds', noResultTowel(), 'both_lower_bounds', 'no_verified_evidence', null, null],
     ['R5 verified-first', oneSidedRoundFiveSetupTowel(), 'exact_and_censored_lower_bound', 'comparison_incomplete', null, null],
@@ -993,6 +1004,159 @@ describe('one generic evidence classifier with six round contracts', () => {
       )
     },
   )
+
+  describe.each(['make_schema_change_safely', 'recover_deleted_order'] as const)('%s', (roundId) => {
+    const roundNumber = roundId === 'make_schema_change_safely' ? 2 : 3
+
+    it('keeps a sub-5ms clock pair tied on the live receipt and scorecard', () => {
+      const session = verifiedSession(roundId)
+      session.comparison = null
+      session.remembered_result = null
+      for (const gap of [-5, -4.99, 0, 4.99, 5]) {
+        session.lanes.competitor.elapsed_ms = 1_234 + gap
+        const tied = Math.abs(gap) < 5
+        const winner = tied ? 'tie' : gap < 0 ? 'competitor' : 'lakebase'
+        const margin = tied ? null : 5
+        expect(classifyOutcome(session)).toMatchObject({
+          status: 'declared_comparison', formalWinner: winner, marginMs: margin,
+        })
+        expect(receiptPresentation(session, 'round').winner).toBe(winner)
+        expect(scorecardEntry(session)).toMatchObject({ formal_winner: winner, margin_ms: margin })
+      }
+    })
+
+    it('retains a late towel ruling without reviving a failed pair', () => {
+      const session = verifiedSession(roundId)
+      session.state = 'towelled'
+      session.towel = {
+        state: 'ready', requested_at: session.updated_at, retains_normal_result: true,
+        restore_started: false, cleanup_failure: null,
+      }
+      expect(classifyOutcome(session)).toMatchObject({
+        status: 'declared_comparison', formalWinner: 'lakebase', marginMs: 4_444,
+      })
+      session.lanes.competitor.elapsed_ms = 1_236
+      session.comparison = { kind: 'tie', margin: null }
+      expect(classifyOutcome(session)).toMatchObject({ formalWinner: 'tie', marginMs: null })
+      session.state = 'failed'
+      expect(classifyOutcome(session)).toMatchObject({ formalWinner: null, marginMs: null })
+    })
+
+    it('keeps both timeout floors and refuses to award a towel over a provider error', () => {
+      const session = verifiedSession(roundId)
+      session.state = 'failed'
+      session.comparison = null
+      for (const lane of Object.values(session.lanes)) {
+        lane.state = 'failed'
+        lane.evidence = { censored: true, lower_bound_ms: lane.id === 'lakebase' ? 89_000 : 90_000 }
+      }
+      expect(classifyOutcome(session)).toMatchObject({
+        formalWinner: null, marginMs: null, shareable: false, evidence: { laneShape: 'both_lower_bounds' },
+      })
+      expect(receiptPresentation(session, 'round')).toMatchObject({
+        winner: null, lakebaseValue: '>89.00s', competitorValue: '>90.00s',
+      })
+      expect(scorecardEntry(session)).toMatchObject({
+        formal_winner: null, margin_ms: null, lakebase_ms: null, lakebase_lower_bound_ms: 89_000,
+        competitor_ms: 90_000, competitor_censored: true,
+      })
+      session.lanes.lakebase.evidence = undefined
+      expect(scorecardEntry(session)).toMatchObject({
+        formal_winner: null, margin_ms: null, lakebase_ms: null,
+        competitor_ms: 90_000, competitor_censored: true,
+      })
+      session.state = 'towelled'
+      session.towel = {
+        state: 'ready', requested_at: session.updated_at, cutoff_ms: 100_000,
+        active_lane: 'competitor', restore_started: false, cleanup_failure: null,
+      }
+      session.lanes.lakebase = verifiedSession(roundId).lanes.lakebase
+      session.lanes.competitor.evidence = undefined
+      session.lanes.competitor.error = 'Provider request failed'
+      expect(classifyOutcome(session)).toMatchObject({
+        formalWinner: null, marginMs: null, shareable: false, evidence: { laneShape: 'lakebase_only_exact' },
+      })
+      session.comparison = { kind: 'adjudicated_stoppage', winner_lane_id: 'lakebase' }
+      expect(classifyOutcome(session).formalWinner).toBeNull()
+      session.lanes.competitor.error = null
+      session.lanes.competitor.evidence = { censored: true, lower_bound_ms: 90_000 }
+      expect(receiptPresentation(session, 'round')).toMatchObject({
+        winner: 'lakebase', competitorValue: '>90.00s',
+      })
+      expect(buildRingsideResult(session)).not.toMatch(/still recovering|100\.00s/)
+    })
+
+    describe.each(['aurora_serverless_v2', 'rds_postgres', 'azure_postgres', 'alloydb_postgres'] as const)(
+      '%s',
+      (competitor) => {
+        it.each(['lakebase', 'competitor'] as const)('keeps the exact %s lane without comparing an error or floor', (exact) => {
+          const session = verifiedSession(roundId, competitor)
+          const other = exact === 'lakebase' ? 'competitor' : 'lakebase'
+          const lane = session.lanes[other]
+          session.lanes[exact].elapsed_ms = 5_000
+          session.state = 'failed'
+          session.comparison = null
+          session.remembered_result = null
+          session.failure = 'One or more lanes could not be verified.'
+          lane.state = 'failed'
+          lane.status = 'Could not verify'
+          lane.error = 'Could not verify'
+          lane.elapsed_ms = 90_000
+
+          const failed = classifyOutcome(session)
+          expect(failed).toMatchObject({
+            status: 'comparison_incomplete', formalWinner: null, marginMs: null,
+            contractComplete: false, shareable: false, scorecardEligible: true,
+          })
+          expect(failed.evidence[exact].exactMs).toBe(5_000)
+          expect(failed.evidence[other]).toMatchObject({ exactMs: null, lowerBoundMs: null })
+          expect(buildRingsideResult(session)).toMatch(/^No result\..*5\.00s.*no measured margin/)
+          expect(replayTape(session).metrics.map((metric) => metric.value)).toEqual(['5.00s'])
+          expect(scorecardEntry(session)).toMatchObject({ formal_winner: null, margin_ms: null, contract_status: 'comparison_incomplete' })
+          const failedReceipt = receiptPresentation(session, 'round')
+          expect(failedReceipt.winner).toBeNull()
+          expect(failedReceipt[`${other}Value`]).toBe('NOT VERIFIED')
+          expect(failedReceipt.knockout).toBeUndefined()
+          expect(failedReceipt.healthBars).toBeUndefined()
+          expect(linkedInReceipt(session, roundNumber)).toMatch(/not shareable/)
+
+          // The same raw clocks become a stoppage only on the server's
+          // adjudication. In particular a floor alone does not decide it.
+          lane.evidence = { censored: true, lower_bound_ms: 90_000 }
+          lane.error = null
+          lane.status = 'Still running at its bound from the bell · stopped there'
+          expect(classifyOutcome(session).formalWinner).toBeNull()
+          session.comparison = { kind: 'adjudicated_stoppage', winner_lane_id: exact, margin: null }
+          expect(classifyOutcome(session)).toMatchObject({ formalWinner: null, shareable: false })
+          session.state = 'verified'
+          session.failure = null
+          session.comparison = { kind: 'adjudicated_stoppage', winner_lane_id: other, margin: null }
+          expect(classifyOutcome(session).formalWinner).toBeNull()
+          session.comparison.winner_lane_id = exact
+          session.remembered_result = `${session.lanes[exact].name.toUpperCase()} WINS · MARGIN IS A LOWER BOUND`
+          expect(classifyOutcome(session)).toMatchObject({
+            status: 'adjudicated_stoppage', formalWinner: exact, marginMs: null,
+            contractComplete: true, shareable: true,
+          })
+          const receipt = receiptPresentation(session, 'round')
+          expect(receipt[`${exact}Value`]).toBe('5.00s')
+          expect(receipt[`${other}Value`]).toBe('>90.00s')
+          expect(receipt[`${other}Status`]).toContain('LOWER BOUND')
+          expect(receipt.knockout).toBeUndefined()
+          expect(receipt.healthBars).toBeUndefined()
+          const caption = linkedInReceipt(session, roundNumber)
+          expect(caption).toContain(`${session.lanes[other].name} · >90.00s`)
+          expect(caption).not.toMatch(/85\.00s|sooner|×|before /i)
+          expect(scorecardEntry(session)).toMatchObject({
+            formal_winner: exact, margin_ms: null,
+            ...(exact === 'lakebase'
+              ? { lakebase_ms: 5_000, competitor_ms: 90_000, competitor_censored: true }
+              : { lakebase_ms: null, lakebase_lower_bound_ms: 90_000, competitor_ms: 5_000 }),
+          })
+        })
+      },
+    )
+  })
 
   it('words every Round 4 verdict the way the server declared it', () => {
     // The server's remembered line is the verdict for every declared bout; a bout the
@@ -1030,7 +1194,7 @@ describe('one generic evidence classifier with six round contracts', () => {
       "The same checkout hit both databases at the bell. Lakebase's built-in change feed, which is always on, had it in the lakehouse in 1.23s. AWS DMS + Glue from Aurora Serverless v2, started cold at the bell, took 1.30s. A second checkout committed on each side meanwhile as a sanity check. Throughput and p99 weren't tested.",
     )
     expect(buildRingsideResult(roundSixPartial)).toBe(
-      "The same checkout hit both databases at the bell. Lakebase built-in change feed had it in the lakehouse in 1.23s. AWS DMS + Glue from Aurora Serverless v2 never delivered it, so there is a result but no margin. Throughput and p99 weren't tested.",
+      'No result. Lakebase built-in change feed delivered the order to Delta in 1.23s. AWS DMS + Glue from Aurora Serverless v2 had no confirmed Delta read. No winner or margin was declared.',
     )
     expect(buildRingsideResult(roundSixWithoutAwsLane())).toBe(
       "The checkout hit the database at the bell. Lakebase's built-in change feed had it in the lakehouse in 1.23s. This install has no AWS lane, so there is nothing to compare it to. A second checkout committed meanwhile as a sanity check. Throughput and p99 weren't tested.",
@@ -1040,6 +1204,60 @@ describe('one generic evidence classifier with six round contracts', () => {
       .map((session) => buildRingsideResult(session))
       .join(' ')
     expect(copy).not.toMatch(/Lakebase[^.]*cold|warm/i)
+  })
+
+  it.each(['lakebase', 'competitor'] as const)(
+    'requires the %s checkout even when a late towel kept two exact Delta reads',
+    (laneId) => {
+      const session = verifiedSession('analyze_live_orders_without_slowing_checkout')
+      session.state = 'towelled'
+      session.towel = {
+        state: 'ready', requested_at: session.updated_at, retains_normal_result: true,
+        restore_started: false, cleanup_failure: null,
+      }
+      expect(classifyOutcome(session).formalWinner).toBe('lakebase')
+      expect(linkedInReceipt(session, 6)).toContain('separate checkout order-43 committed')
+      session.lanes[laneId].evidence!.checkout_guardrail_failed = true
+      const before = structuredClone(session)
+      expect(classifyOutcome(session)).toMatchObject({
+        formalWinner: null, marginMs: null, contractComplete: false, shareable: false,
+      })
+      const briefing = buildRingsideBriefing(session, 'application_owner', ['performance'])
+      expect(briefing.declared).toBe(false)
+      expect(briefing.result).toMatch(/^No result\..*1\.23s.*5\.68s.*not confirmed/)
+      expect(`${briefing.result} ${briefing.why}`).not.toMatch(/second checkout (?:went through|committed)/i)
+      expect(replayTape(session).finalCall).toBe(briefing.result)
+      expect(receiptPresentation(session, 'round').winner).toBeNull()
+      expect(linkedInReceipt(session, 6)).toContain('not shareable')
+      expect(scorecardEntry(session)).toMatchObject({ formal_winner: null, margin_ms: null })
+      expect(session).toEqual(before)
+    },
+  )
+
+  it('accepts a genuine one-sided Round 6 stoppage but not an inferred or unguarded one', () => {
+    const session = roundSixStoppage()
+    session.state = 'towelled'
+    session.lanes.competitor.state = 'towelled'
+    session.towel = {
+      state: 'ready', requested_at: session.updated_at, cutoff_ms: 20_000,
+      censored_lower_bounds_ms: { competitor: 20_000 }, restore_started: false, cleanup_failure: null,
+    }
+    expect(classifyOutcome(session)).toMatchObject({ formalWinner: 'lakebase', marginMs: null })
+    expect(classifyOutcome({ ...session, comparison: null }).formalWinner).toBeNull()
+    delete session.lanes.competitor.evidence!.checkout_guardrail_read_ms
+    expect(classifyOutcome(session)).toMatchObject({ formalWinner: null, shareable: false })
+    expect(buildRingsideResult(session)).not.toMatch(/there is a result|never delivered|checkout committed/)
+  })
+
+  it('keeps the single-source checkout mandatory without fabricating the opponent', () => {
+    const session = roundSixWithoutAwsLane()
+    expect(linkedInReceipt(session, 6)).toContain('separate checkout order-43 committed')
+    session.metrics!.find((metric) => metric.spec_id === 'checkout_verified')!.value = false
+    expect(classifyOutcome(session)).toMatchObject({ formalWinner: null, shareable: false })
+    const receipt = receiptPresentation(session, 'round')
+    expect(receipt.integrityDetail).not.toContain('COMMITTED')
+    expect(receipt.verdict).toContain('NO DECLARED WINNER')
+    expect(buildRingsideResult(session)).not.toMatch(/both databases|second checkout committed|AWS DMS/)
   })
 
   it('classifies the generic evidence shapes before applying a round contract', () => {
@@ -1314,6 +1532,36 @@ describe('Ringside output behavior', () => {
     )
   })
 
+  it('names the actual recovery winner and distinguishes the towel cutoff from the other clock', () => {
+    const session = oneSidedTowel()
+    session.lanes.competitor.state = 'verified'
+    session.lanes.competitor.elapsed_ms = 12_300
+    session.lanes.lakebase.state = 'towelled'
+    session.lanes.lakebase.elapsed_ms = null
+    session.towel!.censored_lower_bounds_ms = { lakebase: 89_000 }
+    session.comparison = { kind: 'adjudicated_stoppage', winner_lane_id: 'competitor', margin: null }
+    const briefing = buildRingsideBriefing(session, 'dba', ['performance'])
+    expect(briefing.result).toContain('Aurora Serverless v2 had it back and readable in 12.30s.')
+    expect(briefing.result).toContain('We stopped waiting at 90.00s. Lakebase was still recovering, so its time is more than 89.00s')
+    expect(classifyOutcome(session).headline).toContain('AURORA SERVERLESS V2 WINS · TOWEL THROWN AT 90.00s')
+    expect(linkedInReceipt(session, 3)).toContain('Lakebase · >89.00s')
+    expect(receiptPresentation(session, 'round')).toMatchObject({
+      winner: 'competitor', lakebaseValue: '>89.00s', competitorValue: '12.30s',
+    })
+  })
+
+  it('can explain a recovery towel during recheck without either lane clock', () => {
+    const session = noResultTowel()
+    session.towel!.censored_lower_bounds_ms = {}
+    session.comparison = { kind: 'not_comparable' }
+    const briefing = buildRingsideBriefing(session, 'dba', ['performance'])
+    expect(briefing.declared).toBe(false)
+    expect(briefing.result).toMatch(/^No result\./)
+    expect(replayTape(session)).toMatchObject({ state: 'no-result', metrics: [], finalCall: briefing.result })
+    expect(JSON.stringify(replayTape(session))).not.toMatch(/floor|is deleted/)
+    expect(classifyOutcome(session).shareable).toBe(false)
+  })
+
   it('states a one-sided Round 5 towel consistently for every person in the room', () => {
     const session = oneSidedRoundFiveSetupTowel()
     const classified = classifyOutcome(session)
@@ -1458,11 +1706,11 @@ describe('Ringside output behavior', () => {
 
   it('refuses missing placeholders instead of rendering raw tokens', () => {
     expect(() => interpolateProof('Observed <MISSING_VALUE>.', {})).toThrow(/MISSING_VALUE/)
-    // A towel with no recorded floor for the opponent is a one-sided result, not a bound.
+    // With no recorded floor and no adjudication, the exact lane alone cannot win.
     const missingLowerBound = oneSidedTowel()
     missingLowerBound.towel!.censored_lower_bounds_ms = {}
     expect(buildRingsideResult(missingLowerBound)).toBe(
-      "The same order was deleted from both databases at the same instant. Lakebase had it back and readable in 1.23s. Aurora Serverless v2 never finished, so there is a result but no margin. Failover wasn't tested.",
+      "No result. Lakebase had the deleted order back and readable in 1.23s while the source still showed it gone. Aurora Serverless v2 did not verify, so there is no measured margin. Failover wasn't tested.",
     )
   })
 

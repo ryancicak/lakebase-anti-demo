@@ -1,6 +1,6 @@
 # IAM bindings: each one member on one role on one resource (google_*_iam_member, additive, never
-# authoritative, so nothing else in a shared project is disturbed). With var.manage_iam_bindings
-# false none is made, and pending_iam_bindings lists every one for an administrator.
+# authoritative). Project roles apply beyond the run's labels: use a dedicated demo project.
+# With var.manage_iam_bindings false, pending_iam_bindings lists the grants for an administrator.
 #
 # Principals:
 # - the App: the Unity Catalog service credential's Databricks-generated account, the deployed App's

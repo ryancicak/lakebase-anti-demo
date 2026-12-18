@@ -22,7 +22,7 @@ would make one of them call a round fine while the other says nothing can arm is
 a bug here rather than a difference of opinion. Every refusal below corresponds
 to a state ``/readyz`` already reports as ``not_ready`` or ``degraded``.
 
-**It reads caches only, and never calls AWS.** Each signal is a verdict somebody
+**It reads caches only, and never calls a cloud.** Each signal is a verdict somebody
 else refreshes on an interval -- the credential sentry every 300s, the account
 sweep behind a 300s TTL, the readiness gate in-process and free. Nothing here
 opens a socket. The catalog is on the demo's critical path and a health surface
@@ -247,6 +247,10 @@ _ROUND5_SELF_CLEARING_STAGES = frozenset({"rewarming", "claim-drain", "identity-
 _ABSENT_OPPONENT_HEADLINE = (
     f"{NOT_ON_THE_CARD} The opponent it races is not set up in the account "
     "right now."
+)
+
+_ABSENT_GCP_RESOURCE_HEADLINE = (
+    f"{NOT_ON_THE_CARD} A resource this round needs is missing from the Google Cloud project."
 )
 
 AWS_LANE_DEPLOYED_REFUSAL = (
@@ -502,8 +506,17 @@ def refusal(round_id: RoundId, signals: AvailabilitySignals) -> RoundRefusal | N
             _RING_HEADLINE, signals.ring_detail or _UNSETTLED_RING_REFUSAL
         )
 
+    presence = signals.presence
+    scoped = presence is not None and presence.round_scoped
+    if scoped and presence.verified_missing and round_id in presence.affected_rounds:
+        # A missing runner will not come back by waiting for Round 5 to warm up.
+        return RoundRefusal(_ABSENT_GCP_RESOURCE_HEADLINE, presence.detail)
+
     credential_state = _credential_state(signals)
-    racing_aws = aws_backed(round_id, signals)
+    # The GCP idle round times Lakebase alone; it has no opponent or egress path to check.
+    racing_aws = aws_backed(round_id, signals) and not (
+        scoped and round_id == RoundId.WAKE_IDLE_APP
+    )
     if racing_aws and credential_state in _TOTAL_CREDENTIAL_FAULTS:
         return RoundRefusal(
             _CREDENTIALS_HEADLINE,
@@ -611,10 +624,10 @@ def refusal(round_id: RoundId, signals: AvailabilitySignals) -> RoundRefusal | N
             # promise the room an automatic reopening nobody has confirmed.
             return RoundRefusal(_ROUND5_WARMING_HEADLINE, detail)
 
-    presence = signals.presence
     if (
         racing_aws
         and presence is not None
+        and not scoped
         and presence.state == PRESENCE_MISSING
     ):
         # Only a *verified* absence refuses. `unverified` and `never_checked` are

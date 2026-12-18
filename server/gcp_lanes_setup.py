@@ -17,18 +17,19 @@ order Phase 0 (2026-11-09) learned it (GCP design 6.4, 6.6 and 8.3 step 7):
   (`round6_aws_lifecycle.source_statements`), through a publication and a `pgoutput` slot the
   replication role owns (AlloyDB's `postgres` is not a superuser, FINDINGS 16). The stream is
   created paused-to-be: it starts once here, backfills the baseline order, its first file is
-  waited for, the merge batch turns the files into the Delta history, Unity Catalog registers the
+  waited for, the merge batch turns that file into the Delta history, Unity Catalog registers the
   history as an external table **after** that first write (an empty `LOCATION` makes a table with
-  no columns, FINDINGS 22), and the stream is paused. The connection profile verifies the
-  instance against the certificate port 5432 presents where that is self-signed (FINDINGS 16),
-  and against the cluster's root CA where the port presents a chain (2026-12-09), chosen here
-  only when the profile is created.
+  no columns, FINDINGS 22), and the stream is paused even on failure. A retry uses the generation's
+  recorded cutoff and exact merge input, never all the files under the stream's prefix. The
+  connection profile verifies the instance against the certificate port 5432 presents where
+  that is self-signed (FINDINGS 16), and against the cluster's root CA where the port presents a
+  chain (2026-12-09), chosen here only when the profile is created.
 * **Each lane runs once, cold, before it is sealed,** and the seal names only what that run used.
   A lane whose run didn't land is left unsealed, and its round races Lakebase alone, saying so.
 * **Idempotent and resumable:** every step asks before it creates (a profile, a stream, a role, a
   publication, a slot, an object), so a run that stopped resumes at the step that stopped it. The
-  replication role's password is made once and kept in the generation, so a resumed run gives the
-  role the password the source profile it finds was made with.
+  replication role's password is made once and kept in the generation. A run that finds the
+  source profile checks that password by logging in as the role, without resetting it.
 
 The coordinator (`gcp_lifecycle.GcpSetup._rounds`) calls `lanes_terraform_vars` before its second
 apply, so the r4 and r6 clusters exist and the r6 instance admits Datastream's addresses, and then
@@ -45,22 +46,29 @@ import secrets
 import string
 import time
 import urllib.request
-from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from psycopg import sql
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from . import lifecycle
 from .gcp_api import DATASTREAM, GcpClient
 from .gcp_datastream import (
+    STREAM_ACTIVE_STATES,
+    STREAM_NOT_STARTED,
     STREAM_PAUSED,
     STREAM_RUNNING,
     DatastreamLaneError,
+    avro_objects,
     certificate_verifies,
     destination_profile_body,
+    first_avro_object,
     gs_split,
+    new_objects,
     server_certificate,
     server_verification_ca,
     set_stream_state,
@@ -68,6 +76,7 @@ from .gcp_datastream import (
     stream_body,
     stream_state,
     wait_for_new_object,
+    wait_stream_state,
 )
 from .gcp_lifecycle import (
     GcpSetupError,
@@ -116,10 +125,16 @@ ROUND6_REPLICATION_ROLE = "round6_replication"
 ROUND6_PUBLICATION = "anti_demo_round6"
 ROUND6_SLOT = "anti_demo_round6"
 ROUND6_HISTORY_TABLE = "live_orders_alloydb_history"
-#: The replication role's password, kept in the generation beside the admin's: Datastream keeps
-#: the password a source profile was made with, and a run that finds the profile reuses it as it
-#: is (`ensure_connection_profile`), so every run gives the role this same one.
+#: Datastream keeps the password its profile was made with. Once that profile exists, the
+#: generation's copy is required: an earlier backfill cannot prove the next login will work.
 ROUND6_REPLICATION_PASSWORD_FILE = "round6-replication-password"
+#: The original proof's lower bound, then the exact GCS generation submitted for merge.
+ROUND6_BACKFILL_RECORD = "round6-backfill.json"
+_MISSING_REPLICATION_PASSWORD = (
+    "Round 6's replication password is missing or blank. Restore this generation's original "
+    f"{ROUND6_REPLICATION_PASSWORD_FILE} before retrying; an existing Datastream source "
+    "profile cannot use a replacement."
+)
 #: Where the stream writes: joined to the destination profile's root, the bucket's `datastream`
 #: prefix. The history lives where `gcp_spark.history_location` says, which the App recomputes.
 STREAM_PATH = "/round6"
@@ -146,6 +161,8 @@ DATASTREAM_AGENT_ROLES: tuple[str, ...] = (
 #: the lane broken. The stream's first start took 138 s and its first file 24 s.
 PROOF_BOUND_SECONDS = 1800.0
 PROOF_POLL_SECONDS = 10.0
+#: A lost START response may precede a first start (138 s) or a resume (66 s).
+PROOF_START_RECOVERY_SECONDS = 180.0
 OPERATION_BOUND_SECONDS = 900.0
 #: How much of a failed operation's validations its error carries (`_failed_validations`).
 _VALIDATIONS_TEXT_LIMIT = 400
@@ -223,13 +240,20 @@ def new_role_password() -> str:
             return candidate
 
 
-def kept_role_password(path: Path) -> str:
+def kept_role_password(path: Path, *, create: bool = True) -> str:
     """A role password made once and kept at `path`, readable by this user alone, as the admin
-    password is (`gcp_lifecycle._private`); every later run reads the same one."""
+    password is (`gcp_lifecycle._private`). Only a new source profile permits creation."""
 
-    if not path.exists():
-        _private(path, new_role_password())
-    return path.read_text(encoding="utf-8").strip()
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        if not create:
+            raise GcpLaneSetupError(_MISSING_REPLICATION_PASSWORD) from None
+        value = new_role_password()
+        _private(path, value)
+    if not value:
+        raise GcpLaneSetupError(_MISSING_REPLICATION_PASSWORD)
+    return value
 
 
 def sha256_of(data: bytes) -> str:
@@ -345,8 +369,7 @@ def cluster_batch_arguments(
     return round4_batch_arguments(
         source_location=source_location, version=version, table_id=table_id,
         host=cluster.public_ip, port=cluster.port, database=database, user=cluster.admin_login,
-        # The seal carries the Secret Manager id (`<installation>-alloydb-password`); the
-        # secret-scope key ADMIN_PASSWORD_SECRET is the App's name for the same value.
+        # Pass the Secret Manager ID, never the password.
         password_secret=password_secret_version(project_id, cluster.password_secret))
 
 
@@ -369,22 +392,37 @@ def prove_batch(
     job: SparkBatchJob, batch: str, body: Mapping[str, Any], label: str, *,
     echo: Callable[[str], None], sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    already_written: Callable[[], bool] | None = None,
 ) -> None:
-    """One cold batch to its end; raises unless it SUCCEEDED."""
+    """One cold batch to its end, unless an earlier attempt committed the write already."""
 
     job.park()
-    job.start(batch, body)
-    started = clock()
-    echo(f"PROVE {label}: batch {batch} submitted cold")
-    while True:
-        run = job.run(batch)
-        if run.ended:
-            break
-        if clock() - started > PROOF_BOUND_SECONDS:
+    # An interrupted run's batch could have committed while the park waited for it to end.
+    if already_written is not None and already_written():
+        echo(f"REUSE {label}'s existing Delta commit; checking the history")
+        return
+    try:
+        job.start(batch, body)
+        started = clock()
+        echo(f"PROVE {label}: batch {batch} submitted cold")
+        while True:
+            run = job.run(batch)
+            if run.ended:
+                break
+            if clock() - started >= PROOF_BOUND_SECONDS:
+                raise GcpLaneSetupError(f"{label}'s proof batch was still {run.state} after "
+                                        f"{PROOF_BOUND_SECONDS:.0f}s")
+            sleep(PROOF_POLL_SECONDS)
+    except BaseException as failure:
+        # A lost submit response or a failed poll doesn't stop a billable batch.
+        try:
             job.park()
-            raise GcpLaneSetupError(f"{label}'s proof batch was still {run.state} after "
-                                    f"{PROOF_BOUND_SECONDS:.0f}s")
-        sleep(PROOF_POLL_SECONDS)
+        except Exception as cleanup:
+            warning = f"WARNING Could not confirm proof batch {batch} stopped: {cleanup}"
+            failure.add_note(warning)
+            with suppress(Exception):
+                echo(warning)
+        raise
     if run.state != "SUCCEEDED":
         reason = f": {run.message}" if run.message else ""
         raise GcpLaneSetupError(f"{label}'s proof batch {batch} ended {run.state}{reason}")
@@ -543,6 +581,15 @@ def _wait(api: GcpClient, service: str, operation: Mapping[str, Any], what: str)
     return detail
 
 
+def _create_connection_profile(
+    api: GcpClient, region: str, profile: str, body: Mapping[str, Any], *,
+    echo: Callable[[str], None],
+) -> None:
+    echo(f"CREATE Datastream connection profile {profile}")
+    _wait(api, DATASTREAM, api.create_connection_profile(region, profile, body),
+          f"connection profile {profile}")
+
+
 def ensure_connection_profile(
     api: GcpClient, region: str, profile: str,
     body: Mapping[str, Any] | Callable[[], Mapping[str, Any]], *,
@@ -554,10 +601,8 @@ def ensure_connection_profile(
 
     if api.get_connection_profile(region, profile) is None:
         built = body() if callable(body) else body
-        echo(f"CREATE Datastream connection profile {profile}")
-        _wait(api, DATASTREAM, api.create_connection_profile(region, profile, built),
-              f"connection profile {profile}")
-    return f"{api.connection_profile_path(region, profile)}"
+        _create_connection_profile(api, region, profile, built, echo=echo)
+    return api.connection_profile_path(region, profile)
 
 
 def ensure_stream(
@@ -576,10 +621,284 @@ def ensure_stream(
     return state
 
 
+def _settle_start(api: GcpClient, region: str, stream: str, state: str) -> str:
+    if state == "STARTING":
+        return wait_stream_state(api, region, stream, (STREAM_RUNNING, STREAM_PAUSED),
+                                 bound_seconds=PROOF_START_RECOVERY_SECONDS)
+    return state
+
+
+def _owned_stream(
+    api: GcpClient, manifest: DemoManifest, stream: str,
+) -> dict[str, Any] | None:
+    """A derived name is only a candidate. Require the creation labels and full live path."""
+
+    gcp = _gcp(manifest)
+    refusal = f"Cannot verify ownership of Datastream stream {stream}"
+    if api.project != gcp.project_id or not manifest.run_id.strip() or not manifest.owner.strip():
+        raise GcpLaneSetupError(refusal)
+    current = api.get_stream(gcp.region, stream)
+    if current is None:
+        return None
+    if not isinstance(current, Mapping) or "error" in current:
+        raise GcpLaneSetupError(refusal)
+    name = current.get("name")
+    # Datastream may return the project's number instead of its ID.
+    if isinstance(name, str) and (alias := re.match(r"projects/([0-9]+)/", name)):
+        if alias[1] != api.project_number():
+            raise GcpLaneSetupError(refusal)
+        name = f"projects/{gcp.project_id}/{name[alias.end():]}"
+    labels = current.get("labels")
+    expected = gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at)
+    if (name != api.stream_path(gcp.region, stream) or not isinstance(labels, Mapping)
+            or labels.get("anti-demo-round") != "r6"
+            or any(labels.get(key) != expected[key] for key in (
+                "anti-demo-run-id", "owner", "managed-by"))):
+        raise GcpLaneSetupError(refusal)
+    return current
+
+
+def _pause_proof_stream(
+    api: GcpClient, manifest: DemoManifest, stream: str, *,
+    allow_unstarted: bool, echo: Callable[[str], None],
+) -> None:
+    region = _gcp(manifest).region
+    current = _owned_stream(api, manifest, stream)
+    if allow_unstarted and (current is None or current.get("state") == STREAM_NOT_STARTED):
+        return
+    state = str((current or {}).get("state") or "")
+    if state == "STARTING":
+        state = _settle_start(api, region, stream, state)
+        if (_owned_stream(api, manifest, stream) or {}).get("state") != state:
+            raise GcpLaneSetupError(f"the state of stream {stream} changed before pause")
+    if state in STREAM_ACTIVE_STATES:
+        set_stream_state(api, region, stream, STREAM_PAUSED)
+        if (_owned_stream(api, manifest, stream) or {}).get("state") != STREAM_PAUSED:
+            raise GcpLaneSetupError(f"the stream {stream} is not confirmed PAUSED")
+        with suppress(Exception):
+            echo(f"PAUSED Datastream stream {stream} between bouts")
+    elif state != STREAM_PAUSED:
+        raise GcpLaneSetupError(f"the stream {stream} is {state or 'UNKNOWN'}, not PAUSED")
+
+
+def park_inherited_round6(
+    api: GcpClient, manifest: DemoManifest, *, echo: Callable[[str], None] = print,
+) -> None:
+    """Stop an interrupted proof before even the seed or Round 4 can fail on the next run.
+
+    A sealed cluster gives the candidate name, and a sealed lane belongs to the App.
+    """
+
+    gcp = _gcp(manifest)
+    if gcp.round6 is not None or "r6" not in gcp.clusters:
+        return
+    stream = f"{gcp.clusters['r6'].cluster}-stream"
+    _pause_proof_stream(api, manifest, stream, allow_unstarted=True, echo=echo)
+
+
+@contextmanager
+def _park_after_proof(
+    api: GcpClient, manifest: DemoManifest, stream: str, *, echo: Callable[[str], None],
+) -> Iterator[Callable[[], None]]:
+    """Track this attempt's START as well as a stream inherited running from an earlier one."""
+
+    region = _gcp(manifest).region
+    _owned_stream(api, manifest, stream)  # refuse a collision before touching even the source
+    pending_start = False
+
+    def start() -> None:
+        nonlocal pending_start
+        echo(f"START Datastream stream {stream} (a first start took 138 s in Phase 0)")
+        current = _owned_stream(api, manifest, stream)
+        if not current or current.get("state") not in (STREAM_PAUSED, STREAM_NOT_STARTED):
+            raise GcpLaneSetupError(f"the state of stream {stream} changed before START")
+        pending_start = True
+        set_stream_state(api, region, stream, STREAM_RUNNING)
+        pending_start = False  # the start was observed RUNNING
+
+    failure: BaseException | None = None
+    try:
+        yield start
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            if pending_start:
+                # A lost response doesn't cancel the request. NOT_STARTED or PAUSED can still
+                # be the pre-request state, and a pause during STARTING can be refused.
+                with suppress(Exception):
+                    echo(f"CHECK Datastream stream {stream}: waiting for an unconfirmed START")
+                wait_stream_state(api, region, stream, (STREAM_RUNNING,),
+                                  bound_seconds=PROOF_START_RECOVERY_SECONDS)
+                pending_start = False
+            _pause_proof_stream(api, manifest, stream, allow_unstarted=failure is not None,
+                                echo=echo)
+        except Exception as cleanup:
+            reason = " after an unconfirmed START" if pending_start else ""
+            warning = (f"WARNING Could not confirm Datastream stream {stream} is PAUSED{reason}: "
+                       f"{cleanup}. Check the stream; it may still be running.")
+            # The CLI prints only the original exception's message, not its notes.
+            with suppress(Exception):
+                echo(warning)
+            if failure is None:
+                raise
+            failure.add_note(warning)
+
+
+class _BackfillRecord(BaseModel):
+    """Persist the cutoff before START, the file before parking, and intent before submit."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    scope: dict[str, str]
+    since: AwareDatetime
+    avro: tuple[str, str] | None = None  # object name, immutable GCS generation
+    merge_requested: bool = False
+
+    def save(self, path: Path | None) -> None:
+        if path is not None:
+            _private(path, self.model_dump_json(indent=2) + "\n")
+
+    @classmethod
+    def read(cls, path: Path | None) -> _BackfillRecord | None:
+        if path is None:
+            return None
+        try:
+            return cls.model_validate_json(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            raise GcpLaneSetupError(f"invalid Round 6 backfill record: {path.name}") from None
+
+
+def _avro_generation(api: GcpClient, bucket: str, item: Mapping[str, Any]) -> str:
+    """Read the generation omitted by list_objects and guard against a replacement."""
+
+    name = item["name"]
+    # Spark accepts globs and normalizes paths. Its single input must be a literal file.
+    if re.search(r"[\\*?{}\[\]#%]", name) or any(p in ("", ".", "..") for p in name.split("/")):
+        raise GcpLaneSetupError("Round 6's Avro file is not a literal Spark path")
+    current = api.get_object(bucket, name) or {}
+    generation = str(current.get("generation") or "")
+    if (current.get("name") != name or current.get("timeCreated") != item["timeCreated"]
+            or str(current.get("size")) != str(item.get("size"))
+            or not re.fullmatch(r"[1-9][0-9]*", str(current.get("size")))
+            or not re.fullmatch(r"[1-9][0-9]*", generation)):
+        raise GcpLaneSetupError("Round 6's Avro file is missing, changed or incomplete")
+    return generation
+
+
+def _round6_backfill(
+    api: GcpClient, manifest: DemoManifest, stream: str, state: str, output_prefix: str,
+    since: datetime, *, record_file: Path | None, start: Callable[[], None],
+    echo: Callable[[str], None],
+) -> tuple[_BackfillRecord, dict[str, Any], str]:
+    """Only this run's backfill can be replayed. A paused stream by itself proves nothing."""
+
+    bucket, prefix = gs_split(output_prefix)
+    region = _gcp(manifest).region
+    state = _settle_start(api, region, stream, state)
+    if state not in (STREAM_NOT_STARTED, STREAM_PAUSED, STREAM_RUNNING):
+        raise GcpLaneSetupError(f"cannot prove Round 6: stream {stream} is {state or 'UNKNOWN'}")
+
+    current = _owned_stream(api, manifest, stream) or {}
+    if current.get("state") != state:
+        raise GcpLaneSetupError(f"the state of stream {stream} changed before proof")
+    try:
+        created = datetime.fromisoformat(str(current.get("createTime")))
+    except ValueError:
+        raise GcpLaneSetupError(f"cannot identify the creation time of stream {stream}") from None
+    if created.tzinfo is None or since.tzinfo is None:
+        raise GcpLaneSetupError("Round 6 needs timezone-aware stream and proof times")
+    since = max(created, since)
+    scope = {"run_id": manifest.run_id, "region": region, "stream": stream,
+             "created": current["createTime"], "output_prefix": output_prefix}
+    record = _BackfillRecord.read(record_file)
+    if record is not None and (record.scope != scope or not created <= record.since <= since
+                               or (record.merge_requested and not record.avro)):
+        raise GcpLaneSetupError("Round 6's backfill record does not match this stream and run")
+    first = None
+    if record is None or state == STREAM_NOT_STARTED:
+        # A file already there can't be this START's, even with clock skew. On a genuinely
+        # new stream ignore older leftovers: the batch will be pinned to the new file alone.
+        existing = avro_objects(api, bucket, prefix)
+        if existing and state != STREAM_NOT_STARTED:
+            raise GcpLaneSetupError("cannot prove the existing Round 6 backfill belongs to this "
+                                    f"start; restore the original {ROUND6_BACKFILL_RECORD}")
+        if new_objects(existing, since):
+            raise GcpLaneSetupError("Round 6's Avro file predates START despite its timestamp")
+    elif record.avro:
+        # Once selected, the original file is unambiguous even if CDC later wrote other files.
+        previous = [item for item in avro_objects(api, bucket, prefix)
+                    if item["name"] == record.avro[0]]
+        matches = new_objects(previous, record.since)
+        if len(matches) != 1:
+            raise GcpLaneSetupError("Round 6's recorded Avro file is missing or ambiguous")
+        first = matches[0]
+    else:
+        # An interrupted START may have delivered the one file before we saw its response.
+        try:
+            first = first_avro_object(api, bucket, prefix, record.since, require_single=True)
+        except DatastreamLaneError as error:
+            raise GcpLaneSetupError(str(error)) from error
+    if first is None or record is None:
+        if record is not None and record.avro:
+            raise GcpLaneSetupError("Round 6's recorded Avro file is missing")
+        record = _BackfillRecord(scope=scope, since=since)
+        record.save(record_file)
+        if state != STREAM_RUNNING:
+            start()
+        echo("WAIT  the stream's first Avro file")
+        try:
+            first = wait_for_new_object(api, bucket, prefix, since, require_single=True)
+        except DatastreamLaneError as error:
+            raise GcpLaneSetupError(f"Round 6's stream: {error}") from error
+        action = "OK   "
+    else:
+        action = "REUSE"
+    deadline = record.since + timedelta(seconds=PROOF_BOUND_SECONDS)
+    if not record.since <= datetime.fromisoformat(first["timeCreated"]) <= deadline:
+        raise GcpLaneSetupError("Round 6's Avro file is outside its proof window")
+    generation = _avro_generation(api, bucket, first)
+    selected = (first["name"], generation)
+    if record.avro is None:
+        record = record.model_copy(update={"avro": selected})
+        record.save(record_file)
+    elif record.avro != selected:
+        raise GcpLaneSetupError("Round 6's recorded Avro file has changed")
+    echo(f"{action} Datastream Avro file {first['name']} from {first['timeCreated']}")
+    return record, first, generation
+
+
+def _register_round6_history(
+    manifest: DemoManifest, warehouse_id: str, history: str, target: str,
+) -> None:
+    """A commit alone isn't proof. Register it and read the baseline, even on a retry."""
+
+    profile = manifest.databricks.profile
+    lifecycle._sql_statement(profile, warehouse_id, history_table_statement(history, target))
+    quoted = ".".join(f"`{part}`" for part in history.split("."))
+    order_id, sku, store, quantity, total, status, nonce = BASELINE_ROW
+    rows = lifecycle._sql_rows(lifecycle._sql_statement(
+        profile, warehouse_id,
+        f"SELECT count(CASE WHEN order_id = '{order_id}' "
+        f"AND proof_nonce = '{nonce}' AND sku = '{sku}' AND store = '{store}' "
+        f"AND quantity = {quantity} AND total_cents = {total} AND status = '{status}' "
+        f"THEN 1 END) AS n FROM {quoted} HAVING count(*) = 1"))
+    if len(rows) != 1 or str(rows[0].get("n")) != "1":
+        raise GcpLaneSetupError("Round 6's history must hold exactly one baseline order")
+    app = manifest.round4.app_service_principal_client_id if manifest.round4 else ""
+    if app:
+        lifecycle._sql_statement(profile, warehouse_id,
+                                 f"GRANT SELECT ON TABLE {quoted} TO `{app}`")
+
+
 def ensure_round6_lane(
     api: GcpClient, manifest: DemoManifest, outputs: Mapping[str, Any], *,
     warehouse_id: str, password: str, echo: Callable[[str], None],
     replication_password: str | None = None,
+    replication_password_file: Path | None = None,
+    backfill_record: Path | None = None,
     certificate: Callable[[str, int], str] = server_certificate,
     verifies: Callable[[str, int, str], bool] = certificate_verifies,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -587,25 +906,16 @@ def ensure_round6_lane(
     """Round 6's AlloyDB lane, proven by one start, one file and one merge that land the baseline
     order in the Delta history Unity Catalog reads; the stream is left paused.
 
-    `replication_password` is the replication role's, the same on every run (`install_lanes`
-    keeps it in the generation): the role is given it each time and the source profile is made
-    with it once, so a run that finds the profile finds it holding the role's password. Without
-    one, a new password is made, which only a run that makes the source profile may use."""
+    `install_lanes` supplies the generation's `replication_password_file`; direct callers can
+    supply the same `replication_password` instead. Neither may generate a replacement while
+    Datastream retains the original source profile. A `backfill_record` beside the password file
+    (or explicitly supplied by a direct caller) is required to reuse an earlier file or commit."""
 
     gcp = _gcp(manifest)
-    if manifest.round6 is None:
-        raise GcpLaneSetupError("Round 6's AlloyDB lane needs Round 6's Lakebase seal first")
     cluster = _lane_cluster(manifest, "r6")
-    if not cluster.public_ip:
-        raise GcpLaneSetupError("the r6 instance has no public address for Datastream to reach")
-    prefixes = _output(outputs, "bucket_prefixes")
-    database = manifest.databricks.database
-    if replication_password is None:
-        replication_password = new_role_password()
-    table = sql.Identifier(ROUND6_SCHEMA, ROUND6_TABLE)
-    role = sql.Identifier(ROUND6_REPLICATION_ROLE)
+    stream = f"{cluster.cluster}-stream"
 
-    async def source() -> None:
+    async def source(*, create_profile: bool) -> None:
         connection = await lifecycle._connect(alloydb_material(
             manifest, "r6", password, database=database), autocommit=True)
         async with connection:
@@ -618,12 +928,23 @@ def ensure_round6_lane(
                     "ON CONFLICT (order_id) DO NOTHING").format(table), BASELINE_ROW)
                 await cursor.execute(sql.SQL("DELETE FROM {} WHERE order_id <> %s").format(table),
                                      (ROUND6_BASELINE_ORDER_ID,))
-                await cursor.execute("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s",
-                                     (ROUND6_REPLICATION_ROLE,))
-                verb = "ALTER" if await cursor.fetchone() else "CREATE"
+                # ON CONFLICT doesn't repair an existing order with a different payload. A
+                # previously committed history mustn't hide a source that is no longer exact.
                 await cursor.execute(sql.SQL(
-                    f"{verb} ROLE {{}} LOGIN REPLICATION PASSWORD {{}}").format(
-                    role, sql.Literal(replication_password)))
+                    "SELECT 1 FROM {} HAVING count(*) <> 1 OR count(*) FILTER (WHERE "
+                    "(order_id, sku, store, quantity, total_cents, status, proof_nonce) = "
+                    "(%s, %s, %s, %s, %s, %s, %s)) <> 1").format(table), BASELINE_ROW)
+                if await cursor.fetchone() is not None:
+                    raise GcpLaneSetupError("Round 6's source is not at its exact baseline")
+                # On reuse, slot() must authenticate with the saved password, not one we just
+                # wrote over the role's. Datastream would still have the original.
+                if create_profile:
+                    await cursor.execute("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s",
+                                         (ROUND6_REPLICATION_ROLE,))
+                    verb = "ALTER" if await cursor.fetchone() else "CREATE"
+                    await cursor.execute(sql.SQL(
+                        f"{verb} ROLE {{}} LOGIN REPLICATION PASSWORD {{}}").format(
+                        role, sql.Literal(replication_password)))
                 await cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
                     sql.Identifier(database), role))
                 await cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
@@ -650,19 +971,6 @@ def ensure_round6_lane(
                         "SELECT pg_create_logical_replication_slot(%s, 'pgoutput')",
                         (ROUND6_SLOT,))
 
-    echo("CREATE/VERIFY Round 6's source, at its baseline, its replication role, publication "
-         "and slot on r6")
-    asyncio.run(source())
-    asyncio.run(slot())
-
-    labels = gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at)
-    labels = {**labels, "anti-demo-round": "r6"}
-    source_profile = f"{cluster.cluster}-source"
-    destination_profile = f"{cluster.cluster}-bucket"
-    stream = f"{cluster.cluster}-stream"
-    root_path = f"/{str(prefixes['datastream']).strip('/')}"
-    host = cluster.public_ip
-
     def source_body() -> dict[str, Any]:
         # The CA is chosen only to create the profile: a run that finds it reads nothing new.
         echo(f"READ  the r6 instance's certificate from {host}:{cluster.port}")
@@ -676,63 +984,107 @@ def ensure_round6_lane(
             port=cluster.port, username=ROUND6_REPLICATION_ROLE, password=replication_password,
             database=database, ca_certificate=pem, labels=labels)
 
-    source_name = ensure_connection_profile(api, gcp.region, source_profile, source_body,
-                                            echo=echo)
-    # Datastream's agent exists once the API has been used; the first profile does that.
-    ensure_datastream_agent_roles(api, gcp.bucket, echo=echo)
-    destination_name = ensure_connection_profile(api, gcp.region, destination_profile,
-                                                 destination_profile_body(
-        display_name=f"Lakebase Anti-Demo {manifest.run_id} bucket", bucket=gcp.bucket,
-        root_path=root_path, labels=labels), echo=echo)
-    state = ensure_stream(api, gcp.region, stream, stream_body(
-        display_name=f"Lakebase Anti-Demo {manifest.run_id} Round 6", source_profile=source_name,
-        destination_profile=destination_name, schema=ROUND6_SCHEMA, table=ROUND6_TABLE,
-        publication=ROUND6_PUBLICATION, replication_slot=ROUND6_SLOT, path=STREAM_PATH,
-        labels=labels), echo=echo)
-    output_prefix = f"gs://{gcp.bucket}{root_path}{STREAM_PATH}/"
+    with _park_after_proof(api, manifest, stream, echo=echo) as start:
+        if manifest.round6 is None:
+            raise GcpLaneSetupError("Round 6's AlloyDB lane needs Round 6's Lakebase seal first")
+        if not cluster.public_ip:
+            raise GcpLaneSetupError("the r6 instance has no public address for Datastream to reach")
+        host = cluster.public_ip
+        database = manifest.databricks.database
+        table = sql.Identifier(ROUND6_SCHEMA, ROUND6_TABLE)
+        role = sql.Identifier(ROUND6_REPLICATION_ROLE)
+        labels = gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at)
+        labels = {**labels, "anti-demo-round": "r6"}
+        source_profile = f"{cluster.cluster}-source"
+        destination_profile = f"{cluster.cluster}-bucket"
+        prefixes = _output(outputs, "bucket_prefixes")
+        root_path = f"/{str(prefixes['datastream']).strip('/')}"
+        target = sealed_history_location(manifest, outputs)
+        history = history_table_full_name(manifest)
+        create_profile = api.get_connection_profile(gcp.region, source_profile) is None
+        if replication_password_file is not None:
+            if replication_password is not None:
+                raise ValueError("supply the replication password or its file, not both")
+            if backfill_record is None:
+                backfill_record = replication_password_file.with_name(ROUND6_BACKFILL_RECORD)
+            replication_password = kept_role_password(replication_password_file,
+                                                      create=create_profile)
+        elif replication_password is None and create_profile:
+            replication_password = new_role_password()
+        if not replication_password or not replication_password.strip():
+            raise GcpLaneSetupError(_MISSING_REPLICATION_PASSWORD)
+        echo("CREATE/VERIFY Round 6's source, at its baseline, its replication role, publication "
+             "and slot on r6")
+        asyncio.run(source(create_profile=create_profile))
+        asyncio.run(slot())
 
-    merge_bytes = ROUND6_JOB.read_bytes()
-    merge_file = ensure_object(api, gcp.bucket, f"{prefixes['spark_jobs']}/{ROUND6_JOB.name}",
-                               merge_bytes, content_type="text/x-python", echo=echo)
-    target = sealed_history_location(manifest, outputs)
-    history = history_table_full_name(manifest)
+        # The same lookup decides both writes. If a profile appeared after we chose a new
+        # password, its create must fail rather than silently adopting a different login.
+        if create_profile:
+            _create_connection_profile(api, gcp.region, source_profile, source_body(), echo=echo)
+        source_name = api.connection_profile_path(gcp.region, source_profile)
+        # Datastream's agent exists once the API has been used; the first profile does that.
+        ensure_datastream_agent_roles(api, gcp.bucket, echo=echo)
+        destination_name = ensure_connection_profile(
+            api, gcp.region, destination_profile, destination_profile_body(
+                display_name=f"Lakebase Anti-Demo {manifest.run_id} bucket", bucket=gcp.bucket,
+                root_path=root_path, labels=labels), echo=echo)
+        state = ensure_stream(api, gcp.region, stream, stream_body(
+            display_name=f"Lakebase Anti-Demo {manifest.run_id} Round 6",
+            source_profile=source_name, destination_profile=destination_name,
+            schema=ROUND6_SCHEMA, table=ROUND6_TABLE, publication=ROUND6_PUBLICATION,
+            replication_slot=ROUND6_SLOT, path=STREAM_PATH, labels=labels), echo=echo)
+        output_prefix = f"gs://{gcp.bucket}{root_path}{STREAM_PATH}/"
+        merge_bytes = ROUND6_JOB.read_bytes()
+        merge_file = ensure_object(api, gcp.bucket, f"{prefixes['spark_jobs']}/{ROUND6_JOB.name}",
+                                   merge_bytes, content_type="text/x-python", echo=echo)
 
-    # The proof: start (or resume) the stream, see its first file, merge, register, read, pause.
-    since = now()
-    if state != STREAM_RUNNING:
-        echo(f"START Datastream stream {stream} (a first start took 138 s in Phase 0)")
-        set_stream_state(api, gcp.region, stream, STREAM_RUNNING)
-    bucket, prefix = gs_split(output_prefix)
-    echo("WAIT  the stream's first file")
-    try:
-        first = wait_for_new_object(api, bucket, prefix, since)
-    except DatastreamLaneError as error:
-        raise GcpLaneSetupError(f"Round 6's stream wrote nothing: {error}") from error
-    echo(f"OK    first file {first.get('name')}")
-    subnet = f"projects/{gcp.project_id}/regions/{gcp.region}/subnetworks/{gcp.subnet}"
-    job = SparkBatchJob(api, gcp.region, run_id=manifest.run_id, round_key="r6")
-    body = batch_body(
-        job_file=merge_file,
-        args=round6_merge_arguments(source=output_prefix, target=target,
-                                    since="1970-01-01T00:00:00Z", run_seconds=0),
-        service_account=gcp.spark_service_account, subnet=subnet,
-        labels=job.labels("round6-proof"))
-    prove_batch(job, batch_id("adr6-proof", f"{since:%Y%m%d-%H%M%S}"), body,
-                "Round 6's merge batch", echo=echo)
-    profile = manifest.databricks.profile
-    lifecycle._sql_statement(profile, warehouse_id, history_table_statement(history, target))
-    quoted = ".".join(f"`{part}`" for part in history.split("."))
-    rows = lifecycle._sql_rows(lifecycle._sql_statement(
-        profile, warehouse_id,
-        f"SELECT count(*) AS n FROM {quoted} WHERE order_id = '{ROUND6_BASELINE_ORDER_ID}'"))
-    if not rows or int(rows[0]["n"]) < 1:
-        raise GcpLaneSetupError("Round 6's proof didn't land the baseline order in the history")
-    app = manifest.round4.app_service_principal_client_id if manifest.round4 else ""
-    if app:
-        lifecycle._sql_statement(profile, warehouse_id,
-                                 f"GRANT SELECT ON TABLE {quoted} TO `{app}`")
-    echo(f"PAUSE Datastream stream {stream} between bouts")
-    set_stream_state(api, gcp.region, stream, STREAM_PAUSED)
+        started = now()
+        record, avro, generation = _round6_backfill(
+            api, manifest, stream, state, output_prefix, started,
+            record_file=backfill_record, start=start, echo=echo)
+        subnet = f"projects/{gcp.project_id}/regions/{gcp.region}/subnetworks/{gcp.subnet}"
+        job = SparkBatchJob(api, gcp.region, run_id=manifest.run_id, round_key="r6")
+        # Hadoop listFiles accepts a file as well as a directory. A timestamp on a directory
+        # would admit old inputs through Spark's skew margin or a later metadata update.
+        source_file = f"gs://{gcp.bucket}/{avro['name']}"
+        body = batch_body(
+            job_file=merge_file,
+            args=round6_merge_arguments(source=source_file, target=target,
+                                        since=record.since.isoformat(), run_seconds=0),
+            service_account=gcp.spark_service_account, subnet=subnet,
+            labels=job.labels("round6-proof"))
+
+        def committed() -> bool:
+            # This run's first and only pre-seal write is a single Delta transaction. Data
+            # files alone can be orphans; version zero survives a stop before UC registration.
+            bucket, prefix = gs_split(target)
+            first_commit = f"{prefix}/_delta_log/00000000000000000000.json"
+            commit = api.get_object(bucket, first_commit)
+            if commit is None:
+                return False
+            if (commit.get("name") != first_commit
+                    or not new_objects([commit], datetime.fromisoformat(avro["timeCreated"]))
+                    or not re.fullmatch(r"[1-9][0-9]*", str(commit.get("size")))):
+                raise GcpLaneSetupError("Round 6's Delta commit is stale or incomplete")
+            return True
+
+        def already_written() -> bool:
+            if _avro_generation(api, gcp.bucket, avro) != generation:
+                raise GcpLaneSetupError("Round 6's Avro file changed during batch park")
+            if committed():
+                if not record.merge_requested:
+                    raise GcpLaneSetupError("Round 6's Delta commit has no recorded proof submit")
+                return True
+            # Only after the park has ruled out a pre-existing commit can a retry adopt one.
+            record.model_copy(update={"merge_requested": True}).save(backfill_record)
+            return False
+
+        prove_batch(job, batch_id("adr6-proof", f"{started:%Y%m%d-%H%M%S}"), body,
+                    "Round 6's merge batch", echo=echo, already_written=already_written)
+        if _avro_generation(api, gcp.bucket, avro) != generation or not committed():
+            raise GcpLaneSetupError("Round 6's input changed or its Delta commit is missing")
+        _register_round6_history(manifest, warehouse_id, history, target)
     return GcpDatastreamLaneSeal(
         stream=stream, source_profile=source_profile, destination_profile=destination_profile,
         publication=ROUND6_PUBLICATION, replication_slot=ROUND6_SLOT, output_prefix=output_prefix,
@@ -754,6 +1106,7 @@ def install_lanes(
 
     if api is None:
         api = gcp_client(setup.inputs)
+    park_inherited_round6(api, manifest, echo=echo)
     if workspace is None:
         from databricks.sdk import WorkspaceClient
 
@@ -765,25 +1118,29 @@ def install_lanes(
     gcp = _gcp(manifest)
     if any(key not in gcp.clusters for key in LANE_ROUNDS):
         manifest = reseal_clusters(manifest, outputs)
+        if "r6" not in gcp.clusters:
+            park_inherited_round6(api, manifest, echo=echo)
         save_manifest(manifest, setup.generation.manifest)
+
+    def persist(key: str, lane: GcpSparkLaneSeal | GcpDatastreamLaneSeal) -> None:
+        # save_manifest validates and atomically replaces the on-disk snapshot. Don't let a
+        # failed save make a retry with the same in-memory manifest skip the incomplete lane.
+        updated = _gcp(manifest).model_copy(update={key: lane})
+        save_manifest(manifest.model_copy(update={"gcp": updated}), setup.generation.manifest)
+        manifest.gcp = updated
+
     echo("SEED  the base schema on the r4 and r6 clusters")
     asyncio.run(seed_lane_clusters(manifest, password))
     if _gcp(manifest).round4 is None:
         seal = ensure_round4_lane(api, manifest, outputs, workspace, warehouse_id=warehouse_id,
                                   password=password, echo=echo)
-        manifest.gcp = _gcp(manifest).model_copy(update={"round4": seal})
-        DemoManifest.model_validate(manifest.model_dump())
-        save_manifest(manifest, setup.generation.manifest)
+        persist("round4", seal)
         echo("SEALED Round 4's AlloyDB lane")
     if _gcp(manifest).round6 is None:
-        replication_password = kept_role_password(
-            setup.generation.root / ROUND6_REPLICATION_PASSWORD_FILE)
-        seal6 = ensure_round6_lane(api, manifest, outputs, warehouse_id=warehouse_id,
-                                   password=password, replication_password=replication_password,
-                                   echo=echo)
-        manifest.gcp = _gcp(manifest).model_copy(update={"round6": seal6})
-        DemoManifest.model_validate(manifest.model_dump())
-        save_manifest(manifest, setup.generation.manifest)
+        seal6 = ensure_round6_lane(
+            api, manifest, outputs, warehouse_id=warehouse_id, password=password, echo=echo,
+            replication_password_file=setup.generation.root / ROUND6_REPLICATION_PASSWORD_FILE)
+        persist("round6", seal6)
         echo("SEALED Round 6's AlloyDB lane")
     return manifest
 
@@ -806,6 +1163,7 @@ __all__ = [
     "JDBC_JAR_VERSION",
     "MAVEN_MIRRORS",
     "LANE_ROUNDS",
+    "ROUND6_BACKFILL_RECORD",
     "ROUND6_HISTORY_TABLE",
     "ROUND6_PUBLICATION",
     "ROUND6_REPLICATION_PASSWORD_FILE",
@@ -829,6 +1187,7 @@ __all__ = [
     "lanes_summary",
     "lanes_terraform_vars",
     "new_role_password",
+    "park_inherited_round6",
     "prove_batch",
     "refuse_unreadable_source",
     "reseal_clusters",

@@ -33,7 +33,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -214,6 +214,26 @@ class Round6RaceResult:
         return self.commit_skew_ms is None or self.commit_skew_ms <= COMMIT_SKEW_BOUND_MS
 
 
+@dataclass
+class Round6Readings:
+    """Per-bell history votes and separate checkout proofs, independent of progress."""
+
+    arm_id: str
+    order: LiveOrder
+    guardrail_order: LiveOrder
+    rung_at: datetime
+    commit_ack_ms: dict[str, float] = field(default_factory=dict)
+    outcomes: dict[str, LaneOutcome] = field(default_factory=dict)
+    guardrails: dict[str, Guardrail] = field(default_factory=dict)
+    failed_guardrails: set[str] = field(default_factory=set)
+    protocol: str = PROTOCOL
+
+    @property
+    def commit_skew_ms(self) -> float | None:
+        acks = self.commit_ack_ms.values()
+        return round(max(acks) - min(acks), 3) if len(acks) == 2 else None
+
+
 def new_bout_orders(baseline: LiveOrder) -> tuple[LiveOrder, LiveOrder]:
     """The bout's checkout and its guardrail: two new orders, each with a bout nonce."""
 
@@ -269,6 +289,7 @@ class Round6RaceEngine:
         self._clock_ns = clock_ns
         self._now = now
         self._sleep = sleep
+        self.readings: Round6Readings | None = None
         self._used_arms: set[str] = set()
         #: Every order this engine rang, until settling has removed it from every source.
         self._owned: dict[str, LiveOrder] = {}
@@ -345,6 +366,7 @@ class Round6RaceEngine:
         progress = _ProgressRelay(on_progress)
         clock = _Clock(self._clock_ns, self._clock_ns())
         rung_at = self._now()
+        readings = self.readings = Round6Readings(arm.arm_id, order, guardrail_order, rung_at)
         refused: dict[str, BaseException] = {}
         starts = {
             lane.lane_id: self._track(
@@ -354,7 +376,7 @@ class Round6RaceEngine:
             )
             for lane in self.lanes
         }
-        commit_ack: dict[str, float] = {}
+        commit_ack = readings.commit_ack_ms
         commits = {lane.lane_id: self._track(lane.commit(order)) for lane in self.lanes}
         for lane_id, commit in commits.items():
             commit.add_done_callback(
@@ -377,20 +399,34 @@ class Round6RaceEngine:
                     commits[lane.lane_id],
                     commit_ack,
                     progress.emit,
+                    readings,
                 ),
                 name=f"round6-verify-{lane.lane_id}",
             )
             for lane in self.lanes
         }
+
+        async def check_checkout(lane: Lane) -> None:
+            # The other history can keep polling long after this task finishes.
+            # Only a successful, exact read-back produces a Guardrail.
+            try:
+                checkout = await self._guardrail(lane, guardrail_order)
+                if not isinstance(checkout, Guardrail):
+                    raise Round6RaceError("The separate checkout produced no proof.")
+                readings.guardrails[lane.lane_id] = checkout
+            except Exception:
+                readings.failed_guardrails.add(lane.lane_id)
+                raise
+
         guards = {
             lane.lane_id: asyncio.create_task(
-                self._guardrail(lane, guardrail_order), name=f"round6-guardrail-{lane.lane_id}"
+                check_checkout(lane), name=f"round6-guardrail-{lane.lane_id}"
             )
             for lane in self.lanes
         }
         try:
             outcomes_list = await asyncio.gather(*pollers.values())
-            guardrails = dict(zip(guards, await asyncio.gather(*guards.values()), strict=True))
+            await asyncio.gather(*guards.values())
             await self._await_commits(commits)
             await progress.close()
         except BaseException:
@@ -399,18 +435,17 @@ class Round6RaceEngine:
             await asyncio.gather(*pollers.values(), *guards.values(), return_exceptions=True)
             progress.abort()
             raise
-        outcomes = {outcome.lane_id: outcome for outcome in outcomes_list}
         enriched: dict[str, LaneOutcome] = {}
-        for lane in self.lanes:
-            outcome = outcomes[lane.lane_id]
+        for lane, outcome in zip(self.lanes, outcomes_list, strict=True):
             try:
                 evidence = dict(await lane.evidence(order))
             except Exception as exc:  # noqa: BLE001 - diagnostics never change a verdict
                 LOGGER.warning("Round 6 %s evidence could not be read", lane.lane_id, exc_info=True)
                 evidence = {"evidence_error": type(exc).__name__}
-            enriched[lane.lane_id] = replace(outcome, evidence={**outcome.evidence, **evidence})
-        acks = [commit_ack[lane_id] for lane_id in self.lane_ids if lane_id in commit_ack]
-        skew = max(acks) - min(acks) if len(acks) == len(self.lanes) > 1 else None
+            enriched[lane.lane_id] = replace(
+                outcome, evidence={**outcome.evidence, **evidence}
+            )
+            readings.outcomes[lane.lane_id] = enriched[lane.lane_id]
         return Round6RaceResult(
             protocol=PROTOCOL,
             arm_id=arm.arm_id,
@@ -418,9 +453,9 @@ class Round6RaceEngine:
             guardrail_order=guardrail_order,
             rung_at=rung_at,
             commit_ack_ms=dict(commit_ack),
-            commit_skew_ms=None if skew is None else round(skew, 3),
+            commit_skew_ms=readings.commit_skew_ms,
             outcomes=enriched,
-            guardrails=guardrails,
+            guardrails=dict(readings.guardrails),
             resolution=resolve(enriched),
         )
 
@@ -493,6 +528,7 @@ class Round6RaceEngine:
         commit: asyncio.Future[Any],
         commit_ack: Mapping[str, float],
         report: Callable[[str, Round6Phase, str, float | None], None],
+        readings: Round6Readings,
     ) -> LaneOutcome:
         reads = 0
         last_negative_start_ns: int | None = None
@@ -516,7 +552,7 @@ class Round6RaceEngine:
                 if ack is not None or negative is not None
                 else None
             )
-            return LaneOutcome(
+            vote = LaneOutcome(
                 lane_id=lane.lane_id,
                 verified=verified,
                 elapsed_ms=clock.elapsed_ms(at_ns) if verified and at_ns is not None else None,
@@ -527,6 +563,12 @@ class Round6RaceEngine:
                 timed_out=timed_out,
                 bound_ms=self.lane_timeout_seconds * 1000 if timed_out else None,
             )
+            # A terminal vote precedes watcher cleanup, progress delivery and
+            # any diagnostics. None of those waits can extend this lane's clock.
+            readings.outcomes[lane.lane_id] = vote
+            if not verified:
+                report(lane.lane_id, Round6Phase.FAILED, failure or "Could not be measured", None)
+            return vote
 
         try:
             while True:

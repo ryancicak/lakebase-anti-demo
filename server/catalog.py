@@ -335,7 +335,7 @@ ROUNDS = [
         comparison_kind=ComparisonKind.MEASURED,
         non_claims=[
             (
-                "Lakebase dispatches its first retained pooled client at the bell. If the bell "
+                "Lakebase dispatches its runner at the bell. If the bell "
                 "comes 30 seconds or more after the fight card was prepared, its runner first has "
                 "Lakebase answer one query on a direct connection, on Lakebase's clock, because "
                 "its compute suspends a minute after its last query. Native login, ordinary "
@@ -355,8 +355,8 @@ ROUNDS = [
                 "existing RDS Proxy, PgBouncer, and application pooling were not compared."
             ),
             (
-                "Each independent lane opens exactly 10,000 authenticated retained clients, "
-                "holds them for 30 seconds, and may spend up to "
+                "Each independent lane opens exactly 10,000 authenticated retained clients "
+                "in waves, holds them for 30 seconds, and may spend up to "
                 f"{MAX_RETRIES} retried logins during establishment. "
                 "All 64 sampled queries must succeed with no sample retries. "
                 "9,999 fails. Each lane owns a distinct physical c7i.2xlarge runner."
@@ -522,7 +522,7 @@ AZURE_ROUNDS = [
         },
         non_claims=[
             (
-                "Lakebase dispatches its first retained pooled client at the bell. If the bell "
+                "Lakebase dispatches its runner at the bell. If the bell "
                 "comes 30 seconds or more after the fight card was prepared, its runner first has "
                 "Lakebase answer one query on a direct connection, on Lakebase's clock, because "
                 "its compute suspends a minute after its last query. Native login, ordinary "
@@ -541,8 +541,8 @@ AZURE_ROUNDS = [
                 "compared."
             ),
             (
-                "Each independent lane opens exactly 10,000 authenticated retained clients, "
-                "holds them for 30 seconds, and may spend up to "
+                "Each independent lane opens exactly 10,000 authenticated retained clients "
+                "in waves, holds them for 30 seconds, and may spend up to "
                 f"{MAX_RETRIES} retried logins during establishment. "
                 "All 64 sampled queries must succeed with no sample retries. "
                 "9,999 fails. Each lane owns a distinct physical "
@@ -701,14 +701,17 @@ GCP_ROUNDS = [
         },
         non_claims=[
             (
-                "Lakebase dispatches its first retained pooled client immediately at the "
-                "bell. Native login, ordinary roles, capacity, credentials, and endpoint "
-                "bindings are prepared automatically backstage."
+                "Both databases start warm. During Prepare, the App wakes Lakebase and keeps "
+                "it awake on a separate direct connection, outside the clock. The bell "
+                "dispatches its runner to the included pooled endpoint."
             ),
             (
                 "The AlloyDB path performs 1 timed instance update: its managed connection pool "
                 "on, with its client limit raised to 10,100 in the same call. The cluster stands "
-                "warm, and its pool is proved off before the bell."
+                "warm, and its pool is proved off before the bell. Its clock includes the "
+                "runner's separate probe transaction and reply. The probe closes; retained "
+                "clients start only after the probe commits, the update succeeds and the "
+                "instance settings match."
             ),
             (
                 "AlloyDB's managed pool answers on the instance's private address only, so its "
@@ -731,10 +734,10 @@ GCP_ROUNDS = [
                 "compute does not resize under the ramp. It still scales to zero when idle."
             ),
             (
-                "Each independent lane opens exactly 10,000 authenticated retained clients, "
-                "holds them for 30 seconds, and may spend up to "
+                "Each independent lane opens exactly 10,000 authenticated retained clients "
+                "in waves, holds them for 30 seconds, and may spend up to "
                 f"{MAX_RETRIES} retried logins during establishment. "
-                "All 64 sampled queries must succeed with no sample retries. "
+                "All 64 sampled queries during the hold must succeed with no sample retries. "
                 "9,999 fails. Each lane owns a distinct physical "
                 f"{GCP_ROUND5_RUNNER_SIZE} runner."
             ),
@@ -791,7 +794,8 @@ GCP_ROUNDS = [
             (
                 "The Datastream stream and the Spark batch cold start at the bell, and the "
                 "AlloyDB lane's clock contains both starts. Lakebase's change feed is built into "
-                "the database and always on, so its side has nothing to start."
+                "the database and always on, so its side has nothing to start. The App requests "
+                "Datastream resume and submits Spark without waiting for the first file."
             ),
             (
                 "Datastream is Google's log-based change capture for PostgreSQL: it reads "

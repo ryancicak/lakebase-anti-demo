@@ -13,15 +13,19 @@ import base64
 import gzip
 import hashlib
 import json
+import threading
+from concurrent.futures import CancelledError
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from test_azure_round5_setup import Fence, MemoryJournal
 from test_gcp_round5_pool import FakeLakebase, wake
 
+from server import gcp_round5_runner
 from server.connection_fanin import evaluate_capacity_preflight
 from server.connection_spike_live import (
     FANIN_PROTOCOL,
@@ -62,9 +66,15 @@ from server.gcp_round5_pool import (
     AlloyDbPool,
     GcpConnectionSpikeSetupOrchestrator,
 )
-from server.gcp_round5_runner import Reply, gcp_runner_sha256
-from server.manager import RunManager
-from server.models import CompetitorId
+from server.gcp_round5_runner import (
+    Reply,
+    RunnerChannel,
+    RunnerInstallError,
+    RunnerTimeoutError,
+    gcp_runner_sha256,
+)
+from server.manager import InvalidStateError, RunManager
+from server.models import CompetitorId, Corner, RoundId, SessionCreate, SessionState
 from server.round5_control import (
     InMemoryRound5ControlStore,
     Round5ControlDispatcher,
@@ -83,6 +93,8 @@ from server.round5_warm import (
     Round5Variant,
     Round5WarmCoordinator,
     Round5WarmState,
+    WarmBellMarginError,
+    WarmStoreConflictError,
     round5_variant,
 )
 
@@ -235,12 +247,17 @@ def test_googles_failures_in_passing_are_retried_and_its_refusals_are_not() -> N
     retryable = GcpRound5WarmProvider._retryable
     assert retryable(GcpError("Google gave no answer to a GET"))
     assert retryable(GcpError("throttled", status=429))
+    assert retryable(GcpError("timed out", status=408))
     assert retryable(GcpError("gateway", status=504))
     assert retryable(GcpError("operation in flight", status=409))
     assert retryable(RuntimeError("wrapped").with_traceback(None)) is False
     wrapped = ConnectionSpikeLiveConfigurationError("x")
     wrapped.__cause__ = GcpError("gateway", status=503)
     assert retryable(wrapped)
+    wrapped.__cause__ = RunnerTimeoutError("watcher did not answer")
+    assert retryable(wrapped)
+    wrapped.__cause__ = RunnerInstallError("watcher answered with a malformed reply")
+    assert not retryable(wrapped)
     assert not retryable(GcpError("forbidden", status=403))
     assert not retryable(GcpError("not found", status=404))
 
@@ -539,7 +556,167 @@ async def test_with_no_warm_coordinator_the_arm_finds_no_launch_context() -> Non
         await path.close()
 
 
-async def test_once_the_warm_coordinator_has_run_the_arm_prepares_its_bout() -> None:
+@pytest.mark.parametrize("fault", ["no-answer", "execution-timeout", "bad-gzip", "refusal"])
+async def test_only_transient_preflight_faults_can_rewarm(
+        monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    path = ArmPath(coordinated=True)
+    coordinator = path.coordinator
+    assert coordinator is not None
+    request = path.google.request
+
+    def interrupt(vm: str, kind: str, payload: str, *, bound_seconds: float) -> Reply:
+        if kind != "harness" or vm != RUNNER_0:
+            return request(vm, kind, payload, bound_seconds=bound_seconds)
+        if fault == "no-answer":
+            raise RunnerTimeoutError("no answer")
+        if fault == "execution-timeout":
+            return Reply("harness-id", 124, "", "RUNNER_ERROR:request_timed_out")
+        if fault == "bad-gzip":
+            # gzip.BadGzipFile is an OSError, but the channel got a complete, invalid reply.
+            return RunnerChannel._decode(vm, "harness-id", "done:0", {
+                "harness-id__n": "1", "harness-id__o__0": base64.b64encode(b"bad").decode()})
+        return Reply("harness-id", 65, "RUNNER_ERROR:request_invalid", "")
+
+    try:
+        await coordinator.store.initialize()
+        monkeypatch.setattr(coordinator._random, "uniform", lambda *_args: 0.0)
+        monkeypatch.setattr(path.google, "request", interrupt)
+        await coordinator.run_one_cycle()
+        slot = await coordinator.store.read(Manifest.installation_id)
+        assert slot is not None and not path.residents.preloaded
+        if fault in {"bad-gzip", "refusal"}:
+            assert slot.state == Round5WarmState.BLOCKED
+            assert slot.last_error_code == "warm_baseline_unexpected"
+            return
+        assert slot.state == Round5WarmState.WARMING
+        assert slot.last_error_code == "warm_provider_retryable" and slot.next_retry_at is not None
+        monkeypatch.setattr(path.google, "request", request)
+        await coordinator.run_one_cycle()
+        ready = await coordinator.store.read(Manifest.installation_id)
+        assert ready is not None and ready.state == Round5WarmState.READY
+        assert sorted(path.residents.preloaded) == ["competitor", "lakebase"]
+    finally:
+        await path.close()
+
+
+@pytest.mark.parametrize("failure", ["setup", "lane"])
+async def test_failed_warm_cannot_dispatch_a_late_harness_after_retry_is_ready(
+        monkeypatch, failure) -> None:
+    path = ArmPath(coordinated=True)
+    coordinator = path.coordinator
+    assert coordinator is not None
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    delayed = []
+    check = GcpConnectionSpikeAdapter._preflight_runner
+
+    async def fail(*_args, **_kwargs):
+        await waiting.wait()
+        raise RunnerTimeoutError("watcher timed out")
+
+    async def preflight(adapter, clients):
+        if adapter.config.runner_instance_id == RUNNER_1:
+            delayed.append(asyncio.current_task())
+            waiting.set()
+            await resume.wait()
+        elif failure == "lane":
+            await fail()
+        await check(adapter, clients)
+
+    try:
+        await coordinator.store.initialize()
+        monkeypatch.setattr(coordinator._random, "uniform", lambda *_: 0.0)
+        async with asyncio.timeout(3):
+            with monkeypatch.context() as first:
+                first.setattr(GcpConnectionSpikeAdapter, "_preflight_runner", preflight)
+                if failure == "setup":
+                    first.setattr(GcpConnectionSpikeSetupOrchestrator, "warm", fail)
+                await coordinator.run_one_cycle()
+            assert coordinator.last_slot.last_error_code == "warm_provider_retryable"
+            assert not path.residents.preloaded
+            await coordinator.run_one_cycle()
+            assert coordinator.ring_ready
+            commands = list(path.google.requests)
+            resume.set()  # An orphaned first attempt would now dispatch against READY.
+            await asyncio.gather(*delayed, return_exceptions=True)
+            assert path.google.requests == commands
+            assert len(delayed) == 1 and delayed[0].cancelled()
+            assert commands.count((RUNNER_1, "harness")) == 1
+    finally:
+        resume.set()
+        await path.close()
+
+
+def test_cancelled_warm_withdraws_a_queued_harness_before_the_metadata_write(monkeypatch):
+    cancel, released = threading.Event(), threading.Event()
+
+    def acquire(*, timeout):
+        cancel.set()  # The warm failed while this request was waiting for the VM.
+        return True
+
+    lock = SimpleNamespace(acquire=acquire, release=released.set)
+    monkeypatch.setitem(gcp_round5_runner._REQUEST_LOCKS, ("us-west1-b", RUNNER_1), lock)
+    api = SimpleNamespace(set_metadata_item=lambda *_: pytest.fail("late harness write"))
+    channel = RunnerChannel(api, zone="us-west1-b")  # type: ignore[arg-type]
+    with pytest.raises(CancelledError):
+        gcp_round5_runner.run_runner_request(channel, RUNNER_1, encoded="QUJD", cancel_event=cancel)
+    assert released.is_set()
+
+
+@pytest.mark.parametrize("stop", ["failure", "cancel"])
+async def test_initial_warm_joins_a_submitted_harness_before_return(monkeypatch, stop):
+    path = ArmPath(coordinated=True)
+    coordinator = path.coordinator
+    assert coordinator is not None
+    loop = asyncio.get_running_loop()
+    submitted, draining = asyncio.Event(), asyncio.Event()
+    finish, settled = threading.Event(), threading.Event()
+
+    async def preflight(adapter, clients):
+        if adapter.config.runner_instance_id == RUNNER_0:
+            await submitted.wait()
+            if stop == "cancel":
+                await asyncio.Event().wait()
+            raise RunnerTimeoutError("other watcher timed out")
+
+    def harness(_channel, vm, *, encoded, cancel_event=None):
+        assert vm == RUNNER_1
+        loop.call_soon_threadsafe(submitted.set)
+        if cancel_event is not None and cancel_event.wait(4):
+            loop.call_soon_threadsafe(draining.set)
+        if finish.wait(4):
+            settled.set()
+        raise RunnerInstallError("a late failure must not replace the original error")
+
+    monkeypatch.setattr(GcpConnectionSpikeAdapter, "_preflight_runner", preflight)
+    monkeypatch.setattr("server.gcp_round5.run_runner_request", harness)
+    await coordinator.store.initialize()
+    cycle = asyncio.create_task(coordinator.run_one_cycle())
+    cycle.add_done_callback(lambda _: draining.set())
+    try:
+        async with asyncio.timeout(3):
+            await submitted.wait()
+            if stop == "cancel":
+                cycle.cancel()
+            await draining.wait()
+            assert not cycle.done()
+            assert path.engines[0]._lane_adapters["competitor"]._dispatch_lock.locked()
+            finish.set()
+            if stop == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await cycle
+            else:
+                await cycle
+                assert coordinator.last_slot.last_error_code == "warm_provider_retryable"
+            assert settled.is_set() and not path.residents.preloaded
+    finally:
+        finish.set()
+        cycle.cancel()
+        await asyncio.gather(cycle, return_exceptions=True)
+        await path.close()
+
+
+async def test_once_the_warm_coordinator_has_run_the_arm_prepares_its_bout(
+        monkeypatch: pytest.MonkeyPatch) -> None:
     # The arm's own path after one warm cycle: claim the READY slot, take the capsule's engine and
     # prove the start state (`verify_start_state`, then the setup orchestrator's `prepare`).
     path = ArmPath(coordinated=True)
@@ -565,6 +742,18 @@ async def test_once_the_warm_coordinator_has_run_the_arm_prepares_its_bout() -> 
         assert engine is capsule.variant_contexts[Round5Variant.ALLOYDB]
         assert engine in path.engines
         assert engine._setup_orchestrator._prepared == {BOUT: 7}
+        # Start-state verification binds the claim only. The background arm owns the wake
+        # and may stage the Lakebase resident only once that wake is held.
+        assert path.lakebase.events == []
+        staged: list[str] = []
+
+        async def stage(*, binding: Any, request: Any) -> None:
+            assert engine._setup_orchestrator._lakebase_wake.holding(BOUT)
+            staged.append(binding.lane_id)
+
+        monkeypatch.setattr(path.residents.transport, "stage", stage)
+        await engine.prepare(BOUT, 7)
+        assert staged == ["lakebase"]
         # As on AWS: no journal row, and the pool still off. Then the GCP edition's one addition:
         # the r5 Lakebase endpoint woken (one connection, SELECT 1, ACTIVE) and held for the bell.
         assert path.journal.rows == [] and path.google.switched == []
@@ -574,6 +763,311 @@ async def test_once_the_warm_coordinator_has_run_the_arm_prepares_its_bout() -> 
     finally:
         await path.close()
     assert path.lakebase.connections[0].closed
+
+
+@pytest.fixture
+async def warm_card(monkeypatch: pytest.MonkeyPatch):
+    path = ArmPath(coordinated=True)
+    try:
+        assert path.coordinator is not None
+        await path.coordinator.store.initialize()
+        await path.coordinator.run_one_cycle()
+        monkeypatch.setattr(path.residents.transport, "stage", AsyncMock())
+        card = await path.manager.create(SessionCreate(
+            competitor=CompetitorId.ALLOYDB_POSTGRES, primary_persona="sre",
+            corners=[Corner.PERFORMANCE], round_id=RoundId.SURVIVE_CONNECTION_SPIKE))
+        yield path, path.manager._records[card.id]
+    finally:
+        await path.close()
+
+
+@pytest.mark.parametrize("stop", ["timeout", "refusal", "cancel"])
+async def test_refresh_drains_setup_and_the_other_lane_before_reporting_failure(
+        warm_card, monkeypatch, stop) -> None:
+    path, _ = warm_card
+    coordinator = path.coordinator
+    held = coordinator.capsule
+    engine = held.variant_contexts[Round5Variant.ALLOYDB]
+    setup = engine._setup_orchestrator
+    old = setup._warm_context
+    siblings = []
+    started, stopping, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cancelled = []
+
+    async def hold(*_args, **_kwargs):
+        siblings.append(asyncio.current_task())
+        if len(siblings) == 2:
+            started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(asyncio.current_task())
+            if len(cancelled) == 2:
+                stopping.set()
+            await finish.wait()
+            raise
+
+    error = RunnerTimeoutError("no answer") if stop == "timeout" else RunnerInstallError("bad")
+
+    async def watcher(_clients):
+        await started.wait()
+        if stop == "cancel":
+            await asyncio.Event().wait()
+        raise error
+
+    monkeypatch.setattr(setup, "_assumed_clients", hold)
+    monkeypatch.setattr(engine._lane_adapters["competitor"], "_preflight_runner", hold)
+    monkeypatch.setattr(engine._lane_adapters["lakebase"], "_preflight_runner", watcher)
+    refresh = asyncio.create_task(
+        coordinator.provider.refresh_preparation(coordinator.last_slot, held))
+    refresh.add_done_callback(lambda _: stopping.set())
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            if stop == "cancel":
+                refresh.cancel()
+            await stopping.wait()
+            assert len(cancelled) == 2 and not refresh.done()
+            finish.set()
+            if stop == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await refresh
+            else:
+                retry = stop == "timeout"
+                with pytest.raises(RetryableWarmError if retry else BlockedWarmError) as caught:
+                    await refresh
+                assert caught.value.__cause__ is error
+                assert caught.value.code == (
+                    "credential_refresh_retryable" if retry else "credential_refresh_failed")
+            assert all(task.cancelled() for task in siblings)
+            assert setup._warm_context is old
+    finally:
+        finish.set()
+        for task in [refresh, *siblings]:
+            task.cancel()
+        await asyncio.gather(refresh, *siblings, return_exceptions=True)
+
+
+async def test_coordinator_retry_stops_a_paced_watcher_before_return(warm_card, monkeypatch):
+    path, _ = warm_card
+    coordinator = path.coordinator
+    held = coordinator.capsule
+    engine = held.variant_contexts[Round5Variant.ALLOYDB]
+    loop = asyncio.get_running_loop()
+    waiting, stopped = asyncio.Event(), threading.Event()
+
+    def paced_read(_vm, *, bound_seconds, cancel_event=None):
+        loop.call_soon_threadsafe(waiting.set)
+        if cancel_event is not None and cancel_event.wait(3):
+            stopped.set()
+        yield {}
+
+    async def timeout(_clients):
+        await waiting.wait()
+        raise RunnerTimeoutError("watcher timed out")
+
+    api = SimpleNamespace(get_compute_instance=lambda *_: {"status": "RUNNING"})
+    channel = RunnerChannel(api, zone="us-west1-b")  # type: ignore[arg-type]
+    monkeypatch.setattr(channel, "_reads", paced_read)
+    monkeypatch.setattr(engine._lane_adapters["competitor"], "_channel", channel)
+    monkeypatch.setattr(engine._lane_adapters["lakebase"], "_preflight_runner", timeout)
+    now = held.launch_margin_cliff() - timedelta(seconds=240)
+    monkeypatch.setattr(coordinator, "_clock", lambda: now)
+    path.google.requests.clear()
+    async with asyncio.timeout(2):
+        await coordinator.run_one_cycle()
+    assert stopped.is_set() and not path.google.requests
+    assert coordinator.capsule is held and coordinator.ring_ready
+    assert engine._setup_orchestrator._warm_context is held.lakebase_context
+
+
+async def test_each_refresh_checks_each_watcher_once_before_the_gate(warm_card, monkeypatch):
+    path, _ = warm_card
+    coordinator = path.coordinator
+    held = coordinator.capsule
+    engine = held.variant_contexts[Round5Variant.ALLOYDB]
+    observed = []
+    ready = path.google.watcher_ready
+
+    def observe(vm):
+        observed.append(vm)
+        return ready(vm)
+
+    monkeypatch.setattr(path.google, "watcher_ready", observe)
+    path.google.requests.clear()
+    for _ in range(2):
+        observed.clear()
+        renewed = await coordinator.provider.refresh_preparation(coordinator.last_slot, held)
+        assert sorted(observed) == [RUNNER_0, RUNNER_1]
+        assert renewed.capsule.lakebase_context is engine._setup_orchestrator._warm_context
+    old = engine._setup_orchestrator._warm_context
+
+    def missing(vm):
+        return None if vm == RUNNER_1 else ready(vm)
+
+    monkeypatch.setattr(path.google, "watcher_ready", missing)
+    with pytest.raises(RetryableWarmError) as caught:
+        await coordinator.provider.refresh_preparation(coordinator.last_slot, held)
+    assert caught.value.code == "credential_refresh_retryable"
+    assert engine._setup_orchestrator._warm_context is old
+    assert path.google.requests == [(RUNNER_1, "gate")] * 2
+
+
+@pytest.mark.parametrize("when", ["stage", "transition"])
+async def test_a_lost_wake_cannot_publish_armed(warm_card, monkeypatch, when) -> None:
+    path, record = warm_card
+    session = record.snapshot.id
+    store = path.manager._round5_cleanup_store()
+    transition = store.transition
+    reconcile = path.coordinator.provider.reconcile
+    cleanup_phases = []
+
+    async def settle(slot):
+        cleanup_phases.append((record.lease.phase, record.round5_lease.phase))
+        return await reconcile(slot)
+
+    async def drop_during_transition(*args, **kwargs):
+        if kwargs["phase"] == "armed":
+            await path.wakes[0].close()
+        return await transition(*args, **kwargs)
+
+    monkeypatch.setattr(path.coordinator.provider, "reconcile", settle)
+    if when == "stage":
+        path.residents.transport.stage.side_effect = lambda **_: path.wakes[0].release(session)
+    else:
+        monkeypatch.setattr(store, "transition", drop_during_transition)
+    async with asyncio.timeout(2):
+        await path.manager.start_arm(session)
+        await record.task
+        if record.connection_spike_cleanup_task is not None:
+            await record.connection_spike_cleanup_task
+    assert record.snapshot.state == SessionState.FAILED
+    assert "armed" not in [event.event for event in record.event_log.events]
+    assert path.lakebase.connections[0].closed and not path.google.switched
+    assert cleanup_phases == [("cooldown", "round5_cleanup")]
+    assert path.coordinator.last_slot.state == Round5WarmState.WARMING
+
+
+@pytest.mark.parametrize("stop", ["owner", "shutdown"])
+async def test_cancellation_while_pinning_the_armed_lease_releases_the_exact_hold(
+        warm_card, monkeypatch, stop) -> None:
+    path, record = warm_card
+    session, entered = record.snapshot.id, asyncio.Event()
+    store = path.manager._round5_cleanup_store()
+    transition = store.transition
+
+    async def pause(*args, **kwargs):
+        if kwargs["phase"] == "armed":
+            entered.set()
+            await asyncio.Event().wait()
+        return await transition(*args, **kwargs)
+
+    monkeypatch.setattr(store, "transition", pause)
+    async with asyncio.timeout(2):
+        await path.manager.start_arm(session)
+        await entered.wait()
+        claim_id = record.round5_warm_slot.claim.claim_id
+        assert path.wakes[0].holding(session)
+        adopted = path.coordinator.provider._adopted_engines[claim_id]
+        assert adopted is record.connection_spike_engine
+        if stop == "owner":
+            await path.manager.cancel_arm(session, record.operator)
+            cleaned = await path.coordinator.converge_cleanup(claim_id)
+            assert cleaned.state == Round5WarmState.WARMING and len(path.wakes) == 1
+        else:
+            await path.manager.close()
+    assert record.task.cancelled() and not path.wakes[0].holding(session)
+    assert path.lakebase.events.count("close") == 1
+
+
+async def test_a_hold_lost_in_the_atomic_bell_never_authorizes_release(
+        warm_card, monkeypatch) -> None:
+    path, record = warm_card
+    session, store = record.snapshot.id, path.coordinator.store
+    releases = []
+    monkeypatch.setattr(path.residents.transport.dispatcher, "allow_release", releases.append)
+
+    async def commit(slot, *, claim_id, bell_id, bell_at_utc, release_event, ttl, **kwargs):
+        assert release_event.binding.bout_id == session and path.wakes[0].holding(session)
+        main, cleanup = [
+            await ring.transition(
+                lease, operator=lease.operator, expected_phase="armed",
+                phase="run_committed", session_state=SessionState.RUNNING, ttl=ttl)
+            for ring, lease in ((path.manager._lease_store, kwargs["main_lease"]),
+                                (path.manager._round5_cleanup_store(), kwargs["cleanup_lease"]))
+        ]
+        running = await store.accept_bell(
+            slot, claim_id=claim_id, bell_id=bell_id, bell_at_utc=bell_at_utc)
+        await path.wakes[0].close()
+        return running, main.updated_at, main.expires_at, cleanup.updated_at, cleanup.expires_at
+
+    monkeypatch.setattr(store, "accept_bell_with_leases", commit, raising=False)
+    async with asyncio.timeout(2):
+        await path.manager.start_arm(session)
+        await record.task
+        with pytest.raises(InvalidStateError, match="nothing was launched"):
+            await path.manager.start_run(session)
+    assert not releases and not path.google.switched
+    assert record.snapshot.state == SessionState.FAILED
+    assert record.round5_warm_slot.state == Round5WarmState.CLEANING
+    assert record.round5_warm_slot.bell_id == record.round5_bell_context.bell_id
+
+
+async def test_a_claim_68_seconds_into_refresh_only_offers_its_remaining_window(
+        warm_card, monkeypatch) -> None:
+    path, record = warm_card
+    coordinator = path.coordinator
+    cliff = coordinator.capsule.launch_margin_cliff()
+    now = cliff - timedelta(seconds=240)
+    claim_at = now + timedelta(seconds=68)
+    due, claimed = asyncio.Event(), asyncio.Event()
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    async def tick(seconds):
+        nonlocal now
+        now = min(now + timedelta(seconds=seconds), claim_at)
+        if now == claim_at:
+            due.set()
+            await claimed.wait()
+
+    async def refreshing(*_args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("server.manager.datetime", Frozen)
+    for owner in (coordinator, path.manager._lease_store, path.manager._round5_cleanup_store()):
+        monkeypatch.setattr(owner, "_clock", lambda: now)
+    monkeypatch.setattr(coordinator, "_sleep", tick)
+    monkeypatch.setattr(coordinator.provider, "refresh_preparation", refreshing)
+    async with asyncio.timeout(2):
+        cycle = asyncio.create_task(coordinator.run_one_cycle())
+        try:
+            await due.wait()
+            assert coordinator.ring_ready
+            await path.manager.start_arm(record.snapshot.id)
+            await record.task
+        finally:
+            claimed.set()
+            with pytest.raises(WarmStoreConflictError):
+                await cycle
+        assert record.snapshot.state == SessionState.ARMED
+        deadline = claim_at + timedelta(seconds=167)  # 240 - 68 - 5 dispatch headroom
+        assert record.snapshot.armed_expires_at == record.lease.expires_at == deadline
+        assert record.round5_lease.expires_at == deadline
+        claim = record.round5_warm_slot.claim
+        assert coordinator._active_claim_deadlines[claim.claim_id] == deadline
+        now = deadline
+        with pytest.raises(WarmBellMarginError):
+            coordinator.require_dispatchable(claim)
+        # A timer scheduled at the cutoff must not add a fresh 180-second wait.
+        path.manager._cancel_armed_expiry(record)
+        abandon = AsyncMock()
+        monkeypatch.setattr(path.manager, "_abandon_armed_bout", abandon)
+        await path.manager._expire_abandoned_arm(record, record.armed_at_monotonic)
+        abandon.assert_awaited_once_with(record, record.armed_at_monotonic)
 
 
 # The arm's Lakebase wake, as the App makes it ----------------------------------------------------
@@ -635,8 +1129,9 @@ async def test_the_arms_wake_is_the_apps_own_lakebase_login_verify_full_to_the_s
 
     manifest, postgres = WakeManifest(seal()), Postgres()
     workspace = SimpleNamespace(postgres=postgres)
-    deployed = gcp_lakebase_wake(manifest, environment={"DATABRICKS_APP_NAME": "lad-test-app"},  # type: ignore[arg-type]
-                                 workspace=workspace, connector=connector)
+    deployed = gcp_lakebase_wake(
+        manifest, environment={"ANTI_DEMO_ENV": "databricks-app"},  # type: ignore[arg-type]
+        workspace=workspace, connector=connector)
     assert await deployed._connect() == "connection"
     # The App's own Lakebase login, and no profile: a deployed App has none to name.
     assert asked == [(R5_ENDPOINT, "", APP_CLIENT)]
@@ -647,11 +1142,12 @@ async def test_the_arms_wake_is_the_apps_own_lakebase_login_verify_full_to_the_s
         "autocommit": True}]
     # The endpoint's state is the Postgres API's, for the round's own endpoint.
     assert deployed._endpoint_state() == "ACTIVE" and postgres.asked == [R5_ENDPOINT]
-    # On a laptop: the round's own provider, as the operator who owns the project.
-    laptop = gcp_lakebase_wake(manifest, environment={}, workspace=workspace,  # type: ignore[arg-type]
-                               connector=connector)
-    await laptop._connect()
-    assert asked[-1] == (R5_ENDPOINT, "lad-test-profile", "operator@example.com")
+    # A laptop may name the App it installs. That alone must not select the App's identity.
+    for env in ({}, {"DATABRICKS_APP_NAME": "lad-test-app"}):
+        laptop = gcp_lakebase_wake(manifest, environment=env, workspace=workspace,  # type: ignore[arg-type]
+                                   connector=connector)
+        await laptop._connect()
+        assert asked[-1] == (R5_ENDPOINT, "lad-test-profile", "operator@example.com")
 
 
 async def test_the_wake_connects_only_to_the_sealed_host_and_needs_the_apps_identity() -> None:
@@ -673,7 +1169,7 @@ async def test_the_wake_connects_only_to_the_sealed_host_and_needs_the_apps_iden
     unsealed = WakeManifest(seal())
     unsealed.round4 = None
     with pytest.raises(ConnectionSpikeLiveConfigurationError, match="App's sealed identity"):
-        gcp_lakebase_wake(unsealed, environment={"DATABRICKS_APP_NAME": "lad-test-app"})  # type: ignore[arg-type]
+        gcp_lakebase_wake(unsealed, environment={"ANTI_DEMO_ENV": "databricks-app"})  # type: ignore[arg-type]
 
 
 def test_the_endpoints_state_is_read_off_the_sdk_or_its_json() -> None:

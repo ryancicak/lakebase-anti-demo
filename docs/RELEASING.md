@@ -89,14 +89,15 @@ each edition's own commands:
    .venv/bin/python scripts/release_bar/gcp_gone.py .
    ```
 
-   `gcp_gone.py` reads the archived generation's manifest, App record and
-   Terraform state, and counts again, read-only, what is left of the
+   `gcp_gone.py` reads the archived generation's manifest, App record, Terraform
+   variables, state and backup, and counts again, read-only, what is left of the
    installation: what carries the run's label, each answer of Cloud Asset's search
    read again directly, because its index lags a delete by minutes; every AlloyDB
    backup that carries the run's label or was taken of one of its clusters,
-   which AlloyDB keeps after the cluster is gone; the unlabeled resources, by
+   including clusters from an interrupted apply not yet in the manifest; the unlabeled resources, by
    name; any IAM binding that names the installation's service accounts; and the
-   App, the Lakebase projects, the Unity Catalog objects and the secret scope.
+   App and its workspace source, Lakebase projects, Round 4 pipeline and repair artifacts, Unity Catalog
+   objects and secret scope.
    Its last line is `ALL GONE` or `LEFT: <n> resources`, and a read that failed
    makes it exit 2, never pass. The Azure edition has no such script: its
    uninstall's own ALL GONE is the proof, and it does not read the App again, so
@@ -106,6 +107,21 @@ each edition's own commands:
    either edition. It exists for Aurora's resume, and neither Flexible Server nor
    AlloyDB pauses by itself. Running the one command again on a ready
    installation is the restart step's redeploy on both (below).
+
+### Google Cloud runner upgrade regression
+
+For a change to the GCP runner files, also rehearse an upgrade from the previous
+tag in a disposable installation. This is **additional** to the fresh lifecycle,
+not a substitute. Use a separate App name, source path and installation directory;
+do not share a project with unrelated resources. When quota is limited, complete
+the upgrade and uninstall before starting the fresh installation.
+
+With the old App running, the board idle and the warmer enabled, switch the
+disposable checkout to the exact candidate and run the [upgrade](GCP.md#upgrades-and-retries)
+without intervention. Verify the same App principal, a new active snapshot and
+the new runner digests, no pending refresh, all six cards startable, and a fresh
+Round 5 proof. Verify the pool is off after settlement. Uninstall and require
+both `ALL GONE` checks. Do not stop the App by hand to make the upgrade pass.
 
 ## 3. The one command
 

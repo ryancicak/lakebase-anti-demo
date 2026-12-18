@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -417,6 +418,40 @@ def config() -> GcpRound5SetupConfig:
         runner_vm_names=dict(RUNNERS))
 
 
+async def test_a_cancelled_refresh_releases_its_worker_from_the_guest_reply_wait(monkeypatch):
+    loop = asyncio.get_running_loop()
+    entered, stopping = asyncio.Event(), asyncio.Event()
+    finish, released = threading.Event(), threading.Event()
+
+    def wait_on_guest(_channel, _vm, _spec, *, cancel_event):
+        loop.call_soon_threadsafe(entered.set)
+        if cancel_event.wait(3):
+            loop.call_soon_threadsafe(stopping.set)
+            # A metadata write already submitted must finish under the VM lock.
+            if finish.wait(3):
+                released.set()
+
+    monkeypatch.setattr(gcp_round5_pool, "runner_gate", wait_on_guest)
+    gcp = FakeGcp()
+    managed = AlloyDbPool(
+        gcp, region=REGION, cluster=CLUSTER, instance=INSTANCE,  # type: ignore[arg-type]
+        channel=gcp, competitor_runner_vm=RUNNERS["competitor"], gate_spec=SPEC,  # type: ignore[arg-type]
+    )
+    probe = asyncio.create_task(managed._ask_gate())
+    await asyncio.wait_for(entered.wait(), 1)
+    probe.cancel()
+    try:
+        await asyncio.wait_for(stopping.wait(), 1)
+        probe.cancel()  # A shutdown racing the original cancellation cannot detach the worker.
+        await asyncio.sleep(0)
+        assert not probe.done()
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    assert released.is_set()
+
+
 def build(gcp: FakeGcp, journal: MemoryJournal | None = None,
           fence: Fence | None = None, *, lakebase: FakeLakebase | None = None,
           lakebase_wake: LakebaseWake | None = None,
@@ -792,32 +827,29 @@ async def test_warm_refuses_a_changed_instance_and_retries_a_busy_one_or_a_lost_
 
 
 async def test_the_arms_prepare_binds_a_bout_only_to_the_context_warm_left() -> None:
-    # The arm's start-state check is AWS's inherited `prepare`, and the one thing it reads is the
+    # The arm's inherited `verify_start_state` checks the fence and the
     # warm context this orchestrator's own `warm` left, with a bout's setup deadline and a minute
     # still on its clients. The GCP App's first arms met an orchestrator nothing had warmed, and
     # failed before any run (2026-11-10).
-    gcp, journal = FakeGcp(), MemoryJournal()
-    orchestrator = build(gcp, journal)
+    gcp, journal, lakebase = FakeGcp(), MemoryJournal(), FakeLakebase()
+    orchestrator = build(gcp, journal, lakebase=lakebase)
     with pytest.raises(ConnectionSpikeLiveOperationError,
                        match="automatic warm launch context is unavailable"):
-        await orchestrator.prepare(BOUT, 7)
+        await orchestrator.verify_start_state(BOUT, 7)
     await orchestrator.warm(1)
-    await orchestrator.prepare(BOUT, 7)
-    await orchestrator.prepare(BOUT, 7)  # the same fence again: already bound
+    await orchestrator.verify_start_state(BOUT, 7)
     assert orchestrator._prepared == {BOUT: 7}
-    # No journal row, and nothing of Google's switched before the bell (the Lakebase wake is
-    # not Google's, and writes nothing to the journal).
-    assert journal.rows == [] and gcp.patches == []
-    await orchestrator._lakebase_wake.close()
+    with pytest.raises(ConnectionSpikeLiveOperationError, match="ARM never prepared"):
+        await orchestrator.precommit_launch_intent(BOUT, 7)
+    assert journal.rows == [] and gcp.patches == [] and lakebase.events == []
     # A context whose clients would lapse inside a bout's setup deadline is not one to arm on:
     # the warm coordinator's refresh warms again before then. Refused before any wake.
-    lakebase = FakeLakebase()
     stale = build(gcp, lakebase=lakebase, clock=lambda: datetime.now(UTC) - timedelta(
         seconds=SETUP_DEADLINE_SECONDS))
     await stale.warm(1)
     with pytest.raises(ConnectionSpikeLiveOperationError,
                        match="automatic warm launch context is unavailable"):
-        await stale.prepare(BOUT, 7)
+        await stale.verify_start_state(BOUT, 7)
     assert lakebase.events == []
 
 
@@ -826,6 +858,17 @@ async def test_warm_resets_a_pool_left_on_with_no_cleanup_outstanding() -> None:
     await pool(gcp).make_pooled_path()  # a hand on the console, or a reset that never landed
     await build(gcp).warm(1)
     assert not gcp.enabled and gcp.patches[-1]["enabled"] is False
+
+
+async def test_a_refresh_must_not_reset_a_pool_while_the_old_capsule_can_be_claimed() -> None:
+    gcp = FakeGcp()
+    orchestrator = build(gcp)
+    old = await orchestrator.warm(1)
+    await pool(gcp).make_pooled_path()
+    with pytest.raises(PoolSetupError, match="database-only start"):
+        await orchestrator.warm(1)
+    assert orchestrator._warm_context is old
+    assert gcp.enabled and len(gcp.patches) == 1
 
 
 async def test_a_pool_still_on_with_a_bouts_cleanup_outstanding_is_that_cleanups() -> None:
@@ -1158,8 +1201,8 @@ def test_every_override_still_replaces_a_method_of_awss_orchestrator() -> None:
 
     overrides = {name for name, value in vars(GcpConnectionSpikeSetupOrchestrator).items()
                  if callable(value) and not name.startswith("__")}
-    gcp_only = {"_require_sealed_instance", "_observed", "_switch_on", "_inspect_pool",
-                "_reset_pool", "_validate"}
+    gcp_only = {"refresh_with_dispatch", "_prove_warm", "_require_sealed_instance",
+                "_observed", "_switch_on", "_inspect_pool", "_reset_pool", "_validate"}
     missing = sorted(name for name in overrides - gcp_only
                      if not hasattr(LiveConnectionSpikeSetupOrchestrator, name))
     assert missing == []
@@ -1184,6 +1227,113 @@ def test_the_config_needs_one_distinct_runner_per_lane_and_every_identity() -> N
 
 
 # The arm's Lakebase wake --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("outcome", ["stale_fence", "cancel_stage", "armed"])
+async def test_the_arm_and_session_read_do_not_wait_for_the_endpoint(
+        monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from test_gcp_round5_engine import ArmPath
+
+    from server.manager import InvalidStateError
+    from server.models import CompetitorId, Corner, RoundId, SessionCreate, SessionState
+
+    path = ArmPath(coordinated=True)
+    coordinator = path.coordinator
+    assert coordinator is not None
+    waking, active, staging = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def await_active() -> None:
+        waking.set()
+        await active.wait()
+
+    async def stage(**_kwargs: Any) -> None:
+        assert active.is_set()
+        path.lakebase.events.append("stage")
+        staging.set()
+        if outcome == "cancel_stage":
+            await asyncio.Event().wait()
+
+    try:
+        await coordinator.store.initialize()
+        await coordinator.run_one_cycle()
+        monkeypatch.setattr(path.wakes[0], "_await_active", await_active)
+        monkeypatch.setattr(path.residents.transport, "stage", stage)
+        path.fence.current = outcome != "stale_fence"
+        card = await path.manager.create(SessionCreate(
+            competitor=CompetitorId.ALLOYDB_POSTGRES, primary_persona="sre",
+            corners=[Corner.PERFORMANCE], round_id=RoundId.SURVIVE_CONNECTION_SPIKE))
+        record = path.manager._records[card.id]
+        async with asyncio.timeout(2):
+            if outcome == "stale_fence":
+                with pytest.raises(InvalidStateError):
+                    await path.manager.start_arm(card.id)
+                assert (await path.manager.get(card.id)).state == SessionState.DRAFT
+                assert record.task is None and record.lease is None and record.round5_lease is None
+                assert coordinator.ring_ready and not path.lakebase.events
+                return
+
+            checking = await path.manager.start_arm(card.id)
+            assert checking.state == SessionState.CHECKING
+            await waking.wait()
+            assert (await path.manager.get(card.id)).state == SessionState.CHECKING
+            assert (await path.manager.start_arm(card.id)).state == SessionState.CHECKING
+            assert path.lakebase.events == ["state", "connect", "select 1"]
+            assert not record.connection_spike_engine._resident_bindings
+            active.set()
+            await staging.wait()
+            if outcome == "cancel_stage":
+                record.task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await record.task
+                # The local hold closes; the coordinator still owns the resident binding.
+                assert path.lakebase.connections[0].closed and not path.wakes[0].holding(card.id)
+                assert "lakebase" in record.connection_spike_engine._resident_bindings
+                assert path.journal.rows == [] and path.google.switched == []
+                return
+            await record.task
+            assert (await path.manager.get(card.id)).state == SessionState.ARMED
+            assert path.lakebase.events[-1] == "stage" and path.wakes[0].holding(card.id)
+            assert path.journal.rows == [] and path.google.switched == []
+    finally:
+        await path.close()
+
+
+@pytest.mark.parametrize("stop", ["cancel", "fence_lost", "settled"])
+async def test_an_interrupted_background_wake_never_leaves_a_hold_or_bell(
+        monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
+    lakebase, fence, journal = FakeLakebase(), Fence(), MemoryJournal()
+    orchestrator = build(FakeGcp(), journal, fence, lakebase=lakebase)
+    waking, active = asyncio.Event(), asyncio.Event()
+
+    async def await_active() -> None:
+        waking.set()
+        await active.wait()
+
+    monkeypatch.setattr(orchestrator._lakebase_wake, "_await_active", await_active)
+    await orchestrator.warm(1)
+    await orchestrator.verify_start_state(BOUT, 7)
+    async with asyncio.timeout(2):
+        arm = asyncio.create_task(orchestrator.prepare(BOUT, 7))
+        await waking.wait()
+        with pytest.raises(ConnectionSpikeLiveOperationError, match="ARM never prepared"):
+            await orchestrator.precommit_launch_intent(BOUT, 7)
+        if stop == "cancel":
+            arm.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await arm
+        else:
+            if stop == "fence_lost":
+                fence.current = False
+            else:
+                await orchestrator.prove_bout_absent(BOUT)
+            active.set()
+            with pytest.raises(ConnectionSpikeLiveOperationError):
+                await arm
+    assert lakebase.connections[0].closed and lakebase.events.count("close") == 1
+    assert BOUT not in orchestrator._prepared and not orchestrator._lakebase_wake.holding(BOUT)
+    with pytest.raises(ConnectionSpikeLiveOperationError, match="ARM never prepared"):
+        await orchestrator.precommit_launch_intent(BOUT, 7)
+    assert journal.rows == []
 
 
 async def ring(orchestrator: GcpConnectionSpikeSetupOrchestrator, lakebase: FakeLakebase) -> Any:
@@ -1220,7 +1370,7 @@ async def test_the_arm_wakes_lakebase_and_holds_it_through_the_bell_until_the_bo
     assert journal.rows == []
     assert "Lakebase r5 endpoint awake in 0.0 s, at the arm and before the bell" in caplog.text
     assert "it read IDLE first; 1 connect attempt(s)" in caplog.text
-    # The arm's second prepare (the engine's own) finds the bout held: no second connection.
+    # Repeating prepare on the same fence finds the bout held: no second connection.
     await orchestrator.prepare(BOUT, 7)
     assert lakebase.events.count("connect") == 1
     # FINDINGS 58 (2026-11-10): the ramp's pooled clients do not keep the endpoint awake on
@@ -1385,6 +1535,52 @@ async def test_a_held_connection_that_drops_is_replaced_and_the_hold_goes_on() -
     assert first.closed and not lakebase.connections[1].closed and lakebase_wake.holding(BOUT)
     await lakebase_wake.close()
     assert lakebase.connections[1].closed
+
+
+@pytest.mark.parametrize("release", [False, True])
+async def test_a_reconnect_needs_its_own_active_proof_before_the_bell(
+        monkeypatch: pytest.MonkeyPatch, release: bool) -> None:
+    lakebase, journal = FakeLakebase(), MemoryJournal()
+    held = wake(lakebase, keepalive_seconds=0.01)
+    orchestrator = build(FakeGcp(), journal, lakebase_wake=held)
+    await orchestrator.warm(1)
+    await orchestrator.prepare(BOUT, 7)
+    dropped_first, connect, connected, active = (asyncio.Event() for _ in range(4))
+
+    async def reconnect():
+        dropped_first.set()
+        await connect.wait()
+        return await lakebase.connect()
+
+    async def prove_active():
+        connected.set()
+        await active.wait()
+
+    monkeypatch.setattr(held, "_connect", reconnect)
+    monkeypatch.setattr(held, "_await_active", prove_active)
+    lakebase.connections[0].failure = dropped()
+    try:
+        async with asyncio.timeout(2):
+            for waiting in (dropped_first, connected):
+                await waiting.wait()
+                assert not held.holding(BOUT)
+                with pytest.raises(ConnectionSpikeLiveOperationError, match="ARM never prepared"):
+                    await orchestrator.precommit_launch_intent(BOUT, 7)
+                connect.set()
+            assert not journal.rows
+            if release:
+                held.release(BOUT)
+                await held.wait_closed(BOUT)
+                assert lakebase.connections[1].closed
+            else:
+                active.set()
+                await until(lambda: held.holding(BOUT))
+                await orchestrator.precommit_launch_intent(BOUT, 7)
+                assert journal.states() == ["create_intent"]
+    finally:
+        connect.set()
+        active.set()
+        await held.close()
 
 
 async def test_a_hold_nothing_lets_go_closes_itself_at_its_cap(

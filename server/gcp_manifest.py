@@ -8,7 +8,7 @@ cloud's field.
 
 Rules carried over from the Azure section (`server/azure_manifest.py`), and the ones that differ:
 
-* **Nothing secret.** A cluster's admin password is named by its secret-scope key, never held.
+* **Nothing secret.** A cluster's admin password is named by its Secret Manager ID, never held.
   There is no Google key anywhere: the App's identity is a Unity Catalog service credential.
 * **The operator is one public address** (a /32), as on AWS and Azure. AlloyDB refuses private
   ranges in an authorized network, so the section refuses them too.
@@ -156,7 +156,7 @@ class AlloyDbEnvironmentSeal(BaseModel):
     admin_login: str = Field(pattern=_POSTGRES_NAME)
     cpu_count: int = 2
     availability_type: Literal["ZONAL", "REGIONAL"] = "ZONAL"
-    #: The secret-scope key that holds the admin password; the password itself is never sealed.
+    #: The Secret Manager ID; the password itself is never sealed.
     password_secret: str = Field(min_length=1)
 
     @field_validator("private_ip", "public_ip")

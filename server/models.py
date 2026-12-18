@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -469,6 +470,50 @@ class LaneSnapshot(BaseModel):
         exclude_if=lambda value: not value,
     )
 
+    @property
+    def censored_floor_ms(self) -> float | None:
+        """Only an explicit cutoff is a floor; elapsed time to an error is not."""
+        value = self.evidence.get("lower_bound_ms")
+        if (
+            self.evidence.get("censored") is True
+            and isinstance(value, int | float)
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0
+        ):
+            return float(value)
+        return None
+
+
+def round_six_checkouts_verified(lanes: Mapping[str, LaneSnapshot]) -> bool:
+    """Every installed source must have committed and read back the same separate order."""
+    if set(lanes) != {"lakebase", "competitor"}:
+        return False
+    orders: set[tuple[str, str]] = set()
+    for lane_id, lane in lanes.items():
+        if lane_id != lane.id:
+            return False
+        if lane_id == "competitor" and lane.state == LaneState.NOT_SUPPORTED:
+            continue
+        evidence = lane.evidence
+        if evidence.get("checkout_guardrail_failed"):
+            return False
+        order = evidence.get("order_id")
+        guard = evidence.get("checkout_guardrail_order_id")
+        if not isinstance(order, str) or not order or not isinstance(guard, str) or not guard:
+            return False
+        if order == guard:
+            return False
+        orders.add((order, guard))
+        for key in ("checkout_guardrail_commit_ms", "checkout_guardrail_read_ms"):
+            value = evidence.get(key)
+            if (
+                not isinstance(value, int | float) or isinstance(value, bool)
+                or not math.isfinite(value) or value < 0
+            ):
+                return False
+    return len(orders) == 1
+
 
 class RoundFiveSetupEvidenceSnapshot(BaseModel):
     key: str
@@ -736,6 +781,8 @@ class TowelSnapshot(BaseModel):
         exclude_if=lambda value: value is None,
     )
     censored_lower_bounds_ms: dict[str, float] = Field(default_factory=dict)
+    # The towel can land after both proofs, while connections are still closing.
+    retains_normal_result: bool = Field(default=False, exclude_if=lambda value: not value)
     public_result: str | None = None
     active_lane: str | None = None
     lower_bound_ms: float | None = None
@@ -1618,6 +1665,37 @@ class SessionSnapshot(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
+
+    def elapsed_comparison(self) -> ComparisonSnapshot | None:
+        """Only Rounds 1–3 decide a normal result from two elapsed times."""
+        if self.round.id not in {
+            RoundId.WAKE_IDLE_APP,
+            RoundId.MAKE_SCHEMA_CHANGE_SAFELY,
+            RoundId.RECOVER_DELETED_ORDER,
+        }:
+            return None
+        left, right = self.lanes.get("lakebase"), self.lanes.get("competitor")
+        if not left or not right or any(
+            lane.state != LaneState.VERIFIED
+            or lane.evidence.get("censored") is True
+            or lane.elapsed_ms is None
+            or not math.isfinite(lane.elapsed_ms)
+            or lane.elapsed_ms < 0
+            for lane in (left, right)
+        ):
+            return None
+        delta = abs(left.elapsed_ms - right.elapsed_ms)
+        if delta < 5:
+            return ComparisonSnapshot(kind=ComparisonKind.TIE)
+        return ComparisonSnapshot(
+            kind=ComparisonKind.MEASURED,
+            winner_lane_id="lakebase" if left.elapsed_ms < right.elapsed_ms else "competitor",
+            margin=MetricValue(
+                spec_id=self.metric_specs[0].id if self.metric_specs else "elapsed_ms",
+                value=delta,
+                display_value=f"{delta:.2f} ms",
+            ),
+        )
 
     @model_validator(mode="after")
     def validate_round_five_comparison(self) -> SessionSnapshot:

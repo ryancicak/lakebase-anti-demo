@@ -48,7 +48,17 @@ def run(tmp_path: Path, env_text: str, *, ambient: dict[str, str] | None = None,
             # The real interpreter: bootstrap reads its inputs with it before the dispatch.
             shim.symlink_to(shutil.which("python3") or "/usr/bin/python3")
             continue
-        shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        if tool == "terraform":
+            shim.write_text(
+                '#!/usr/bin/env bash\n[[ "$*" == "version -json" ]] || exit 1\n'
+                'printf \'{"terraform_version":"%s"}\\n\' "${STUB_TF_VERSION-1.12.0}"\n',
+                encoding="utf-8")
+        elif tool == "jq":
+            shim.write_text(
+                '#!/usr/bin/env python3\nimport json, sys\n'
+                'print(json.load(sys.stdin)["terraform_version"])\n', encoding="utf-8")
+        else:
+            shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         shim.chmod(0o755)
     system = _sanitised_system_path(tmp_path, system_dirs)
     # The machine's own directories may hold the AWS or Azure CLI (GitHub's ubuntu image ships
@@ -86,6 +96,14 @@ def test_a_gcp_workspace_is_handed_to_the_gcp_installer_with_no_aws_or_azure_too
     assert "GCP_PROJECT=example-project" in handed
     assert "GCP_POLICY_LABELS=team=demo" in handed
     assert "DATABRICKS_WAREHOUSE_ID=0123456789abcdef" in handed
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not on PATH")
+@pytest.mark.parametrize("version", ["1.11.9", "1.12.0-rc1", "unknown", "", "2.x"])
+def test_gcp_refuses_old_or_unreadable_terraform_before_dispatch(tmp_path, version):
+    result, calls, _ = run(tmp_path, ENV, ambient={"STUB_TF_VERSION": version})
+    assert result.returncode != 0 and not calls
+    assert "GCP edition requires Terraform >= 1.12" in result.stderr
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not on PATH")

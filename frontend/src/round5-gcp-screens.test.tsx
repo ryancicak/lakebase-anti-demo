@@ -1,7 +1,7 @@
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { finaleCaption, InstantReplay, linkedInReceipt, RoundFiveProof } from './App'
+import { finaleCaption, InstantReplay, linkedInReceipt, receiptPresentation, RoundFiveProof } from './App'
 import type {
   CompetitorDefinition,
   DemoSession,
@@ -10,7 +10,7 @@ import type {
 } from './api/types'
 import { FALLBACK_CATALOG, stopCondition } from './catalog'
 import { liveCommentary } from './commentary'
-import { replayTape } from './instant-replay'
+import { replayTape, replayTapeWordCount } from './instant-replay'
 import { buildRingsideBriefing } from './ringside-cues'
 import { PERSONA_IDS, PRIORITIES } from './ringside-cues/corpus'
 import {
@@ -187,14 +187,26 @@ function alloydbRoundFiveSession(): DemoSession {
 
 describe('the GCP edition’s Round 5 screens narrate AlloyDB’s managed pool', () => {
   it('share a receipt that names no other cloud’s product and says the pool was switched on', () => {
-    const post = linkedInReceipt(alloydbRoundFiveSession(), 5)
+    const session = alloydbRoundFiveSession()
+    const post = linkedInReceipt(session, 5)
     expect(post).not.toMatch(AWS_WORDS)
     expect(post).not.toMatch(AZURE_WORDS)
     expect(post).not.toMatch(PHASE_WORDS)
     expect(post).toContain('AlloyDB turned on its managed connection pool')
     expect(post).toContain('MANAGED POOL SWITCHED ON + CLIENT LIMIT RAISED')
+    expect(post).toMatch(/both databases start warm.*from arm.*Lakebase awake.*direct host.*untimed.*fixed 2 CU/i)
+    expect(post).toMatch(/separate probe to commit and close.*update to succeed.*instance settings to match/i)
+    expect(post).toMatch(/in waves.*sampled queries during the hold/i)
+    expect(post).not.toMatch(/client 1\b|first retained|database-only declared start/i)
     expect(post).toContain('a self-managed pooler')
     expect(post).toContain('#GCP')
+    const poster = receiptPresentation(session, 'round')
+    expect(poster.lakebaseValue).toBe('21.08s')
+    expect(poster.competitorValue).toBe('40.93s')
+    expect(poster.focus).toMatch(/both databases warm/i)
+    expect(poster.lakebaseLabel).toMatch(/fixed 2 CU.*direct host awake from arm.*untimed/i)
+    expect(poster.competitorLabel).toMatch(/AlloyDB.*pool switch at the bell/i)
+    expect(poster.integrityDetail).toMatch(/probe committed and closed.*update complete.*instance settings verified/i)
   })
 
   it('show the result, its evidence and its live verdict without another cloud’s product', () => {
@@ -223,16 +235,22 @@ describe('the GCP edition’s Round 5 screens narrate AlloyDB’s managed pool',
   it('replay the bout as a pool switch, then the fan-in, without another cloud’s product', () => {
     const session = alloydbRoundFiveSession()
     const tape = replayTape(session)
-    expect(tape.metrics.length).toBeGreaterThan(0)
+    expect(tape.metrics.map((metric) => metric.value)).toEqual(['21.08s', '40.93s'])
+    expect(replayTapeWordCount(tape)).toBeLessThanOrEqual(230)
     const calls = tape.calls.map((call) => call.text).join(' ')
+    expect(calls).toMatch(/both databases start warm.*from arm.*direct host.*untimed.*fixed 2 CU/i)
     expect(calls).toContain('switch on AlloyDB’s managed connection pool and raise its client limit')
     expect(calls).toContain('The managed pool is on and answering on the private address.')
+    expect(calls).toMatch(/probe committed and closed.*update succeeded.*instance settings matched before client release/i)
     for (const text of [tape.finalCall, ...tape.calls.map((call) => call.text)]) {
       expect(text).not.toMatch(AWS_WORDS)
       expect(text).not.toMatch(AZURE_WORDS)
       expect(text).not.toMatch(PHASE_WORDS)
     }
     // The final call is the alloydb result line: the setup sentence names the pool's switch.
+    expect(tape.finalCall.split(/\s+/).length).toBeLessThanOrEqual(90)
+    expect(tape.finalCall).toMatch(/time to exactly 10,000 held client connections, timed from one bell/i)
+    expect(tape.finalCall).toContain('64 sampled queries during its 30-second hold')
     expect(tape.finalCall).toContain('switching on its managed connection pool and raising its client limit')
     expect(tape.finalCall).toContain('a managed pool switched on ahead of time')
     const { container } = render(<InstantReplay session={session} roundNumber={5} onClose={vi.fn()} />)
@@ -242,8 +260,13 @@ describe('the GCP edition’s Round 5 screens narrate AlloyDB’s managed pool',
     expect(screen.getByLabelText('Round 5 fair proof contract')).toHaveTextContent(
       'TLS verify-full to Lakebase, require to AlloyDB · timeout 20s connect · 600s run')
     expect(document.body.textContent).toContain(
-      'Client 1 on 6432, from the lane’s runner: TLS (sslmode=require) + login + committed transaction')
+      'Separate probe on 6432, from the lane’s runner: TLS (sslmode=require) + login + committed transaction → connection closed')
     const spoken = document.body.textContent ?? ''
+    expect(spoken).toContain('Direct host → SELECT 1 every 15 seconds from arm through the ramp')
+    expect(spoken).toContain('operation succeeded + probe committed and closed → instances.get → pool enabled, client limit 10,100, no update in progress')
+    expect(spoken).toContain('All three checks must pass before the runner releases retained clients.')
+    expect(spoken.match(/Workers open pooled clients in waves/g)).toHaveLength(2)
+    expect(spoken).not.toMatch(/client 1\b|retained first client|setup_elapsed_ms=<exact scored elapsed>/i)
     expect(spoken).not.toMatch(AWS_WORDS)
     expect(spoken).not.toMatch(AZURE_WORDS)
     expect(spoken).not.toMatch(PHASE_WORDS)

@@ -18,6 +18,9 @@ export const ROUND_FIVE_ID = 'survive_connection_spike' as const
 export const ROUND_FIVE_AZURE_CLEANUP_COPY = 'Round 5 is switching the last bout\'s PgBouncer back off and will reopen automatically once Azure confirms it. Other rounds remain available.'
 /** The GCP edition's Round 5 builds nothing per bout either: its cleanup switches AlloyDB's managed pool back off. */
 export const ROUND_FIVE_ALLOYDB_CLEANUP_COPY = 'Round 5 is switching the last bout\'s AlloyDB managed connection pool back off and will reopen automatically once Google Cloud confirms it. Other rounds remain available.'
+/** Unlike the other editions, the app holds the direct host awake from arm through the ramp. */
+export const ROUND_FIVE_ALLOYDB_START = 'Both databases start warm. From arm, the app keeps Lakebase awake on its direct host (untimed, fixed 2 CU).'
+export const ROUND_FIVE_ALLOYDB_GATE = 'Before releasing its retained clients, the runner needs a separate probe to commit and close, the update to succeed and the instance settings to match.'
 export const ROUND_FIVE_DISPLAY_TITLE = 'Ready a pooled application path'
 export const ROUND_FIVE_DISPLAY_TITLE_UPPER = 'READY A POOLED APPLICATION PATH'
 export const ROUND_FIVE_TARGET_CLIENTS = 128

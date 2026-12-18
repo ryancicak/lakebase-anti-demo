@@ -47,11 +47,11 @@ last query and wakes on connect in about 2 s (Phase 0 FINDINGS 3), and its poole
 a bout's first 900 connections with XX000 inside that window, which the sealed harness counted as
 terminal (FINDINGS 54, 2026-11-10; the GCP runner has since retried such a login, FINDINGS 79, and
 the wake still keeps a waking endpoint out of the bout). Nothing else reaches the endpoint between
-warm and bell on
-Google, so `prepare` (the arm) opens one connection to its direct host, runs ``SELECT 1`` through a
-wake in progress, waits for the Postgres API to read it ACTIVE, journals one line, and keeps that
-connection open with a ``SELECT 1`` every 15 s from the arm until the bout's cleanup lets it go
-(`_settle_commands`), or 30 minutes pass. A wake that fails fails the arm by name.
+warm and bell on Google, so the background arm (`prepare`, after CHECKING) opens one connection to
+its direct host, runs ``SELECT 1`` through a wake in progress, waits for the Postgres API to read
+it ACTIVE, logs one line, and keeps that connection open with a ``SELECT 1`` every 15 s from the
+arm until the bout's cleanup lets it go (`_settle_commands`), or 30 minutes pass. A wake that
+fails fails the arm by name.
 
 **The bell does not end the wake: the ramp does not keep the endpoint awake.** On Google, idle
 pooled clients and queries through the pooled host do not count as activity for the endpoint's 60 s
@@ -66,8 +66,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -320,6 +321,58 @@ async def _switch_answered(switch: asyncio.Future[Any]) -> bool:
     return True
 
 
+async def _drain_probes(*tasks: asyncio.Task[Any]) -> None:
+    """A further cancellation must not detach a worker or interrupt sibling cleanup."""
+
+    drain = asyncio.gather(*tasks, return_exceptions=True)
+    cancelled = None
+    while not drain.done():
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+
+
+async def gather_warm(*operations: Coroutine[Any, Any, Any]) -> list[Any]:
+    """Cancel and join siblings at each warm boundary, preserving the first error."""
+
+    tasks = [asyncio.create_task(operation) for operation in operations]
+    try:
+        # Own cancellation here so gather cannot cancel a child's cleanup twice.
+        return await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await _drain_probes(*tasks)
+        raise
+
+
+async def run_probe[T](probe: Callable[[threading.Event], T]) -> T:
+    """Stop a superseded probe's waits, then join any in-flight provider call."""
+
+    cancel = threading.Event()
+    worker = asyncio.create_task(asyncio.to_thread(probe, cancel))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Cancelling to_thread alone cannot stop its worker. A submitted metadata
+        # write, in particular, must finish under the VM lock before handoff.
+        cancel.set()
+        await _drain_probes(worker)
+        raise
+
+
+async def check_watcher(channel: RunnerChannel, vm: str) -> str | None:
+    def check(cancel: threading.Event) -> str | None:
+        if isinstance(channel, RunnerChannel):
+            return channel.watcher_ready(vm, cancel_event=cancel)
+        return channel.watcher_ready(vm)
+
+    return await run_probe(check)
+
+
 class AlloyDbPool:
     """The r5 instance's managed pool: switched on at the bell, proved off between bouts."""
 
@@ -333,7 +386,7 @@ class AlloyDbPool:
         channel: RunnerChannel,
         competitor_runner_vm: str,
         gate_spec: PoolGateSpec,
-        gate: GateRunner = runner_gate,
+        gate: GateRunner | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
         gate_bound_seconds: float = GATE_BOUND_SECONDS,
@@ -375,9 +428,15 @@ class AlloyDbPool:
     async def _ask_gate(self) -> dict[str, Any]:
         """The runner's one exact transaction through the pool, or its refusal."""
 
+        args = self._channel, self._runner, self._spec.as_request()
+
+        def probe(cancel: threading.Event) -> dict[str, Any]:
+            if self._gate is not None:
+                return self._gate(*args)
+            return runner_gate(*args, cancel_event=cancel)
+
         try:
-            return await asyncio.to_thread(self._gate, self._channel, self._runner,
-                                           self._spec.as_request())
+            return await run_probe(probe)
         except RunnerInstallError as exc:
             raise PoolSetupError(f"the competitor runner's gate did not answer: {exc}") from exc
 
@@ -644,6 +703,8 @@ class _WakeHold:
     started: float
     released: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
+    active: bool = False
+    reconnecting: bool = False
     keepalives: int = 0
 
 
@@ -692,11 +753,13 @@ class LakebaseWake:
         self._lock = asyncio.Lock()
 
     def holding(self, bout_id: str) -> bool:
-        """Whether this bout's wake connection is open and not yet let go."""
+        """Whether this bout's hold has proved ACTIVE and has not been let go."""
 
         hold = self._holds.get(bout_id)
-        return (hold is not None and hold.task is not None and not hold.task.done()
-                and not hold.released.is_set())
+        return (hold is not None and hold.active and hold.connection is not None
+                and not getattr(hold.connection, "closed", False)
+                and hold.task is not None and not hold.task.done() and not hold.released.is_set()
+                and self._clock() < hold.started + self._hold_cap)
 
     async def wake(self, bout_id: str) -> float | None:
         """Wake the endpoint for this bout and hold it awake: the seconds it took, or None when the
@@ -705,10 +768,10 @@ class LakebaseWake:
         async with self._lock:
             if self.holding(bout_id):
                 return None
-            # One bout at a time: a hold an earlier arm left behind is let go now.
+            # Don't overwrite a previous hold still reconnecting for this same bout.
             for other in tuple(self._holds):
-                if other != bout_id:
-                    self.release(other)
+                self.release(other)
+            await self.wait_closed(bout_id)
             started = self._clock()
             before = await self._state()
             connection, attempts = await self._connect_awake()
@@ -718,8 +781,12 @@ class LakebaseWake:
             self._holds[bout_id] = hold
             try:
                 await self._await_active()
+                if hold.connection is connection:
+                    hold.active = True
+                if not self.holding(bout_id):
+                    raise LakebaseWakeError("Round 5's Lakebase wake was released during the arm")
             except BaseException:
-                hold.released.set()
+                self.release(bout_id)
                 await asyncio.gather(hold.task, return_exceptions=True)
                 raise
             took = self._clock() - started
@@ -735,8 +802,10 @@ class LakebaseWake:
         """Let this bout's hold go now. Idempotent; never raises."""
 
         hold = self._holds.get(bout_id)
-        if hold is not None:
+        if hold is not None and not hold.released.is_set():
             hold.released.set()
+            if hold.reconnecting and hold.task is not None:
+                hold.task.cancel()  # Don't wait out another connect/ACTIVE budget on release.
 
     async def wait_closed(self, bout_id: str) -> None:
         """Until this bout's hold has closed its connection."""
@@ -828,20 +897,31 @@ class LakebaseWake:
                         await _select_one(hold.connection)
                     hold.keepalives += 1
                 except Exception as exc:
+                    # The previous connection's ACTIVE observation cannot authorize
+                    # a bell during a reconnect, or attest the replacement connection.
+                    hold.active = False
+                    previous, hold.connection = hold.connection, None
                     logger.warning(
                         "Round 5's Lakebase wake connection for bout %s failed its keepalive "
                         "(%s); connecting again", hold.bout_id, type(exc).__name__)
-                    await _close_quietly(hold.connection)
-                    hold.connection = None
+                    await _close_quietly(previous)
+                    if hold.released.is_set():
+                        return
+                    hold.reconnecting = True
                     try:
                         hold.connection, _ = await self._connect_awake()
+                        await self._await_active()
+                        hold.active = True
                     except LakebaseWakeError as error:
                         logger.error(
                             "Round 5's Lakebase wake for bout %s could not connect again (%s); "
                             "the endpoint may suspend before the bout is over", hold.bout_id,
                             error)
                         return
+                    finally:
+                        hold.reconnecting = False
         finally:
+            hold.active = False
             await _close_quietly(hold.connection)
             hold.connection = None
 
@@ -981,15 +1061,16 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         self._clock = clock
         self._switches = _Switches()
         self._lakebase_wake = lakebase_wake
+        self._arm_hold_active = lakebase_wake.holding
 
     # The arm and the Lakebase wake -------------------------------------------------------------
 
     async def prepare(self, bout_id: str, fencing_token: int) -> None:
         """AWS's arm binding unchanged, then Round 5's Lakebase endpoint woken and held, untimed.
 
-        The arm calls this twice (the manager's start-state check, then the engine's own prepare);
-        the second finds the bout held and returns at once. A wake that fails unbinds the bout, so
-        no bell can ring it against a suspended endpoint, and fails the arm by name.
+        The inherited `verify_start_state` binds under the session lock. Only the background
+        arm calls this method: the endpoint can take longer to wake than the browser will wait
+        for both the arm response and a read of the session.
 
         The hold outlives the bell. AWS's Lakebase lane (`_setup_lakebase`) is inherited
         unchanged, and releasing its ramp lets nothing go: the ramp's pooled clients do not keep
@@ -999,12 +1080,24 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         """
 
         await super().prepare(bout_id, fencing_token)
+        scope = self._scopes[bout_id]
         try:
             await self._lakebase_wake.wake(bout_id)
-        except LakebaseWakeError as exc:
-            if self._prepared.get(bout_id) == fencing_token:
-                del self._prepared[bout_id]
-            raise ConnectionSpikeLiveOperationError(str(exc)) from exc
+            # The wake can outlast a lease. Do not stage a resident for a lost or settled arm.
+            await self._fence.assert_current(scope)
+            if (self._prepared.get(bout_id) != fencing_token
+                    or not self._lakebase_wake.holding(bout_id)):
+                raise LakebaseWakeError("Round 5's Lakebase wake was released during the arm")
+        except BaseException as exc:
+            await self.release_failed_prepare(bout_id, fencing_token)
+            if isinstance(exc, LakebaseWakeError):
+                raise ConnectionSpikeLiveOperationError(str(exc)) from exc
+            raise
+
+    async def release_failed_prepare(self, bout_id: str, fencing_token: int) -> None:
+        if self._prepared.get(bout_id) in {None, fencing_token}:
+            await self._settle_commands(bout_id)
+            await self._lakebase_wake.wait_closed(bout_id)
 
     # Clients and warm -------------------------------------------------------------------------
 
@@ -1021,9 +1114,9 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         """Every slow prerequisite before a session can claim, read over Google's APIs."""
 
         clients = await self._assumed_clients(f"warm-{generation}")
-        instance, *runners = await asyncio.gather(
-            asyncio.to_thread(self._pool.read_instance),
-            *(asyncio.to_thread(self._channel.watcher_ready, self.config.runner_vm_names[lane])
+        instance, *runners = await gather_warm(
+            run_probe(lambda _: self._pool.read_instance()),
+            *(check_watcher(self._channel, self.config.runner_vm_names[lane])
               for lane in ("lakebase", "competitor")),
         )
         self._require_sealed_instance(instance)
@@ -1032,8 +1125,33 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
                 # AWS's "temporarily absent from SSM": retried, never a configuration fault.
                 raise ConnectionSpikeLiveTransientError(
                     f"Round 5's {lane} runner VM is not running with its watcher ready")
+        return await self._prove_warm(
+            clients, cleaned_bout_id, allow_reset=self._warm_context is None)
+
+    async def refresh_with_dispatch(
+        self, generation: int, refresh_lane: Callable[[str], Coroutine[Any, Any, datetime]],
+        *, cleaned_bout_id: str | None,
+    ) -> tuple[GcpWarmSetupContext, dict[str, datetime]]:
+        """Each lane's dispatch preflight checks its watcher for this refresh only."""
+
+        async def check_instance() -> GcpSetupClients:
+            clients = await self._assumed_clients(f"warm-{generation}")
+            self._require_sealed_instance(await run_probe(lambda _: self._pool.read_instance()))
+            return clients
+
+        lanes = tuple(self.config.runner_vm_names)
+        clients, *expirations = await gather_warm(
+            check_instance(), *(refresh_lane(lane) for lane in lanes))
+        # No gate or context change until both live watcher checks have succeeded.
+        context = await self._prove_warm(clients, cleaned_bout_id, allow_reset=False)
+        return context, dict(zip(lanes, expirations, strict=True))
+
+    async def _prove_warm(self, clients: GcpSetupClients, cleaned_bout_id: str | None, *,
+                          allow_reset: bool) -> GcpWarmSetupContext:
+        # A refresh on an already warm engine can overlap a claim of the old capsule.
+        # Only an initial warm or a fenced cleanup can safely switch the pool off.
         await self._discover_orphaned_addons(clients, "", include_legacy=False,
-                                             bout_id=cleaned_bout_id)
+                                             bout_id=cleaned_bout_id, allow_reset=allow_reset)
         context = GcpWarmSetupContext(clients=clients, observed_at=self._clock())
         self._warm_context = context  # type: ignore[assignment]
         return context
@@ -1057,15 +1175,14 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
 
     async def _discover_orphaned_addons(  # type: ignore[override]
         self, clients: Any, rds_security_group_id: str, *, include_legacy: bool = True,
-        bout_id: str | None = None,
+        bout_id: str | None = None, allow_reset: bool = True,
     ) -> None:
         """Google's per-bout leftovers are one: the pool left on. Prove the database-only start.
 
-        A pool not at that start with no bout's cleanup outstanding is a leftover no journal
-        holds (a reset that never landed, or a hand on the console), so it is reset here. With
-        cleanup outstanding, that cleanup owns it. An instance still applying an update is neither
-        (FINDINGS 61: its record reads the config from before the update), so it is retried as
-        the cleanup-owned case is, cleanup outstanding or not.
+        A fresh warm can reset a pool left on with no bout's cleanup outstanding. A refresh
+        only observes, since a claim may have acquired the previous capsule in the meantime.
+        With cleanup outstanding, that cleanup owns the reset. A record still applying an
+        update reads the config from before the update (FINDINGS 61), so it is retried.
         """
 
         try:
@@ -1075,6 +1192,10 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
             raise ConnectionSpikeLiveTransientError(
                 "Round 5's AlloyDB instance is still applying an update") from None
         except PoolSetupError:
+            if not allow_reset:
+                # Refuse the refresh. If still idle, its READY -> WARMING CAS will
+                # give a fresh engine exclusive ownership of the repair.
+                raise
             if await self._journal.unresolved_bout_ids():
                 # AWS's "bout-owned proxy is still deleting": the cleanup will settle it.
                 raise ConnectionSpikeLiveTransientError(
@@ -1098,6 +1219,7 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         the lanes are stopped. Nothing in a rung bout's course lets its hold go earlier (`prepare`).
         """
 
+        self._prepared.pop(bout_id, None)
         self._lakebase_wake.release(bout_id)
         return ()
 
@@ -1334,7 +1456,7 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         fails the proof, naming an update still in flight apart from a pool left on."""
 
         self._validate(bout_id)
-        self._lakebase_wake.release(bout_id)
+        await self._settle_commands(bout_id)
         try:
             unresolved = await self._journal.unresolved_bout_ids()
         except Exception as exc:
@@ -1402,6 +1524,9 @@ __all__ = [
     "PoolSetupError",
     "PooledPathStart",
     "PooledPathTimings",
+    "check_watcher",
+    "gather_warm",
     "pool_state",
+    "run_probe",
     "wake_failure",
 ]

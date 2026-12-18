@@ -350,8 +350,10 @@ def test_the_staged_app_yaml_is_what_makes_the_deployed_process_the_app(tmp_path
     (root / "frontend" / "dist").mkdir(parents=True)
     (root / "frontend" / "dist" / "index.html").write_text("<html></html>", encoding="utf-8")
     shutil.copy2(REPO / "app.azure.yaml", root / "app.azure.yaml")
+    shutil.copy2(REPO / "app.gcp.yaml", root / "app.gcp.yaml")
     staged = stage_source(root)
     try:
+        assert not (staged / "app.gcp.yaml").exists()
         document = yaml.safe_load((staged / "app.yaml").read_text(encoding="utf-8"))
     finally:
         shutil.rmtree(staged.parent, ignore_errors=True)
@@ -385,12 +387,22 @@ def test_round4s_source_loses_only_the_features_data_factory_cant_read(monkeypat
     # catalogManaged first, the order tested live; deletion vectors stay, which ADF reads.
     assert warehouse.statements[1:] == [
         "ALTER TABLE `cat`.`sch`.`model_scores_source` DROP FEATURE catalogManaged",
-        "ALTER TABLE `cat`.`sch`.`model_scores_source` DROP FEATURE vacuumProtocolCheck"]
+        "ALTER TABLE `cat`.`sch`.`model_scores_source` DROP FEATURE vacuumProtocolCheck",
+        "SHOW TBLPROPERTIES `cat`.`sch`.`model_scores_source`"]
     assert warehouse.features == ["appendOnly", "deletionVectors", "rowTracking"]
     # Once it's readable, nothing more is committed to it.
     warehouse.statements.clear()
     assert make_source_readable("p", "w", table) == ()
     assert warehouse.statements == ["SHOW TBLPROPERTIES `cat`.`sch`.`model_scores_source`"]
+
+
+def test_a_drop_that_did_not_change_the_delta_features_stops_setup(monkeypatch) -> None:
+    from server.azure_lanes_setup import AzureLaneSetupError
+
+    monkeypatch.setattr(lifecycle, "_sql_rows", lambda _: [{"key": "delta.feature.catalogManaged"}])
+    monkeypatch.setattr(lifecycle, "_sql_statement", lambda *_: {})
+    with pytest.raises(AzureLaneSetupError, match="still carries catalogManaged"):
+        make_source_readable("p", "w", "cat.sch.model_scores_source")
 
 
 def repair_notebook(monkeypatch, manifest: Any) -> str:

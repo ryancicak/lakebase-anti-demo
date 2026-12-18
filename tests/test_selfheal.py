@@ -340,7 +340,7 @@ def test_the_deployed_refusal_is_the_aws_sentence_it_always_was(
 
 @pytest.mark.parametrize("cloud, cli, installer", [
     ("azure", "az", "./antidemo azure-setup"),
-    ("gcp", "gcloud", "./antidemo gcp-setup"),
+    ("gcp", "gcloud", "./bootstrap.sh --apply --deploy-app --yes"),
 ])
 def test_the_deployed_refusal_names_the_editions_own_cli_and_installer(
     monkeypatch: pytest.MonkeyPatch, cloud: str, cli: str, installer: str
@@ -351,11 +351,15 @@ def test_the_deployed_refusal_names_the_editions_own_cli_and_installer(
     monkeypatch.delenv("ANTI_DEMO_MANIFEST", raising=False)
     text = selfheal.deployed_refusal(cloud)
     assert f"no terraform, {cli} or databricks binaries" in text
-    assert f"Run '{installer}' from a checkout on the operator's machine." in text
     assert "aws or databricks" not in text and "'./antidemo setup'" not in text
-    assert text == selfheal.deployed_refusal("aws").replace(
-        "no terraform, aws or", f"no terraform, {cli} or").replace(
-        "'./antidemo setup'", f"'{installer}'")
+    assert f"resume an incomplete setup, run '{installer}'" in text
+    if cloud == "gcp":
+        assert "original .env.bootstrap" in text and "does not guarantee" in text
+        assert "Inspect and reconcile the original installation" in text
+        assert "gcp-setup" not in text
+        return
+    assert "Azure resource group" in text and "ready" in text
+    assert "gcloud" not in text and "bootstrap.sh" not in text
 
 
 async def test_the_deployed_gcp_app_tells_its_operator_gcps_own_remedy(
@@ -384,11 +388,165 @@ async def test_the_deployed_gcp_app_tells_its_operator_gcps_own_remedy(
     assert rendered["audience"] == selfheal.AUDIENCE_OPERATOR and rendered["cloud"] == "gcp"
     assert rendered["detail"].startswith("THE SEALED GCP INFRASTRUCTURE COULD NOT BE CHECKED")
     assert rendered["recovery"]["code"] == "deployed"
+    assert rendered["recovery"]["offered"] is False
+    for key in ("usd_per_day", "usd_per_day_basis", "plan", "confirmation_phrase"):
+        assert rendered["recovery"][key] == ""
     for text in (rendered["recovery"]["refusal"], refused.json()["detail"]):
         assert "no terraform, gcloud or databricks binaries" in text
-        assert "Run './antidemo gcp-setup' from a checkout" in text
+        assert "./bootstrap.sh --apply --deploy-app --yes" in text
+        assert "resume an incomplete setup" in text and "gcp-setup" not in text
         assert "aws or databricks" not in text and "'./antidemo setup'" not in text
     assert refused.status_code == 403
+
+
+def _forbid_aws_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    def not_aws(*_args, **_kwargs):
+        pytest.fail("a non-AWS installation consulted the AWS recovery path")
+
+    for name in (
+        "daily_cost_usd", "recovery_plan", "confirmation_phrase", "latest_attempt",
+        "spawn_recovery", "mutator_command",
+    ):
+        monkeypatch.setattr(selfheal, name, not_aws)
+
+
+@pytest.mark.parametrize("cloud", ["azure", "gcp"])
+@pytest.mark.parametrize("with_manager", [False, True])
+async def test_local_manual_loss_never_quotes_or_launches_the_aws_mutator(
+    installation: Path, monkeypatch: pytest.MonkeyPatch, cloud: str, with_manager: bool
+) -> None:
+    from test_manifest_v8 import azure_manifest
+    from test_manifest_v9 import gcp_manifest
+
+    manifest = azure_manifest() if cloud == "azure" else gcp_manifest()
+    save_manifest(manifest, installation)
+    forced = _presence(
+        monkeypatch, InstallationPresence(PRESENCE_MISSING, sealed=9, absent=2, cloud=cloud)
+    )
+    _forbid_aws_recovery(monkeypatch)
+
+    app = FastAPI()
+    app.include_router(router)
+    if with_manager:
+        app.state.run_manager = type("RunManager", (), {"cloud": cloud})()
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://anti-demo.test") as client:
+        rendered = (await client.get("/api/installation")).json()
+        refused = await client.post("/api/installation/recover", json={"confirm": ""})
+
+    assert rendered["state"] == PRESENCE_MISSING and rendered["cloud"] == cloud
+    recovery = rendered["recovery"]
+    assert recovery["offered"] is False and recovery["code"] == "manual_recovery"
+    assert recovery["attempts_allowed"] == 0 and rendered["attempt"] is None
+    for key in ("usd_per_day", "usd_per_day_basis", "plan", "confirmation_phrase"):
+        assert recovery[key] == ""
+    assert "AWS" not in json.dumps(rendered) and "antidemo setup" not in json.dumps(rendered)
+    if cloud == "azure":
+        assert "Azure resource group" in recovery["refusal"]
+        assert "resume an incomplete setup, run './antidemo azure-setup'" in recovery["refusal"]
+        assert "re-applies Terraform and reseeds" not in rendered["detail"]
+        assert "2 of 9" in rendered["detail"] and "GCP" not in json.dumps(rendered)
+    else:
+        assert "Inspect and reconcile the original installation" in recovery["refusal"]
+    assert refused.status_code == 409 and refused.json()["detail"] == recovery["refusal"]
+    assert forced == ([False] if with_manager else [False, True])
+    assert not selfheal.recovery_paths().journal.exists()
+
+
+@pytest.mark.parametrize("source", ["manager", "manifest", "sweep"])
+async def test_any_azure_evidence_vetoes_a_stale_aws_offer(
+    installation: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    from test_manifest_v8 import azure_manifest
+
+    _forbid_aws_recovery(monkeypatch)
+    if source == "manifest":
+        save_manifest(azure_manifest(status="seeding"), installation)
+    _presence(
+        monkeypatch,
+        InstallationPresence(
+            PRESENCE_MISSING, sealed=7, absent=7, cloud="azure" if source == "sweep" else "aws"
+        ),
+    )
+    app = FastAPI()
+    app.include_router(router)
+    cloud = "azure" if source == "manager" else "aws"
+    app.state.run_manager = type("RunManager", (), {"cloud": cloud})()
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://anti-demo.test"
+    ) as client:
+        rendered = (await client.get("/api/installation")).json()
+        refused = await client.post(
+            "/api/installation/recover", json={"confirm": f"recreate {RUN_ID} for $8.35 a day"}
+        )
+
+    assert rendered["cloud"] == "azure" and rendered["state"] == PRESENCE_UNVERIFIED
+    assert rendered["recovery"]["code"] == "manual_recovery"
+    assert "AWS" not in json.dumps(rendered)
+    assert refused.status_code == 409
+    assert "Azure resource group" in refused.json()["detail"]
+    assert not selfheal.recovery_paths().journal.exists()
+
+
+@pytest.mark.parametrize("cloud", ["azure", "gcp"])
+async def test_deployed_refusal_uses_the_seal_without_a_manager_or_disk(
+    monkeypatch: pytest.MonkeyPatch, cloud: str
+) -> None:
+    from test_manifest_v8 import azure_manifest
+    from test_manifest_v9 import gcp_manifest
+
+    _deployed(monkeypatch)
+    _forbid_aws_recovery(monkeypatch)
+    monkeypatch.delenv("ANTI_DEMO_MANIFEST", raising=False)
+    manifest = azure_manifest() if cloud == "azure" else gcp_manifest()
+    monkeypatch.setattr(selfheal, "load_manifest", lambda: manifest)
+    forced = _presence(monkeypatch, InstallationPresence(PRESENCE_UNVERIFIED))
+    async with _client() as client:
+        rendered = (await client.get(
+            "/api/installation", headers={"x-forwarded-email": manifest.owner}
+        )).json()
+        refused = await client.post("/api/installation/recover", json={"confirm": ""})
+
+    assert rendered["cloud"] == cloud and rendered["recovery"]["code"] == "deployed"
+    assert refused.status_code == 403 and forced == [False]
+    assert refused.json()["detail"] == rendered["recovery"]["refusal"]
+    assert refused.json()["detail"] == selfheal.deployed_refusal(cloud)
+
+
+def test_azure_resume_advice_only_for_an_interrupted_install(
+    installation: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_manifest_v8 import azure_manifest
+
+    _forbid_aws_recovery(monkeypatch)
+    save_manifest(azure_manifest(status="seeding"), installation)
+    state = selfheal.manifest_state()
+    assert "./antidemo azure-setup" in state.transitional_recovery
+    assert "bootstrap.sh" not in state.transitional_recovery
+    assert not selfheal.build_offer(GONE, state).offered
+    with generation_lock.hold_generation(installation, "installer"):
+        assert not selfheal.manifest_state().transitional_recovery
+    save_manifest(azure_manifest(), installation)
+    assert not selfheal.manifest_state().transitional_recovery
+
+
+def test_gcp_resume_advice_is_for_an_interrupted_setup_only(
+    installation: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_manifest_v9 import gcp_manifest
+
+    save_manifest(gcp_manifest(status="seeding"), installation)
+    state = selfheal.manifest_state()
+    assert "./bootstrap.sh --apply --deploy-app --yes" in state.transitional_recovery
+    assert "original .env.bootstrap" in state.transitional_recovery
+    assert "./antidemo" not in state.transitional_recovery
+    # A re-read GCP manifest also rules out acting on another edition's cached verdict.
+    monkeypatch.setattr(selfheal, "daily_cost_usd", lambda: pytest.fail("quoted AWS"))
+    assert not selfheal.build_offer(GONE, state).offered
+    with generation_lock.hold_generation(installation, "installer"):
+        assert not selfheal.manifest_state().transitional_recovery
+    save_manifest(gcp_manifest(), installation)
+    assert not selfheal.manifest_state().transitional_recovery
 
 
 # ---------------------------------------------------------------------------

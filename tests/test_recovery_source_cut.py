@@ -509,9 +509,10 @@ async def test_a_bell_recheck_that_fails_any_other_way_fails_at_once(
     assert cut_warnings(caplog) == []
 
 
+@pytest.mark.parametrize("sibling_already_connected", [False, True])
 @pytest.mark.parametrize("lane", LANES)
 async def test_a_bell_cancelled_while_its_recheck_is_made_again_closes_it_and_stops(
-    lane: str, caplog: pytest.LogCaptureFixture
+    lane: str, caplog: pytest.LogCaptureFixture, sibling_already_connected: bool,
 ) -> None:
     caplog.set_level(logging.WARNING, logger="server.safe_change")
     engine, lakebase, aurora, _, timeline = build_engine()
@@ -521,7 +522,10 @@ async def test_a_bell_cancelled_while_its_recheck_is_made_again_closes_it_and_st
     held = Cut("select", error=None, hold=asyncio.Event())
     sibling = Cut("select", error=None, hold=asyncio.Event())
     cut_recovery_sources(adapter, Cut("select"), held)
-    # The other lane is still at its own recheck, so the cancellation lands on both checks.
+    # A sibling that already returned its connection cannot close it on
+    # cancellation: that is the coordinator's responsibility.
+    if sibling_already_connected:
+        sibling.hold.set()
     cut_recovery_sources(other, sibling)
 
     running = asyncio.create_task(engine.run(arm, stop_control=RecoveryStopControl()))
@@ -562,11 +566,13 @@ async def test_a_towel_thrown_while_a_recheck_is_made_again_stops_the_bout_at_th
     # ends and the bout stops at the barrier, with nothing deleted and nothing restored.
     assert isinstance(result, RecoveryStoppedResult)
     assert result.lanes == {}
+    assert result.launch_skew_ms is None  # no two first actions were observed
     assert result.restore_started is False
     assert lakebase.source_row == aurora.source_row == engine.contract.row
     assert not any(event == "delete_cte" for _, event in timeline)
     assert lakebase.create_calls == aurora.create_calls == 0
     assert "source-2" in closes(timeline, adapter.provider.value)
+    assert all(connection.closed for connection in (*lakebase.connections, *aurora.connections))
     assert cut_warnings(caplog) == [
         f"source_connection_cut round=3 lane={lane} stage=bell tries=2 last=57P01 outcome=recovered"
     ]

@@ -82,8 +82,7 @@ describe('boutView', () => {
     expect(view.scoreable).toBe(true)
   })
 
-  it('treats an unverified opponent time as a floor and refuses a margin', () => {
-    // The Round 2 and Round 3 shape: our lane finished, theirs never verified.
+  it('keeps the unfinished clock but gives no win over an errored lane', () => {
     const view = boutView(
       receipt({
         outcome: 'stopped_short',
@@ -100,9 +99,133 @@ describe('boutView', () => {
       }),
     )
 
-    expect(view.kind).toBe('bounded')
+    expect(view.kind).toBe('unproven')
+    expect(view.contract.formalWinner).toBeNull()
     expect(view.opponentIsLowerBound).toBe(true)
     expect(view.marginMs).toBeNull()
+  })
+
+  it.each(['make_schema_change_safely', 'recover_deleted_order'] as const)(
+    '%s distinguishes failures, towels and declared timeouts with the same two readings',
+    (round_id) => {
+      const exact = { ms: 5_000, state: 'verified' as const, lower_bound: false, reason: null }
+      const floor = { ms: 90_000, state: 'failed' as const, lower_bound: true, reason: null }
+      for (const home of [true, false]) {
+        const winner = home ? 'lakebase' : 'competitor'
+        const bout = receipt({
+          round_id, outcome: 'stopped_short', margin_ms: null, remembered_result: null,
+          lakebase: home ? exact : floor, opponent_lane: home ? floor : exact,
+        })
+        const row = (value: BoutReceipt) => summariseRounds([value])[ROUND_ORDER.indexOf(round_id)]
+        for (const sealing_event of ['run_finished', 'session_failed', 'towel_finished', 'towel_update']) {
+          const failed = { ...bout, sealing_event }
+          expect(boutView(failed).contract).toMatchObject({
+            formalWinner: null, marginMs: null, shareable: false, resultStatus: 'comparison_incomplete',
+          })
+          // Old receipts called the time until an error a lower bound. A
+          // subsequent towel must not change that error into a loss.
+          expect(row(failed)).toMatchObject({
+            status: 'no_result', marginMs: null, towelThrown: sealing_event.startsWith('towel_'),
+            lakebaseMs: home ? exact.ms : null, opponentMs: home ? null : exact.ms,
+            lakebaseIsLowerBound: false, opponentIsLowerBound: false,
+          })
+          expect(verdictFor(row(failed), 'read').winner).toBeNull()
+        }
+        // The server records a running lane frozen by a towel as incomplete.
+        const frozen = { ...floor, state: 'incomplete' as const }
+        const towel = {
+          ...bout, lakebase: home ? exact : frozen, opponent_lane: home ? frozen : exact,
+        }
+        const timedOut = { ...floor, timed_out: true }
+        for (const stopped of [
+          { ...bout, outcome: 'declared' as const },
+          { ...towel, sealing_event: 'towel_finished' },
+          { ...towel, sealing_event: 'towel_update', cleanup_failure: 'Cleanup failed' },
+          receipt({
+            ...bout, sealing_event: 'towel_finished', comparison_kind: 'adjudicated_stoppage',
+            winner_lane_id: winner, lakebase: home ? exact : timedOut, opponent_lane: home ? timedOut : exact,
+          }),
+        ]) {
+          expect(boutView(stopped).contract).toMatchObject({
+            formalWinner: winner, marginMs: null, resultStatus: 'adjudicated_stoppage',
+            shareable: !stopped.cleanup_failure,
+          })
+          const result = row(stopped)
+          expect(result).toMatchObject({
+            marginMs: null, towelThrown: stopped.outcome === 'stopped_short',
+            lakebaseIsLowerBound: !home, opponentIsLowerBound: home,
+          })
+          const verdict = verdictFor(result, 'read')
+          expect(verdict.winner?.badge).toBe(home ? 'LB' : 'OPP')
+          expect(verdict.figure).toBe('5.00s')
+          expect(verdict.laneNote).toContain('LOWER BOUND 1m 30s · MARGIN N/A')
+        }
+      }
+    },
+  )
+
+  it.each(['make_schema_change_safely', 'recover_deleted_order'] as const)(
+    'keeps independent %s timeout floors on the board without a winner',
+    (round_id) => {
+      const floor = { ms: 90_001, state: 'failed' as const, lower_bound: true, timed_out: true, reason: null }
+      for (const sealing_event of ['run_finished', 'towel_finished']) {
+        const bout = receipt({
+          round_id, sealing_event, outcome: 'stopped_short', margin_ms: null, remembered_result: null,
+          lakebase: floor, opponent_lane: { ...floor, ms: 90_013 },
+        })
+        expect(boutView(bout).contract).toMatchObject({
+          formalWinner: null, marginMs: null, shareable: false, evidence: { laneShape: 'both_lower_bounds' },
+        })
+        expect(summariseRounds([bout])[ROUND_ORDER.indexOf(round_id)]).toMatchObject({
+          status: 'no_result', lakebaseMs: 90_001, opponentMs: 90_013,
+          lakebaseIsLowerBound: true, opponentIsLowerBound: true, marginMs: null,
+        })
+      }
+    },
+  )
+
+  it.each(['wake_idle_app', 'make_schema_change_safely', 'recover_deleted_order'] as const)(
+    '%s uses the strict five-millisecond rule on legacy clock pairs',
+    (round_id) => {
+      for (const gap of [-5, -4.99, 0, 4.99, 5]) {
+        const tied = Math.abs(gap) < 5
+        const bout = receipt({
+          round_id, remembered_result: null, margin_ms: gap,
+          opponent_lane: { ...receipt().opponent_lane, ms: 2400 + gap },
+        })
+        expect(boutView(bout).contract).toMatchObject({
+          formalWinner: tied ? 'tie' : gap > 0 ? 'lakebase' : 'competitor',
+          marginMs: tied ? null : 5, resultStatus: 'declared_comparison',
+        })
+      }
+    },
+  )
+
+  it('retains the declared ruling at a late towel, but not on a failed pair', () => {
+    const bout = receipt({
+      round_id: 'recover_deleted_order', sealing_event: 'towel_finished',
+      comparison_kind: 'measured', winner_lane_id: 'lakebase',
+      remembered_result: 'Toweled after both exact lane proofs verified · Normal result retained',
+    })
+    expect(summariseRounds([bout])[2]).toMatchObject({
+      status: 'lakebase_faster', marginMs: 11_670, towelThrown: true, stoppedShort: false,
+    })
+    const tie = receipt({
+      ...bout, comparison_kind: 'tie', winner_lane_id: null, margin_ms: null,
+      opponent_lane: { ...bout.opponent_lane, ms: 2403 },
+    })
+    expect(summariseRounds([tie])[2]).toMatchObject({ status: 'tie', marginMs: null })
+    expect(tally([tie])).toMatchObject({ declared: 1, stoppedShort: 0 })
+    for (const pair of [bout, tie]) {
+      const failed = { ...pair, sealing_event: 'session_failed', outcome: 'stopped_short' as const }
+      expect(boutView(failed).contract).toMatchObject({ formalWinner: null, marginMs: null, shareable: false })
+    }
+  })
+
+  it('does not revive a refused comparison from two exact clocks', () => {
+    expect(boutView(receipt({ outcome: 'stopped_short', margin_ms: null })).contract).toMatchObject({
+      formalWinner: null, marginMs: null, shareable: false, resultStatus: 'comparison_incomplete',
+    })
   })
 
   it('reads a Round 2 lane stopped at its bound as a declared Lakebase win over a floor', () => {
@@ -453,10 +576,36 @@ describe('groupByRound', () => {
     expect(groups.every((group) => group.roundTitle.length > 0)).toBe(true)
   })
 
-  it('leaves an unmeasured attempt off the board', () => {
-    const groups = groupByRound([receipt({ has_measurements: false, outcome: 'pending' })])
+  it.each(['run_finished', 'session_failed', 'towel_finished'])(
+    'uses an unmeasured %s for the latest attempt without erasing scored history',
+    (sealing_event) => {
+      const prior = receipt({ round_id: 'recover_deleted_order' })
+      const towel = sealing_event === 'towel_finished'
+      const lane = { ms: null, state: towel ? 'incomplete' : 'failed', lower_bound: false, reason: null } as const
+      const stopped = receipt({
+        round_id: prior.round_id, receipt: 'STOPPED', sealing_event, outcome: 'stopped_short',
+        has_measurements: false, lakebase: lane, opponent_lane: lane, margin_ms: null,
+        remembered_result: null, sealed_at: '2026-08-15T20:00:00Z',
+      })
+      const pending = { ...stopped, outcome: 'pending' as const, sealed_at: '2026-08-15T21:00:00Z' }
+      const history = [pending, stopped, prior]
+      const group = groupByRound(history)[2]
+      expect(group.bouts.map((view) => view.receipt)).toEqual([prior])
+      expect(group.abandonedOnRecord).toBe(1)
+      expect(tally(history).boutsRun).toBe(1)
+      expect(summariseRounds(history)[2]).toMatchObject({
+        status: 'abandoned', lakebaseMs: null, opponentMs: null, marginMs: null,
+        boutsOnRecord: 1, towelThrown: towel, sealedAt: Date.parse(stopped.sealed_at),
+      })
+      expect(summariseRounds([prior, pending])[2].status).toBe('lakebase_faster')
+      expect(summariseRounds([pending])[2].status).toBe('unrun')
+      expect(summariseRounds(history, { roundId: prior.round_id, running: true })[2].status).toBe('running')
+    },
+  )
 
-    expect(groups[0].unrun).toBe(true)
+  it('never counts a pending attempt as an abandonment', () => {
+    const groups = groupByRound([receipt({ has_measurements: false, outcome: 'pending' })])
+    expect(groups[0]).toMatchObject({ unrun: true, abandonedOnRecord: 0, latestAttempt: null })
   })
 })
 

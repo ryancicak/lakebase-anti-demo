@@ -1,6 +1,6 @@
 /**
  * The installation banner: whether the infrastructure the rounds run on is
- * still there, and -- locally, and only locally -- the button that re-creates it.
+ * still there, and -- only for a local AWS installation -- the recovery button.
  *
  * The whole screen turns on one distinction. "The account was read and the
  * resources are gone" is a fact to act on. "The account could not be read" is
@@ -55,14 +55,14 @@ const CLOUD_WORDS: Record<InstallationCloudName, CloudWords> = {
   },
   azure: {
     account: 'Azure subscription',
-    gone: 'THE SEALED AZURE INFRASTRUCTURE IS GONE',
+    gone: 'AZURE RESOURCES ARE MISSING',
     engines: 'Azure Database for PostgreSQL',
     refresh: 'Refresh this installation’s Azure sign-in; with the Azure CLI that is:\n\n    az login\n',
     principals: 'its identities',
   },
   gcp: {
     account: 'Google Cloud project',
-    gone: 'THE SEALED GOOGLE CLOUD INFRASTRUCTURE IS GONE',
+    gone: 'GOOGLE CLOUD RESOURCES ARE MISSING',
     engines: 'AlloyDB',
     refresh: 'Refresh this installation’s Google sign-in; with the Google Cloud CLI that is:\n\n    gcloud auth login\n',
     principals: 'its service accounts',
@@ -71,6 +71,11 @@ const CLOUD_WORDS: Record<InstallationCloudName, CloudWords> = {
 
 function cloudWords(status: InstallationStatus): CloudWords {
   return CLOUD_WORDS[status.cloud ?? 'aws']
+}
+
+function supportsAutomaticRecovery(status: InstallationStatus): boolean {
+  // An older server can offer the AWS installer on Azure. Never show its terms or progress.
+  return !status.deployed && (status.cloud ?? 'aws') === 'aws'
 }
 
 export interface BannerCopy {
@@ -126,14 +131,14 @@ export function bannerCopy(status: InstallationStatus): BannerCopy | null {
   return {
     ...copy,
     title: 'BACKSTAGE · FOR THE OPERATOR',
-    lede: deployedLede(status),
+    lede: inventoryLede(status),
     instead: status.recovery.refusal || copy.instead,
     quiet: true,
   }
 }
 
 /**
- * One line for the deployed operator: what was checked, and where the audience's
+ * One line for the operator: what was checked, and where the audience's
  * question is answered.
  *
  * It reports this surface's own reading and stops. It deliberately does not say
@@ -141,7 +146,7 @@ export function bannerCopy(status: InstallationStatus): BannerCopy | null {
  * round-select screen, and a second surface restating it is exactly how the two
  * come to disagree.
  */
-function deployedLede(status: InstallationStatus): string {
+function inventoryLede(status: InstallationStatus): string {
   const card = 'Which rounds can run tonight is decided on the round-select screen, not here.'
   switch (status.state) {
     case 'verified_missing':
@@ -156,16 +161,28 @@ function deployedLede(status: InstallationStatus): string {
 }
 
 function presenceCopy(status: InstallationStatus): BannerCopy | null {
-  if (status.attempt && (status.attempt.phase === 'spawned' || status.attempt.phase === 'running')) {
+  const automatic = supportsAutomaticRecovery(status)
+  const attempt = automatic ? status.attempt : null
+  if (attempt && (attempt.phase === 'spawned' || attempt.phase === 'running')) {
     return {
       tone: 'working',
       title: 'RE-CREATING THE INFRASTRUCTURE',
-      lede: status.attempt.detail,
+      lede: attempt.detail,
       instead: 'Leave this open. It keeps polling, and it survives a reload.',
     }
   }
   switch (status.state) {
     case 'verified_missing':
+      if (!automatic) {
+        return {
+          tone: 'gone',
+          title: cloudWords(status).gone,
+          lede: inventoryLede(status),
+          instead: (status.recovery.code === 'manual_recovery' && status.recovery.refusal)
+            || `Automatic recovery is unavailable here. Check the ${cloudWords(status).account} `
+            + 'against the original installation manifest and Terraform state.',
+        }
+      }
       return {
         tone: 'gone',
         title: cloudWords(status).gone,
@@ -192,8 +209,8 @@ function presenceCopy(status: InstallationStatus): BannerCopy | null {
           'Fix the read, not the infrastructure. '
           + cloudWords(status).refresh
           + '\n'
-          + 'This banner answers itself within about 30 seconds of the credentials '
-          + 'coming back, with no restart.\n'
+          + 'Automatic checks resume about 30 seconds after a failed read finishes. '
+          + 'You can check again sooner without restarting.\n'
           + '\n'
           + 'One thing to know before reaching for a workaround: if this account has '
           + `automation that deletes idle resources, it deletes ${cloudWords(status).principals} as well `
@@ -201,7 +218,7 @@ function presenceCopy(status: InstallationStatus): BannerCopy | null {
           + 'confirmed absence. Where such a sweep exists that makes this the '
           + 'likeliest way a genuine loss shows up — and it still is not proof of '
           + 'one. If the resources really are gone, the first sweep that succeeds '
-          + 'will say so and the recovery control will appear.',
+          + (automatic ? 'will say so and the recovery control will appear.' : 'will say so. Recovery is manual.'),
       }
     case 'never_checked':
       return {
@@ -344,9 +361,9 @@ export function InstallationBanner() {
     return () => { mounted.current = false }
   }, [read])
 
-  const running = Boolean(
-    status?.attempt && (status.attempt.phase === 'spawned' || status.attempt.phase === 'running'),
-  )
+  const automatic = status && supportsAutomaticRecovery(status)
+  const attempt = automatic ? status.attempt : null
+  const running = attempt?.phase === 'spawned' || attempt?.phase === 'running'
 
   useEffect(() => {
     const timer = window.setInterval(() => { void read(false) }, running ? ATTEMPT_POLL_MS : POLL_MS)
@@ -375,14 +392,14 @@ export function InstallationBanner() {
     <>
       <p className="installation-instead">{copy.instead}</p>
 
-      {status.transitional_recovery && (
+      {status.transitional_recovery && (automatic || !status.recovery.offered) && (
         <p className="installation-transitional">{status.transitional_recovery}</p>
       )}
       {status.mutation_in_progress && (
         <p className="installation-holder">{status.mutation_holder}</p>
       )}
 
-      {status.attempt && <Progress attempt={status.attempt} />}
+      {attempt && <Progress attempt={attempt} />}
 
       <div className="installation-controls">
         <button type="button" onClick={() => { void read(true) }} disabled={checking}>
@@ -392,7 +409,7 @@ export function InstallationBanner() {
             single-flight guard is the real one; this stops the control being
             drawn at all while an installer is in flight, so nobody presses a
             button whose only outcome would be a refusal and a corpse in the log. */}
-        {status.state === 'verified_missing' && status.recovery.offered && !running && (
+        {automatic && status.state === 'verified_missing' && status.recovery.offered && !running && (
           <Confirm status={status} onDone={() => { void read(false) }} />
         )}
       </div>

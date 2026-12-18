@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import urllib.parse
 from collections.abc import Mapping
 from typing import Any
 
@@ -133,6 +134,19 @@ def test_a_401_mints_a_new_token_and_sends_the_call_once_more() -> None:
     assert minted[0] == 2 and transport.bearers == ["stale", "fresh"]
 
 
+@pytest.mark.parametrize("status", [401, 429, 503])
+@pytest.mark.parametrize(("operation", "fragment"), [
+    ("delete_batch", "/batches/"), ("delete_stream", "/streams/"),
+    ("delete_connection_profile", "/connectionProfiles/"),
+])
+def test_a_delete_cannot_retry_on_a_name_without_fresh_proof(status, operation, fragment):
+    api, transport, _ = client([("DELETE", fragment, error(status, "refused", "fixture"))])
+    with pytest.raises(GcpError) as caught:
+        getattr(api, operation)(REGION, "example")
+    assert caught.value.status == status
+    assert len(transport.calls) == 1
+
+
 def test_throttling_is_retried_after_its_retry_after() -> None:
     slept: list[float] = []
     transport = ScriptedTransport([
@@ -247,15 +261,57 @@ def test_a_patient_clients_upload_waits_a_throttle_out_too() -> None:
                      "throttled it (HTTP 429)"]
 
 
-def test_a_guest_attribute_read_is_answered_after_its_own_retries_whatever_the_patience() -> None:
-    # The reply channel polls these faster than Compute's ten a minute per VM and waits a throttle
-    # out at its own cadence (`RunnerChannel`), so the client's patience is not spent on them.
+@pytest.mark.parametrize(("answer", "status", "delay"), [
+    (throttled("17"), 429, 17.0), (Response(503, None, {}), 503, 0.0),
+    (TimeoutError(), None, 0.0),
+])
+def test_only_the_channel_retries_guest_reads_even_on_a_patient_client(
+        answer: Response | Exception, status: int | None, delay: float) -> None:
     api, transport, slept, lines = patient(
-        [("GET", "/instances/runner-1/getGuestAttributes", throttled())] * 5, (30.0, 60.0))
+        [("GET", "/instances/runner-1/getGuestAttributes", answer)], (30.0, 60.0))
     with pytest.raises(GcpError) as refused:
         api.guest_attributes("us-west1-b", "runner-1", "anti-demo")
-    assert refused.value.status == 429
-    assert slept == OWN_RETRIES and lines == [] and transport.script == []
+    assert (refused.value.status, refused.value.retry_after) == (status, delay)
+    assert slept == [] and lines == [] and len(transport.calls) == 1
+
+
+def test_a_rejected_guest_read_token_is_renewed_on_the_next_permitted_read() -> None:
+    path = "/instances/runner-1/getGuestAttributes"
+    api, transport, minted = client(
+        [("GET", path, Response(401, None, {})), ("GET", path, ok({}))],
+        tokens=[AccessToken("stale"), AccessToken("fresh")])
+    with pytest.raises(GcpError) as refused:
+        api.guest_attributes("us-west1-b", "runner-1", "anti-demo")
+    assert refused.value.status == 401 and minted == [1] and len(transport.calls) == 1
+    assert api.guest_attributes("us-west1-b", "runner-1", "anti-demo") == {}
+    assert minted == [2] and transport.bearers == ["stale", "fresh"]
+
+
+def test_guest_read_admission_runs_after_auth_and_can_stop_before_transport() -> None:
+    steps: list[str] = []
+
+    def mint() -> AccessToken:
+        steps.append("mint")
+        return AccessToken("test")
+
+    def permit() -> float:
+        steps.append("permit")
+        return 1.5
+
+    def expired() -> float:
+        raise TimeoutError("deadline passed")
+
+    def send(_method: str, _url: str, _headers: Mapping[str, str], _body: bytes | None,
+             timeout: float) -> Response:
+        steps.append("send")
+        assert timeout == 1.5
+        return ok({})
+
+    api = GcpClient(PROJECT, token_source=mint, transport=send)
+    assert api.guest_attributes("us-west1-b", "runner-1", "anti-demo", before_send=permit) == {}
+    with pytest.raises(TimeoutError, match="deadline passed"):
+        api.guest_attributes("us-west1-b", "runner-1", "anti-demo", before_send=expired)
+    assert steps == ["mint", "permit", "send"]
 
 
 def test_a_gateway_timeout_is_sent_again_only_when_the_call_is_idempotent() -> None:
@@ -276,8 +332,10 @@ def test_a_call_that_got_no_answer_is_sent_again_when_idempotent() -> None:
     ])
     assert api.get_cluster(REGION, "a") == {"name": "a"}
     batch, _, _ = client([("POST", "/batches", OSError("reset"))])
-    with pytest.raises(GcpError, match="no answer to a POST"):
+    with pytest.raises(GcpError, match="no answer to a POST") as unanswered:
         batch.create_batch(REGION, "b1", {"pysparkBatch": {}})
+    assert unanswered.value.code == "GCP_TRANSPORT_NO_RESPONSE"
+    assert unanswered.value.retry_can_clear
 
 
 def test_a_long_running_operation_is_followed_to_its_end() -> None:
@@ -588,13 +646,30 @@ def test_every_page_of_the_regions_backups_is_read() -> None:
         refused.list_backups(REGION)
 
 
+@pytest.mark.parametrize("refusal", [Response(401, None, {}), throttled()])
+def test_a_caller_verified_non_idempotent_delete_is_never_replayed_by_name(refusal):
+    api, transport, slept, _ = patient([("DELETE", "/backups/one", refusal)], (30.0,))
+    url = f"{ALLOYDB}/{api.backup_path(REGION, 'one')}"
+    assert api.request("DELETE", url, idempotent=False) == refusal
+    assert len(transport.calls) == 1 and not slept
+
+
+def _verified_backup() -> dict[str, str]:
+    """Stand in for the uninstaller's live ownership check in the transport-only tests."""
+
+    return {"uid": "original"}
+
+
 def test_a_backup_delete_answers_its_operation_or_none_when_already_gone() -> None:
     api, transport, _ = client([
         ("DELETE", "/backups/automated-bkp-1", ok(operation("op-b"))),
         ("DELETE", "/backups/automated-bkp-2", Response(404, None, {})),
     ])
-    assert api.delete_backup(REGION, "automated-bkp-1")["name"].endswith("op-b")
-    assert api.delete_backup(REGION, "automated-bkp-2") is None
+    with pytest.raises(ValueError, match="ownership"):
+        api.delete_backup(REGION, "automated-bkp-1", verify=None)  # type: ignore[arg-type]
+    started = api.delete_backup(REGION, "automated-bkp-1", verify=_verified_backup)
+    assert started["name"].endswith("op-b")
+    assert api.delete_backup(REGION, "automated-bkp-2", verify=_verified_backup) is None
     assert transport.calls[0][:2] == (
         "DELETE", f"{ALLOYDB}/projects/{PROJECT}/locations/{REGION}/backups/automated-bkp-1")
 
@@ -612,10 +687,10 @@ def test_a_queued_backup_delete_is_sent_again_and_other_refusals_are_immediate()
     ])
     api = GcpClient(PROJECT, token_source=lambda: AccessToken("tok"), transport=transport,
                     sleep=slept.append)
-    assert api.delete_backup(REGION, "b1")["name"].endswith("op-b1")
+    assert api.delete_backup(REGION, "b1", verify=_verified_backup)["name"].endswith("op-b1")
     assert slept == [OPERATION_QUEUE_RETRY_SECONDS]
     with pytest.raises(GcpError, match="backup b2 was not deleted: FAILED_PRECONDITION") as kept:
-        api.delete_backup(REGION, "b2")
+        api.delete_backup(REGION, "b2", verify=_verified_backup)
     assert slept == [OPERATION_QUEUE_RETRY_SECONDS]  # never sent again
     assert PROJECT not in str(kept.value) and kept.value.code == "FAILED_PRECONDITION"
     clock = [0.0]
@@ -623,7 +698,7 @@ def test_a_queued_backup_delete_is_sent_again_and_other_refusals_are_immediate()
                          clock=clock)
     stuck._sleep = lambda seconds: clock.__setitem__(0, clock[0] + 300.0)
     with pytest.raises(GcpError, match="ABORTED"):
-        stuck.delete_backup(REGION, "b3", bound_seconds=600.0)
+        stuck.delete_backup(REGION, "b3", verify=_verified_backup, bound_seconds=600.0)
 
 
 def test_metadata_is_merged_under_the_vms_fingerprint() -> None:
@@ -702,6 +777,124 @@ def test_every_page_of_a_search_is_read() -> None:
     assert "assetTypes=alloydb.googleapis.com%2FCluster" in transport.calls[0][1]
 
 
+def test_page_tokens_are_opaque_and_never_accumulate_in_the_original_query():
+    tokens = ["p+2/= &other=1?#", "p%3D3"]
+    api, transport, _ = client([
+        ("GET", ":searchAllResources?", ok({"nextPageToken": tokens[0]})),
+        ("GET", "pageToken=", ok({"results": [{"name": "one"}], "nextPageToken": tokens[1]})),
+        ("GET", "pageToken=", ok({"results": [{"name": "two"}], "nextPageToken": ""})),
+    ])
+    kinds = ["alloydb.googleapis.com/Cluster", "alloydb.googleapis.com/Backup"]
+    assert api.search_resources(query="labels:demo", asset_types=kinds, pages=3) == [
+        {"name": "one"}, {"name": "two"}]
+    assert not transport.script
+    for token, (method, url, _) in zip([None, *tokens], transport.calls, strict=True):
+        parsed = urllib.parse.urlsplit(url)
+        assert method == "GET" and not parsed.fragment
+        assert urllib.parse.parse_qs(parsed.query) == {
+            "assetTypes": kinds, "pageSize": ["500"], "query": ["labels:demo"],
+            **({"pageToken": [token]} if token else {}),
+        }
+
+
+@pytest.mark.parametrize(("tokens", "limit", "reason"), [
+    ([], 0, "page limit"),
+    (["first"], 1, "page limit"),
+    (["first", "second"], 2, "page limit"),
+    (["first", "first"], 10, "repeated nextPageToken"),
+    (["first", "second", "first"], 10, "repeated nextPageToken"),
+])
+def test_a_truncated_or_cyclic_listing_never_returns_a_partial_prefix(tokens, limit, reason):
+    api, transport, _ = client([
+        ("GET", "/backups?", ok({"backups": [{"name": "a"}], "nextPageToken": token}))
+        for token in tokens
+    ])
+    with pytest.raises(GcpError, match=reason) as failed:
+        api.list_backups(REGION, pages=limit)
+    assert failed.value.code == "INCOMPLETE_LIST"
+    assert not transport.script and len(transport.calls) == len(tokens)
+    assert PROJECT not in str(failed.value) and all(t not in str(failed.value) for t in tokens)
+
+
+@pytest.mark.parametrize("bad", [
+    [], None, {"wrongCollection": []}, {"clusters": None}, {"clusters": {}},
+    {"clusters": "invalid"}, {"clusters": [None]}, {"clusters": [{"name": "a"}, 1]},
+    {"clusters": [{}]}, {"clusters": [{"name": 1}]}, {"clusters": [{"name": " "}]},
+    {"clusters": [{"name": "a", "error": {}}]}, {"clusters": [], "error": {}},
+    {"clusters": [], "unreachable": ["us-east4"]}, {"unreachable": None},
+    {"nextPageToken": 0}, {"nextPageToken": None}, {"nextPageToken": ["p2"]},
+    {"nextPageToken": "  "}, {"warning": {"code": "PARTIAL_SUCCESS"}},
+])
+def test_a_bad_second_page_invalidates_the_whole_listing(bad):
+    api, transport, _ = client([
+        ("GET", "/clusters", ok({"clusters": [{"name": "first"}], "nextPageToken": "p2"})),
+        ("GET", "/clusters?pageToken=p2", ok(bad)),
+    ])
+    with pytest.raises(GcpError, match="could not be listed") as failed:
+        api.list_clusters(REGION)
+    assert failed.value.code == "INCOMPLETE_LIST" and not transport.script
+
+
+def test_a_google_error_inside_http_200_is_not_an_empty_listing():
+    api, _, _ = client([("GET", "/backups?", ok({
+        "backups": [], "error": {"code": 403, "status": "PERMISSION_DENIED",
+                                  "message": f"Cannot read projects/{PROJECT}/locations"}
+    }))])
+    with pytest.raises(GcpError, match="PERMISSION_DENIED") as failed:
+        api.list_backups(REGION)
+    assert failed.value.code == "PERMISSION_DENIED" and PROJECT not in str(failed.value)
+
+
+@pytest.mark.parametrize(("last", "reason"), [
+    ({"nextPageToken": "more"}, "repeated nextPageToken"),
+    ({"nextPageToken": "another"}, "page limit"),
+    ({"batches": [None]}, "invalid batches entry"),
+    ({"batches": [{"state": "SUCCEEDED"}]}, "unnamed batches entry"),
+])
+def test_batch_history_must_end_cleanly_even_after_a_page_of_ended_records(last, reason):
+    api, transport, _ = client([
+        ("GET", "/batches?", ok({"batches": [{"name": "done", "state": "SUCCEEDED"}],
+                                 "nextPageToken": "more"})),
+        ("GET", "pageToken=more", ok(last)),
+    ])
+    with pytest.raises(GcpError, match=reason) as failed:
+        api.list_batches(REGION, pages=2)
+    assert failed.value.code == "INCOMPLETE_LIST" and not transport.script
+
+
+def test_real_empty_and_metadata_only_pages_are_not_failures():
+    api, transport, _ = client([
+        ("GET", "/clusters", ok({})),
+        ("GET", "/backups?", ok({"unreachable": [], "nextPageToken": ""})),
+        ("GET", "/global/addresses", ok({"kind": "compute#addressList", "id": "example",
+                                         "warning": {"code": "NO_RESULTS_ON_PAGE"},
+                                         "nextPageToken": "p2"})),
+        ("GET", "/global/addresses?pageToken=p2", ok({"items": [{"name": "psa"}]})),
+        ("GET", "/b/example-bucket/o?", ok({"kind": "storage#objects", "prefixes": []})),
+        ("GET", "/connectionProfiles", ok({"connectionProfiles": [{"name": "profile"}]})),
+        ("GET", "/streams", ok({"streams": [{"name": "stream", "errors": []}]})),
+    ])
+    assert api.list_clusters(REGION) == api.list_backups(REGION) == []
+    assert api.list_global_addresses() == [{"name": "psa"}]
+    assert api.list_objects("example-bucket", "folder/") == []
+    assert api.list_connection_profiles(REGION) == [{"name": "profile"}]
+    assert api.list_streams(REGION) == [{"name": "stream", "errors": []}]
+    assert not transport.script
+
+
+def test_a_peering_is_not_a_named_resource_but_must_still_identify_a_connection():
+    connection = {"network": f"projects/{PROJECT}/global/networks/test",
+                  "reservedPeeringRanges": ["test-psa"]}
+    api, transport, _ = client([
+        ("GET", "/connections?", ok({"connections": [connection]})),
+        ("GET", "/connections?", ok({"connections": [{"peering": []}]})),
+    ])
+    assert api.service_connections("test") == [connection]
+    with pytest.raises(GcpError, match="invalid service connection"):
+        api.service_connections("test")
+    assert not transport.script
+
+
 def test_service_usage_and_service_networking_and_streams_and_batches_read_plainly() -> None:
     api, transport, _ = client([
         ("GET", "/services/alloydb.googleapis.com", ok({"state": "ENABLED"})),
@@ -736,6 +929,25 @@ def test_a_refusal_naming_the_project_has_it_cut_out() -> None:
 def test_an_empty_project_is_refused_at_construction() -> None:
     with pytest.raises(ValueError, match="project is empty"):
         GcpClient("  ", token_source=lambda: AccessToken("tok"))
+
+
+@pytest.mark.parametrize("bad", [
+    error(403, "PERMISSION_DENIED", "denied"), ok({}), ok({"projectNumber": "not-a-number"}),
+    ok({"projectNumber": "123", "projectId": "another-project"}),
+    ok({"projectNumber": "123", "error": {}}),
+])
+def test_only_a_verified_project_number_is_cached_and_only_on_that_client(bad):
+    path = f"cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}"
+    api, transport, _ = client([
+        ("GET", path, bad),
+        ("GET", path, ok({"projectId": PROJECT, "projectNumber": "123"})),
+    ])
+    with pytest.raises(GcpError):
+        api.project_number()
+    assert api.project_number() == api.project_number() == "123"
+    assert len(transport.calls) == 2
+    other, _, _ = client([("GET", path, ok({"projectNumber": "456"}))])
+    assert other.project_number() == "456"
 
 
 # Names, labels and bindings: what the inventory, the lease and ALL GONE call -------------------

@@ -460,7 +460,8 @@ async def test_towel_stops_competitor_during_connect_after_restore_started() -> 
     assert aurora.provider_account == set()
 
 
-async def test_verified_competitor_is_authoritative_before_connection_cleanup() -> None:
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_competitor_verdict_is_public_before_connection_cleanup(succeeds) -> None:
     engine, lakebase, aurora, _, _ = build_engine()
     arm = await engine.arm(CompetitorId.AURORA_SERVERLESS_V2)
     cleanup_started = asyncio.Event()
@@ -471,6 +472,8 @@ async def test_verified_competitor_is_authoritative_before_connection_cleanup() 
     async def connect_source_with_blocked_verification_cleanup(plan):
         connection = await original_connect_source(plan)
         if len(aurora.connections) == 4:
+            if not succeeds:
+                aurora.source_row = engine.contract.row  # source verification must now fail
             original_close = connection.close
 
             async def blocked_close() -> None:
@@ -490,15 +493,15 @@ async def test_verified_competitor_is_authoritative_before_connection_cleanup() 
 
     await asyncio.wait_for(cleanup_started.wait(), timeout=1)
 
-    assert stop.completed_lanes["competitor"].ok is True
-    assert any(
-        item.lane_id == "competitor" and item.phase == RecoveryPhase.VERIFIED
-        for item in progress
-    )
-
-    allow_cleanup.set()
+    try:
+        assert "competitor" in stop.terminal_lanes
+        assert ("competitor" in stop.completed_lanes) is succeeds
+        expected = RecoveryPhase.VERIFIED if succeeds else RecoveryPhase.FAILED
+        assert any(item.lane_id == "competitor" and item.phase == expected for item in progress)
+    finally:
+        allow_cleanup.set()
     result = await asyncio.wait_for(run, timeout=1)
-    assert result.lanes["competitor"].ok is True
+    assert result.lanes["competitor"].ok is succeeds
     assert all(connection.closed for connection in aurora.connections)
     assert all(connection.closed for connection in lakebase.connections)
 

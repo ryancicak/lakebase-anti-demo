@@ -270,6 +270,24 @@ table is missing or ungranted, startup refuses rather than installing no power
 store and serving anyway. `antidemo renew` is not the upgrade either: its
 Round 5 re-seal can create this table, but it never grants it to the app.
 
+### Upgrading from v1.4.0
+
+Use the original installation directory and its `.env.bootstrap`. Update the checkout
+and run `uv sync --locked`. The change to the Round 5 runners is specific to Google
+Cloud. There is no change to the shared runner files or coordination schema.
+
+- **AWS:** `./bootstrap.sh --deploy-only --yes`.
+- **Azure:** `./bootstrap.sh --apply --deploy-app --yes`.
+- **Google Cloud:** `./bootstrap.sh --apply --deploy-app --yes`. Allow an interruption
+  and wait for all bouts and cleanups to finish first. The installer temporarily
+  stops the App when a runner refresh is needed, then starts compute before it
+  publishes the replacement. The App keeps its service principal. Preserve the
+  existing snapshot and workspace source; the installer checks them before replacing
+  files. See [GCP upgrades and retries](GCP.md#upgrades-and-retries).
+
+After deployment, check `/api/version` for `1.4.1`, the expected commit prefix and
+`dirty: false`. Confirm all six cards are startable before presenting.
+
 ### Upgrading from v1.3.1
 
 v1.4.0 adds the Google Cloud edition ([GCP.md](GCP.md)), and it changes the Round 5
