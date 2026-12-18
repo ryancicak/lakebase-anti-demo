@@ -1,15 +1,26 @@
 """Historical v1.4.0 GCP layout and scope, in memory and in a disposable fixture."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from test_gcp_lane_apply_retry import installed
 from test_gcp_manifest import cluster
 from test_gcp_manifest import manifest as gcp_section
-from test_gcp_uninstall import INPUTS, INSTALLATION, RUN, _resource
+from test_gcp_uninstall import (
+    INPUTS,
+    INSTALLATION,
+    RUN,
+    STOPPED_INPUTS,
+    _resource,
+    _stopped,
+    _stopped_record,
+)
 from test_manifest_v9 import gcp_manifest
 
+from server import gcp_lifecycle
 from server import gcp_uninstall as uninstall
 from server.gcp_deploy import MANIFEST_SECRET
 from server.gcp_lifecycle import GcpSetup, GcpSetupError, Generation, inputs_from_environment
@@ -70,6 +81,59 @@ def test_more_than_four_addresses_are_preserved_from_first_apply():
     for bad in ("3", "4.5", "301", "-4", ""):
         with pytest.raises(GcpSetupError, match="nat_address_count"):
             inputs_from_environment({**env, "TF_VAR_nat_address_count": bad})
+
+
+def test_first_apply_resume_keeps_saved_owner_and_custom_layout(tmp_path, monkeypatch):
+    monkeypatch.delenv("TF_VAR_name_prefix", raising=False)
+    monkeypatch.delenv("TF_VAR_nat_address_count", raising=False)
+    gen = _stopped(tmp_path)
+    record = _stopped_record()
+    variables = json.loads(gen.tfvars.read_text())
+    del variables["name_prefix"], variables["nat_address_count"]
+    variables["owner"] = "demo-team@example.com"
+    gen.tfvars.write_text(json.dumps(variables))
+    base = f"custom-{record.run_id[:8]}-{uninstall._slug(record.installation_id, 'app')}-app"
+    network = _resource("google_compute_network", {
+        "project": variables["project"], "name": base,
+        "description": f"Lakebase anti-demo {record.run_id}: network",
+    })
+    gen.state.write_text(json.dumps({"resources": [network]}))
+    setup = GcpSetup(STOPPED_INPUTS, gen)
+    assert setup._resume_identity(None) == record.databricks_user
+    assert setup.inputs.owner == variables["owner"]
+    guard = uninstall._generation_guard(gen, record=record)
+    assert guard.network == base
+    assert uninstall._check_states(gen, guard) == 1
+    assert "name_prefix" not in json.loads(gen.tfvars.read_text())  # inspection was read-only
+    setup._pin_layout(None)
+    assert json.loads(gen.tfvars.read_text())["name_prefix"] == "custom"
+    with pytest.raises(GcpSetupError, match="ANTI_DEMO_OWNER"):
+        GcpSetup(replace(STOPPED_INPUTS, owner="other"), gen)._resume_identity(None)
+
+
+def test_changed_google_operator_cannot_mutate_inherited_installation(tmp_path, monkeypatch):
+    setup, infra, steps = installed(tmp_path, monkeypatch, [])
+    monkeypatch.setattr(gcp_lifecycle, "operator_principal", lambda: "different@example.com")
+    read_secret = Mock()
+    monkeypatch.setattr(setup, "_ensure_secrets", read_secret)
+    with pytest.raises(GcpSetupError, match="active Google account"):
+        setup.run()
+    assert not read_secret.called and not infra.applies and not steps
+
+
+def test_google_tokens_remain_pinned_when_cli_default_changes(monkeypatch):
+    mint = Mock()
+    monkeypatch.setattr(gcp_lifecycle, "gcloud_token_source", mint)
+    gcp_lifecycle.gcp_client(replace(INPUTS, operator_account="installer@example.com"))
+    mint.assert_called_once_with(account="installer@example.com")
+
+
+def test_resume_does_not_recreate_a_missing_credential(tmp_path):
+    gen = _stopped(tmp_path)
+    gen.admin_password.unlink()
+    with pytest.raises(GcpSetupError, match="Restore the original"):
+        GcpSetup(INPUTS, gen)._ensure_secrets()
+    assert not gen.admin_password.exists()
 
 
 @pytest.mark.parametrize(("keys", "accepted"), [

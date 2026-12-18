@@ -235,8 +235,10 @@ async def test_absent_recovery_source_cannot_block_other_rounds_but_unreadable_s
     engine.lakebase.inspect_recovery = AsyncMock(return_value=None)
     engine.lakebase.connect_source = AsyncMock(return_value=AsyncMock(
         fetch_one=AsyncMock(return_value=None)))
-    copy = engine.plans_for(CompetitorId.ALLOYDB_POSTGRES)[1].artifact_id
-    google.clusters[copy] = cluster(copy, labels={"anti-demo-run-id": owned.run_id})
+    lane = CompetitorId.ALLOYDB_POSTGRES
+    plan = engine.plans_for(lane)[1]
+    copy = plan.artifact_id
+    google.clusters[copy] = cluster(copy, labels=engine.competitors[lane]._labels(plan))
     leases = DurableFakeLeaseStore()
     gate = ShowtimeReadinessGate(
         manifest(), leases, state_store=FakeReadinessStore(leases),
@@ -246,7 +248,7 @@ async def test_absent_recovery_source_cannot_block_other_rounds_but_unreadable_s
     await asyncio.wait_for(gate.run(), 3)
     assert gate.status.ring_ready is not refused
     assert (copy in google.clusters) is refused
-    assert google.delete_force == ([] if refused else [True])
+    assert google.delete_force == ([] if refused else [False])  # no primary to cascade to
     engine.lakebase.connect_source.assert_awaited_once()
 
 

@@ -71,7 +71,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -178,6 +178,8 @@ class GcpInputs:
     app_name_explicit: bool = False
     name_prefix: str = INFRA_NAME_PREFIX
     nat_address_count: int = INFRA_NAT_ADDRESS_COUNT
+    # Filled only from the active gcloud operator or an existing installation's seal.
+    operator_account: str = ""
 
 
 @dataclass(frozen=True)
@@ -360,6 +362,7 @@ def inputs_from_manifest(manifest: DemoManifest, generation: Generation) -> GcpI
         app_name=str(record.get("name") or lifecycle.DEFAULT_APP_NAME),
         name_prefix=variables.get("name_prefix", INFRA_NAME_PREFIX),
         nat_address_count=variables.get("nat_address_count", INFRA_NAT_ADDRESS_COUNT),
+        operator_account=gcp.principal,
     )
 
 
@@ -374,7 +377,8 @@ def gcp_client(inputs: GcpInputs, *, before_write: Callable[[], None] | None = N
     an install half built. The deployed App's clients never wait so long (`gcp_runtime`).
     """
 
-    return GcpClient(inputs.project_id, token_source=gcloud_token_source(),
+    return GcpClient(inputs.project_id,
+                     token_source=gcloud_token_source(account=inputs.operator_account or None),
                      throttle_waits=THROTTLE_WAIT_SECONDS,
                      before_write=before_write,
                      report=lambda line: print(line, flush=True))
@@ -1895,8 +1899,13 @@ class GcpSetup:
 
         self.generation.ensure()
         if not self.generation.admin_password.exists():
+            if self.generation.tfvars.exists() or self.generation.manifest.exists():
+                raise GcpSetupError("Restore the original admin-password before resuming setup")
             _private(self.generation.admin_password, new_admin_password())
-        return self.generation.admin_password.read_text(encoding="utf-8").strip()
+        password = self.generation.admin_password.read_text(encoding="utf-8").strip()
+        if not password:
+            raise GcpSetupError("The saved admin-password is empty; restore the original")
+        return password
 
     def run(self) -> DemoManifest:
         """The install, resumed by itself after a transient error, as running it again would be.
@@ -1955,6 +1964,7 @@ class GcpSetup:
             record = ProvisionRecord.read(self.generation.provision_record)
             if manifest and (record.run_id != manifest.run_id
                              or record.installation_id != manifest.installation_id
+                             or record.principal != _gcp(manifest).principal
                              or record.databricks_user != manifest.databricks.user):
                 raise GcpSetupError("provision.json and the manifest disagree on the installation")
             if record.databricks_profile:
@@ -1973,6 +1983,17 @@ class GcpSetup:
             for name in ("run_id", "installation_id"):
                 if name in variables and variables[name] != getattr(identity, name):
                     raise GcpSetupError(f"Terraform's variables name a different {name}")
+            if "owner" in variables:
+                owner = variables["owner"]
+                if not isinstance(owner, str) or not owner.strip():
+                    raise GcpSetupError("Cannot verify the original ANTI_DEMO_OWNER")
+                if manifest:
+                    require("ANTI_DEMO_OWNER", owner, manifest.owner)
+                elif inputs.owner:
+                    require("ANTI_DEMO_OWNER", inputs.owner, owner)
+                # Resume can be between the first apply and the first manifest write.
+                # Always seal the owner whose labels Terraform actually used.
+                self.inputs = replace(self.inputs, owner=owner)
         if manifest is not None:
             return manifest.databricks.user
         return record.databricks_user if record else None
@@ -2022,8 +2043,10 @@ class GcpSetup:
         region = self._preflight(databricks_user)
         print("CHECK the Databricks published egress for this region", flush=True)
         egress = lifecycle.fetch_serverless_egress_cidrs(region, home=GCP)
-        record = new_provision_record(self.inputs, databricks_user=databricks_user,
-                                      principal=operator_principal(), region=region, egress=egress)
+        record = new_provision_record(
+            self.inputs, databricks_user=databricks_user,
+            principal=self.inputs.operator_account or operator_principal(), region=region,
+            egress=egress)
         record.write(self.generation.provision_record)
         print(f"SEAL  run {record.run_id}, installation {record.installation_id}, region "
               f"{record.region}, zone {record.zone}", flush=True)
@@ -2050,33 +2073,41 @@ class GcpSetup:
               f"{_gcp(manifest).bucket} and the network {_gcp(manifest).network}", flush=True)
         return manifest
 
-    def _pin_layout(self, manifest: DemoManifest) -> None:
+    def _pin_layout(self, manifest: DemoManifest | None) -> None:
         """Recover v1.4.0's implicit Terraform variables from the original installation.
 
         The first 12 prefix characters determine every resource name. Both the old
         bucket and the independently sealed cluster names must agree before a reapply.
         """
 
-        from .gcp_uninstall import generation_variables, sealed_prefix, verified_nat_count
+        from . import gcp_uninstall as ownership
 
-        gcp = _gcp(manifest)
-        variables = generation_variables(self.generation)
-        prefix = sealed_prefix(manifest)
-        if prefix is None:
-            raise GcpSetupError("Cannot establish the original GCP name_prefix; not applying")
-        saved = variables.get("name_prefix", prefix)
-        if (not isinstance(saved, str) or saved[:12] != prefix[:12]
-                or "--" in saved or not re.fullmatch("[a-z][a-z0-9-]{1,22}[a-z0-9]", saved)):
-            raise GcpSetupError("Terraform name_prefix differs from the installation seal")
-        count = verified_nat_count(self.generation, gcp.network, variables)
+        variables = ownership.generation_variables(self.generation)
+        if not {"run_id", "installation_id", "project", "region"} <= variables.keys():
+            raise GcpSetupError("Cannot pin the original layout without Terraform variables")
+        if manifest is None:
+            record = ownership.read_provision_record(self.generation)
+            layout = ownership.provision_layout(self.generation, record, variables)
+            saved, count = layout["name_prefix"], layout["nat_address_count"]
+        else:
+            prefix = ownership.sealed_prefix(manifest)
+            if prefix is None:
+                raise GcpSetupError("Cannot establish the original GCP name_prefix; not applying")
+            saved = variables.get("name_prefix", prefix)
+            if (not isinstance(saved, str) or saved[:12] != prefix[:12]
+                    or "--" in saved or not re.fullmatch("[a-z][a-z0-9-]{1,22}[a-z0-9]", saved)):
+                raise GcpSetupError("Terraform name_prefix differs from the installation seal")
+            count = ownership.verified_nat_count(self.generation, _gcp(manifest).network, variables)
         if (("TF_VAR_name_prefix" in os.environ and self.inputs.name_prefix[:12] != saved[:12])
                 or ("TF_VAR_nat_address_count" in os.environ
                     and self.inputs.nat_address_count != count)):
             raise GcpSetupError("Remove conflicting TF_VAR_name_prefix or TF_VAR_nat_address_count "
                                 "to resume with the recorded installation layout")
         if "name_prefix" not in variables or "nat_address_count" not in variables:
-            if not {"run_id", "installation_id", "project", "region"} <= variables.keys():
-                raise GcpSetupError("Cannot pin the original layout without Terraform variables")
+            guard = ownership._generation_guard(
+                self.generation, manifest=manifest, project=self.inputs.project_id,
+                project_number=lambda: gcp_client(self.inputs).project_number())
+            ownership._check_states(self.generation, guard, initial=True)
             merge_terraform_vars(self.generation.tfvars,
                                  {"name_prefix": saved, "nat_address_count": count})
 
@@ -2092,7 +2123,18 @@ class GcpSetup:
         if expected_user is not None and expected_user != databricks_user:
             raise GcpSetupError(f"this installation was set up by {expected_user},"
                                 f" not {databricks_user}")
-        if manifest is not None and self.generation.state.exists():
+        principal = operator_principal()
+        if manifest is not None:
+            expected_principal = _gcp(manifest).principal
+        elif self.generation.provision_record.exists():
+            expected_principal = ProvisionRecord.read(self.generation.provision_record).principal
+        else:
+            expected_principal = principal
+        if principal != expected_principal:
+            raise GcpSetupError("The active Google account differs from the recorded operator; "
+                                "resume with the original gcloud account")
+        self.inputs = replace(self.inputs, operator_account=principal)
+        if self.generation.state.exists() or (not manifest and self.generation.tfvars.exists()):
             self._pin_layout(manifest)
         # A proof may have started Datastream without reaching its seal. Park it before
         # another step can fail, but never pause a sealed lane owned by a running App.

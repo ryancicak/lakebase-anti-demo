@@ -39,7 +39,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from .gcp_api import DATASTREAM, GcpClient
+from .gcp_api import DATASTREAM, GcpClient, GcpError
 from .gcp_spark import SparkBatchJob, batch_id
 from .live_orders import LiveOrder
 from .reconcile import GCP_RESUME_COMMAND
@@ -384,8 +384,13 @@ class StreamControl:
             raise DatastreamLaneError(f"the stream {self.stream} already has a pending resume")
         # Mark intent before the PATCH: losing its response doesn't cancel the resume.
         self._pending_resume = {}
-        operation = set_stream_state(self._api, self.region, self.stream, STREAM_RUNNING,
-                                     wait=False)
+        try:
+            operation = set_stream_state(self._api, self.region, self.stream, STREAM_RUNNING,
+                                         wait=False)
+        except GcpError as error:
+            if error.write_refused:
+                self._pending_resume = None
+            raise
         self._pending_resume = operation or {}
         return operation
 

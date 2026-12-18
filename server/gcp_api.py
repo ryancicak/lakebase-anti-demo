@@ -146,11 +146,12 @@ class GcpError(RuntimeError):
     """
 
     def __init__(self, message: str, *, status: int | None = None, code: str | None = None,
-                 retry_after: float = 0.0) -> None:
+                 retry_after: float = 0.0, write_refused: bool = False) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.retry_after = retry_after
+        self.write_refused = write_refused
 
     @property
     def retry_can_clear(self) -> bool:
@@ -518,8 +519,11 @@ class GcpClient:
         response = self.request(method, url, body, idempotent=idempotent)
         if response.status not in (200, 201) or not isinstance(response.body, dict):
             code, message = _error_of(response.body)
+            # A refusal proves nothing about an earlier send that got a 5xx or no answer.
+            # Non-idempotent writes retry only explicit throttles and authentication refusals.
             raise GcpError(f"{what} was refused: {code or response.status}: {message}",
-                           status=response.status, code=code)
+                           status=response.status, code=code,
+                           write_refused=not idempotent and response.status in (400, 403))
         return response.body
 
     # Long-running operations -----------------------------------------------------------------
@@ -789,18 +793,22 @@ class GcpClient:
                             update_mask=("connectionPoolConfig",), validate_only=True)
 
     def delete_cluster(
-        self, region: str, cluster: str, *, force: bool = True
+        self, region: str, cluster: str, *, force: bool = True, etag: str | None = None
     ) -> dict[str, Any] | None:
-        """Start deleting a cluster (and, with `force`, its instances). None when already gone."""
+        """Send once. Even a throttle requires a new check of the cluster and its children."""
 
-        response = self.request("DELETE", f"{ALLOYDB}/{self.cluster_path(region, cluster)}"
-                                f"{_query(force='true' if force else None)}")
+        query = _query(force="true" if force else None, etag=etag)
+        response = self.request("DELETE", f"{ALLOYDB}/{self.cluster_path(region, cluster)}{query}",
+                                idempotent=False)
         if response.status == 404:
             return None
         if response.status != 200 or not isinstance(response.body, dict):
             code, message = _error_of(response.body)
+            asked = _header(response.headers, "Retry-After")
+            delay = (min(float(asked), THROTTLE_PAUSE_CEILING_SECONDS)
+                     if asked and asked.isdigit() else 0.0)
             raise GcpError(f"cluster {cluster} was not deleted: {code or response.status}: "
-                           f"{message}", status=response.status, code=code)
+                           f"{message}", status=response.status, code=code, retry_after=delay)
         return response.body
 
     def backup_path(self, region: str, backup: str) -> str:
@@ -1019,9 +1027,10 @@ class GcpClient:
 
         if state not in ("RUNNING", "PAUSED"):
             raise ValueError(f"a stream is set RUNNING or PAUSED, not {state!r}")
+        # Never replay an ambiguous start: park must account for exactly one activation.
         return self._write("PATCH", f"{DATASTREAM}/{self.location_path(region)}/streams/{stream}"
                            f"{_query(updateMask='state')}", {"state": state},
-                           f"stream {stream}'s state")
+                           f"stream {stream}'s state", idempotent=state == "PAUSED")
 
     # Serverless for Apache Spark ---------------------------------------------------------------
 

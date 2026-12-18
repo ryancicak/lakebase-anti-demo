@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from test_gcp_api import client, ok, operation
+from test_gcp_api import client, error, ok, operation
 from test_gcp_lanes_setup import _lakebase_rounds, full_manifest
 from test_gcp_manifest import datastream_lane
 
@@ -389,12 +389,60 @@ def test_park_waits_for_a_start_before_pausing_and_bounds_the_wait() -> None:
     assert not transport.script
 
 
-def test_an_unconfirmed_resume_stays_owed_across_park_attempts() -> None:
+@pytest.mark.parametrize(("status", "code"), [
+    (400, "INVALID_ARGUMENT"), (403, "PERMISSION_DENIED"),
+])
+def test_a_refused_resume_still_checks_the_stream_but_does_not_wait_for_activation(status, code):
+    api, transport, _ = client([
+        ("PATCH", "/streams/r6-stream", error(status, code, "resume refused")),
+        ("GET", "/streams/r6-stream", ok({"state": "PAUSED"})),
+        ("PATCH", "/streams/r6-stream", ok(operation("retry", done=True))),
+        ("GET", "/streams/r6-stream", ok({"state": "RUNNING"})),
+        ("PATCH", "/streams/r6-stream", ok(operation("pause", done=True))),
+        ("GET", "/streams/r6-stream", ok({"state": "PAUSED"})),
+    ])
+    control = StreamControl(api, REGION, "r6-stream",
+                            sleep=lambda _s: pytest.fail("waited for a refused resume"))
+    with pytest.raises(GcpError, match="resume refused") as refusal:
+        control.resume()
+    assert (refusal.value.status, refusal.value.code) == (status, code)
+    assert control.pause() == "PAUSED"
+    assert [method for method, *_ in transport.calls] == ["PATCH", "GET"]
+    control.resume()  # the next bell can submit normally
+    assert control.pause() == "PAUSED"
+    assert not transport.script
+
+
+def test_a_gateway_error_is_not_replayed_into_a_misleading_refusal():
+    ticks = [0.0]
+    api, transport, _ = client([
+        ("PATCH", "/streams/r6-stream", error(503, "UNAVAILABLE", "lost upstream")),
+        ("PATCH", "/streams/r6-stream", error(403, "PERMISSION_DENIED", "retry refused")),
+        ("GET", "/streams/r6-stream", ok({"state": "PAUSED"})),
+        ("GET", "/streams/r6-stream", ok({"state": "PAUSED"})),
+    ])
+    control = StreamControl(api, REGION, "r6-stream", clock=lambda: ticks[0],
+                            sleep=lambda _s: ticks.__setitem__(0, ticks[0] + 600))
+    with pytest.raises(GcpError) as ambiguous:
+        control.resume()
+    assert ambiguous.value.status == 503
+    with pytest.raises(DatastreamLaneError, match="PAUSED"):
+        control.pause()
+    with pytest.raises(DatastreamLaneError, match="pending resume"):
+        control.resume()
+    assert [method for method, *_ in transport.calls] == ["PATCH", "GET", "GET"]
+
+
+@pytest.mark.parametrize(("answer", "failure"), [
+    (OSError("lost response"), "no answer"),
+    (GcpError("unknown prior sends", status=403), "unknown prior sends"),
+    (ok({}), None),
+], ids=["lost", "status-alone", "no-handle"])
+def test_an_unconfirmed_resume_stays_owed_across_park_attempts(answer, failure) -> None:
     ticks = [0.0]
     paused = ("GET", "/streams/r6-stream", ok({"state": "PAUSED"}))
     api, transport, _ = client([
-        ("PATCH", "/streams/r6-stream", OSError("lost response")),
-    ] * 5 + [
+        ("PATCH", "/streams/r6-stream", answer),
         paused, paused, paused,  # first park reaches the bound
         paused,  # the next park still can't trust the pre-bell state
         ("GET", "/streams/r6-stream", ok({"state": "STARTING"})),
@@ -404,12 +452,19 @@ def test_an_unconfirmed_resume_stays_owed_across_park_attempts() -> None:
     ])
     control = StreamControl(api, REGION, "r6-stream", clock=lambda: ticks[0],
                             sleep=lambda _s: ticks.__setitem__(0, ticks[0] + 300))
-    with pytest.raises(GcpError, match="no answer"):
-        control.resume()
+    if failure:
+        with pytest.raises(GcpError, match=failure):
+            control.resume()
+    else:
+        assert control.resume() == {}
     with pytest.raises(DatastreamLaneError, match="PAUSED"):
         control.pause()
+    with pytest.raises(DatastreamLaneError, match="pending resume"):
+        control.resume()
     assert control.pause() == "PAUSED"
     assert control.pause() == "PAUSED"  # the next Prepare needs just one read
+    assert [body["state"] for method, _, body in transport.calls if method == "PATCH"] == [
+        "RUNNING", "PAUSED"]
     assert not transport.script
 
 

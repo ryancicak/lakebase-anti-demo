@@ -70,6 +70,9 @@ def test_the_operator_takes_a_token_from_gcloud_and_is_told_to_log_in_when_it_ca
 
     def run(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         commands.append(command)
+        if command[1] == "config":
+            return subprocess.CompletedProcess(command, 0, stdout="operator@example.com\n",
+                                               stderr="")
         return subprocess.CompletedProcess(command, 0, stdout="ya29.token\n", stderr="")
 
     token = gcloud_token_source(run=run)()
@@ -78,6 +81,9 @@ def test_the_operator_takes_a_token_from_gcloud_and_is_told_to_log_in_when_it_ca
     gcloud_token_source(account="operator@example.com", run=run)()
     assert commands[-1] == ["gcloud", "auth", "print-access-token", "--account",
                             "operator@example.com"]
+    with pytest.raises(GcpError, match="original Google operator"):
+        gcloud_token_source(account="another@example.com", run=run)()
+    assert commands[-1] == ["gcloud", "config", "get-value", "account"]
 
     def refuse(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, 1, stdout="", stderr="not logged in")

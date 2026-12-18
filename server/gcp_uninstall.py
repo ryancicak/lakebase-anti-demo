@@ -208,8 +208,10 @@ def gcp_client(inputs: GcpInputs, manifest: DemoManifest) -> GcpClient:
     It waits a throttle out for minutes, a WAIT line for each pause, as the installer's does
     (`gcp_lifecycle.gcp_client`): a removal a throttle stopped would leave the rest standing."""
 
-    project = manifest.gcp.project_id if manifest.gcp is not None else inputs.project_id
-    return GcpClient(project, token_source=gcloud_token_source(),
+    gcp = manifest.gcp
+    if not gcp or gcp.project_id != inputs.project_id:
+        raise GcpSetupError("Cannot confirm the cleanup project")
+    return GcpClient(gcp.project_id, token_source=gcloud_token_source(account=gcp.principal),
                      throttle_waits=THROTTLE_WAIT_SECONDS,
                      report=lambda line: print(line, flush=True))
 
@@ -336,77 +338,71 @@ def _owned_live(
 
 def _copy_has_primary(
     api: GcpClient, manifest: DemoManifest, copy: str, live: Mapping[str, Any],
+    *, selected: dict[str, str] | None = None,
 ) -> bool:
     """A force delete cascades to *all* children. Only the adapter's primary is allowed."""
 
     from .gcp_recovery import AlloyDbRecoveryAdapter
-    from .safe_change import SafeChangeProvider, deterministic_artifact_id
-    from .safe_change_live import _SAFE_CHANGE_MANAGER, _TAG_PROVIDER, _TAG_SOURCE
+    from .gcp_safe_change import AlloyDbSafeChangeAdapter
 
     gcp = manifest.gcp
     assert gcp is not None
-    provider = SafeChangeProvider.ALLOYDB_POSTGRES
-    key = "r2" if copy == deterministic_artifact_id(manifest.run_id, provider) else "r3"
-    if key not in gcp.clusters:
+    adapter = next((lane for lane in (AlloyDbSafeChangeAdapter, AlloyDbRecoveryAdapter)
+                    if copy == lane.copy_id(manifest.run_id)), None)
+    if adapter is None or adapter.round_key not in gcp.clusters:
         raise GcpSetupError(f"Cannot verify ownership of {copy} without its source seal")
-    expected = {RUN_LABEL: manifest.run_id, "owner": label_value(manifest.owner),
-                MANAGED_BY_LABEL: _SAFE_CHANGE_MANAGER, _TAG_PROVIDER: provider.value,
-                _TAG_SOURCE: label_value(gcp.clusters[key].cluster)}
-    if key == "r3":
-        expected.update(AlloyDbRecoveryAdapter.extra_labels)
-    path = api.cluster_path(gcp.region, copy)
-
-    def verify(resource: Any, name: str) -> None:
-        _owned_live(api, resource, name, expected)
-        labels = resource["labels"]
-        if (labels.get("anti-demo-round", key) != key or "anti-demo-purpose" in labels
-                or (key == "r2" and "anti-demo-contract" in labels)):
-            raise GcpSetupError(f"Conflicting ownership labels on {copy}; not deleting")
-
-    verify(live, path)
-    response = api.request("GET", f"{ALLOYDB}/{path}/instances")
-    body = response.body
-    if (response.status != 200 or not isinstance(body, dict) or body.get("nextPageToken")
-            or body.get("unreachable") or "error" in body
-            or not isinstance(body.get("instances", []), list)
-            or len(body.get("instances", [])) > 1):
-        raise GcpSetupError(f"Cannot verify all instances of {copy}; not deleting")
-    if not body.get("instances"):
-        return False
-    verify(body["instances"][0], f"{path}/instances/{copy_instance_name(copy)}")
-    return True
+    try:
+        owned, primary = adapter.verify_copy(
+            api, live, project=gcp.project_id, region=gcp.region, run_id=manifest.run_id,
+            owner=manifest.owner, source=gcp.clusters[adapter.round_key].cluster,
+            primary_name=copy_instance_name(copy))
+    except GcpError as error:
+        raise GcpSetupError(f"Cannot verify all instances of {copy}; not deleting") from error
+    if not owned or (primary is not None and selected is not None
+                     and selected.setdefault("primary", primary["uid"]) != primary["uid"]):
+        raise GcpSetupError(f"Cannot verify ownership of {copy} and its instances; not deleting")
+    return primary is not None
 
 
 def _delete_cluster(
     api: GcpClient, manifest: DemoManifest, cluster: str, *, bound_seconds: float,
     sleep: Callable[[float], None], clock: Callable[[], float], echo: Callable[[str], None],
 ) -> dict[str, Any] | None:
-    """Recheck the live identity after every queue refusal, not only the first time."""
+    """Recheck the cluster and all children after every queue refusal or throttle."""
 
     gcp = manifest.gcp
     assert gcp is not None
-    started = clock()
-    uid = None
+    deadline = clock() + bound_seconds
+    project, region = gcp.project_id, gcp.region
+    selected: dict[str, str] = {}
     while True:
-        live = api.get_cluster(gcp.region, cluster)
+        if api.project != project or (gcp.project_id, gcp.region) != (project, region):
+            raise GcpSetupError("Cannot verify AlloyDB ownership: the project or region differs")
+        live = api.get_cluster(region, cluster)
         if live is None:
             return None
         if (not isinstance(live, Mapping) or "error" in live
-                or (uid and live.get("uid") != uid)):
+                or not isinstance(live.get("uid"), str) or not live["uid"].strip()
+                or selected.setdefault("cluster", live["uid"]) != live["uid"]):
             raise GcpSetupError(f"Cannot verify ownership of {cluster}; not deleting")
-        uid = live.get("uid")
         if cluster in restore_proofs(manifest):
             gcp_lifecycle.verify_restore_proof(manifest, cluster, live)
             force = False  # The installer's proof never creates any instances.
         else:
-            force = _copy_has_primary(api, manifest, cluster, live)
+            force = _copy_has_primary(api, manifest, cluster, live, selected=selected)
+        if str(live.get("state") or "").upper() == "DELETING":
+            if clock() >= deadline:
+                raise GcpSetupError(f"the copy {cluster} is still being deleted")
+            sleep(OPERATION_QUEUE_RETRY_SECONDS)
+            continue
         echo(f"DELETE AlloyDB copy {cluster}")
         try:
-            return api.delete_cluster(gcp.region, cluster, force=force)
+            return api.delete_cluster(region, cluster, force=force, etag=live.get("etag"))
         except GcpError as error:
-            if not _queued(error) or clock() - started >= bound_seconds:
+            delay = max(OPERATION_QUEUE_RETRY_SECONDS, error.retry_after)
+            if (not _queued(error) and error.status != 429) or clock() + delay >= deadline:
                 raise
-        sleep(OPERATION_QUEUE_RETRY_SECONDS)
+        sleep(delay)
 
 
 def delete_copies(
@@ -2296,12 +2292,13 @@ def _generation_guard(
         manifest = load_manifest(generation.manifest)
     if not record and _generation_file(generation.provision_record):
         record = read_provision_record(generation)
-    variables = generation_variables(generation)
+    recorded = variables = generation_variables(generation)
     if manifest and manifest.gcp:
         project = manifest.gcp.project_id
         run_id, region = manifest.run_id, manifest.gcp.region
         clusters = run_clusters(manifest, variables=variables)
     elif record and not manifest:
+        variables = provision_layout(generation, record, recorded)
         project = project or record.project_id or variables.get("project", "")
         run_id, region = record.run_id, record.region
         clusters = frozenset(_infra_clusters(run_id, record.installation_id, project, region,
@@ -2311,6 +2308,9 @@ def _generation_guard(
     guard = _StateGuard(run_id=run_id, project=project, region=region, clusters=clusters,
                         manifest=manifest, record=record, variables=variables,
                         project_number=project_number, generation=generation)
+    # The raw variables are immutable throughout teardown. Do not infer again from
+    # a state snapshot Terraform may already have emptied or rotated.
+    guard.variables = recorded
     guard.has_state = _generation_file(generation.state)
     return guard
 
@@ -2401,6 +2401,54 @@ def _stable_id_and_prefix(record: ProvisionRecord, variables: Mapping[str, Any])
 
     return (str(variables.get("installation_id") or record.installation_id),
             str(variables.get("name_prefix") or INFRA_NAME_PREFIX))
+
+
+def provision_layout(
+    generation: Generation, record: ProvisionRecord, variables: dict[str, Any],
+) -> dict[str, Any]:
+    """Recover v1.4.0 layout only before a first seal exists.
+
+    The independently saved installation ID fixes the hashed suffix. Also require
+    the project and run marker on any object supplying a custom prefix. The
+    subsequent state guard still checks every block, including the backup.
+    """
+
+    if not variables or {"name_prefix", "nat_address_count"} <= variables.keys():
+        return variables
+    run_id = record.run_id
+    stable = record.installation_id
+    project = record.project_id or variables.get("project")
+    _infra_clusters(run_id, stable, project, record.region, variables)
+    prefix = variables.get("name_prefix")
+    suffix = f"-{run_id[:8]}-{_slug(stable, 'app')}-app"
+    if prefix is None:
+        candidates = set()
+        for path in (generation.state, state_backup(generation)):
+            for kind, attrs in _state_instances(path):
+                if kind not in ("google_compute_network", "google_storage_bucket"):
+                    continue
+                name = str(attrs.get("name") or "")
+                if not name.endswith(suffix):
+                    continue
+                stem = name.removesuffix(suffix)
+                if (attrs.get("project") == project and (
+                        _labels(attrs).get(RUN_LABEL) == run_id
+                        or str(attrs.get("description", "")).startswith(
+                            f"Lakebase anti-demo {run_id}:"))):
+                    candidates.add(stem)
+        if len(candidates) > 1:
+            raise GcpSetupError("Conflicting first-apply GCP prefix evidence; not resuming")
+        if candidates:
+            stem = candidates.pop()
+            if not 3 <= len(stem) <= 12 or (len(stem) < 12 and stem.endswith("-")):
+                raise GcpSetupError("Invalid original GCP prefix; not resuming")
+            prefix = stem + "x" if stem.endswith("-") else stem
+        else:
+            prefix = INFRA_NAME_PREFIX
+    layout = {**variables, "name_prefix": prefix}
+    _infra_clusters(run_id, stable, project, record.region, layout)
+    layout["nat_address_count"] = verified_nat_count(generation, prefix[:12] + suffix, layout)
+    return layout
 
 
 def _nat_address_count(variables: Mapping[str, Any]) -> int:
@@ -2554,6 +2602,7 @@ def inputs_from_provision_record(
     return GcpInputs(
         databricks_profile=settings["DATABRICKS_PROFILE"], project_id=settings["GCP_PROJECT"],
         owner=str(variables.get("owner") or ""),
+        operator_account=record.principal,
         operator_cidr=str(variables.get("operator_cidr") or ""), zone=record.zone,
         policy_labels=dict(variables.get("policy_labels") or {}),
         lease_date_label=variables.get("lease_date_label") or None,
@@ -2587,7 +2636,7 @@ def unsealed_scope(record: ProvisionRecord, generation: Generation, project: str
     manifest exists, and an ended one is a labeled record the search finds.
     """
 
-    variables = generation_variables(generation)
+    variables = provision_layout(generation, record, generation_variables(generation))
     stable_id, prefix = _stable_id_and_prefix(record, variables)
     installation = f"{_name_stem(record.run_id, prefix)}-{_slug(stable_id, 'app')}-app"
     named: dict[tuple[str, str], NamedResource] = {}
@@ -2614,7 +2663,8 @@ def unsealed_clusters(record: ProvisionRecord, generation: Generation) -> frozen
     """Names for the read-only inventory, including any discrepancies in the state and backup.
     Only the IDs verified separately by `_check_unsealed` authorize backup deletion."""
 
-    stable_id, prefix = _stable_id_and_prefix(record, generation_variables(generation))
+    variables = provision_layout(generation, record, generation_variables(generation))
+    stable_id, prefix = _stable_id_and_prefix(record, variables)
     names = set(infra_cluster_names(record.run_id, stable_id, name_prefix=prefix).values())
     for path in (generation.state, state_backup(generation)):
         names.update(str(attributes.get("cluster_id") or "")

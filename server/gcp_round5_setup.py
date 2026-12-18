@@ -84,7 +84,7 @@ def operator_gcp_client(manifest: DemoManifest) -> GcpClient:
     gcp = manifest.gcp
     if gcp is None:
         raise RunnerInstallError("Round 5 on GCP needs the gcp section sealed first")
-    return GcpClient(gcp.project_id, token_source=gcloud_token_source(),
+    return GcpClient(gcp.project_id, token_source=gcloud_token_source(account=gcp.principal),
                      throttle_waits=THROTTLE_WAIT_SECONDS,
                      report=lambda line: print(line, flush=True))
 

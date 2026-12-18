@@ -3,8 +3,8 @@
 Pins what Phase 0 measured (server/gcp_safe_change.py): the restore request is the eligibility
 test and the lane's first control-plane call, a refused point is stepped back twice as far each
 time within a bound, the copy's primary is created in one call with the source's shape, flags and
-networks, every connection is ``sslmode=require`` plus SCRAM, and a copy is owned by its
-deterministic name in the installation's project and region with no contradicting label.
+networks, every connection is ``sslmode=require`` plus SCRAM, and a copy and its primary must
+both prove ownership at their deterministic paths.
 
 Identifiers are placeholders: the project is `example-project`, addresses are RFC 5737 and RFC
 1918 space.
@@ -18,9 +18,9 @@ from typing import Any
 
 import psycopg
 import pytest
-from test_gcp_api import ScriptedTransport, ok
+from test_gcp_api import ScriptedTransport, client, error, ok, patient, throttled
 
-from server.gcp_api import ALLOYDB, AccessToken, GcpClient, GcpError
+from server.gcp_api import ALLOYDB, AccessToken, GcpClient, GcpError, Response
 from server.gcp_safe_change import (
     STEP_BACK_ATTEMPTS,
     AlloyDbSafeChangeAdapter,
@@ -68,7 +68,7 @@ def cluster(name: str, *, labels: dict[str, str] | None = None, state: str = "RE
             backup: bool = True, network: dict[str, str] | None = NETWORK) -> dict[str, Any]:
     body: dict[str, Any] = {
         "name": f"projects/{project}/locations/{region}/clusters/{name}", "state": state,
-        "databaseVersion": version, "clusterType": "PRIMARY",
+        "databaseVersion": version, "clusterType": "PRIMARY", "uid": f"uid-{name}",
         "continuousBackupConfig": {"enabled": backup, "recoveryWindowDays": 14},
         "labels": dict(labels or {})}
     if network is not None:
@@ -81,6 +81,7 @@ def instance(parent: str, *, state: str = "READY", public: str | None = "203.0.1
              networks: tuple[str, ...] = SOURCE_NETWORKS) -> dict[str, Any]:
     body: dict[str, Any] = {
         "name": f"{HOME}{parent}/instances/{parent}-primary", "state": state,
+        "uid": f"uid-{parent}-primary",
         "instanceType": "PRIMARY", "machineConfig": {"cpuCount": 2}, "availabilityType": "ZONAL",
         "gceZone": "us-west1-b", "ipAddress": "10.20.0.2",
         "databaseFlags": dict(flags if flags is not None
@@ -99,6 +100,8 @@ def instance(parent: str, *, state: str = "READY", public: str | None = "203.0.1
 class FakeAlloyDb:
     """Behaves as AlloyDB did in Phase 0: a restore is accepted or refused for its point inside
     its operation, a cluster serves nothing until its primary exists, one operation at a time."""
+
+    project = PROJECT
 
     def __init__(self, *, refuse_points: int = 0, refusal: Any = 9,
                  refuse_queue: int = 0, timeout: bool = False) -> None:
@@ -131,6 +134,13 @@ class FakeAlloyDb:
         found = self.instances.get((parent, name))
         return json.loads(json.dumps(found)) if found is not None else None
 
+    def request(self, method: str, url: str) -> Response:
+        parent = url.split("/")[-2]
+        assert method == "GET" and url == f"{ALLOYDB}/{HOME}{parent}/instances"
+        self.calls.append(f"list-instances:{parent}")
+        rows = [row for (cluster, _), row in self.instances.items() if cluster == parent]
+        return ok({"instances": json.loads(json.dumps(rows))})
+
     def restore_cluster(self, region: str, name: str, *, source_cluster: str,
                         point_in_time: datetime, cluster_body: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(f"restore:{name}")
@@ -153,12 +163,14 @@ class FakeAlloyDb:
         return {"name": "operations/instance", "kind": "instance", "cluster": parent,
                 "instance": name, "body": body}
 
-    def delete_cluster(self, region: str, name: str, *, force: bool = True) -> dict | None:
+    def delete_cluster(self, region: str, name: str, *, force: bool = True,
+                       etag: str | None = None) -> dict | None:
         self._queue(f"cluster {name}")
         self.calls.append(f"delete:{name}")
         self.delete_force.append(force)
         if name not in self.clusters:
             return None
+        assert etag == self.clusters[name].get("etag")
         return {"name": "operations/delete", "kind": "delete", "cluster": name}
 
     def wait_operation(self, api: str, operation: dict[str, Any], *,
@@ -283,10 +295,15 @@ async def test_a_plan_scoped_to_another_cloud_or_lane_is_refused_before_any_call
                                    aws_region="us-west-2")
     for plan in (SafeChangePlan(**{**PLAN.__dict__, "scope": aws}),
                  SafeChangePlan(**{**PLAN.__dict__, "source_id": "r3-src"}),
+                 SafeChangePlan(**{**PLAN.__dict__, "artifact_id": SOURCE}),
+                 SafeChangePlan(**{**PLAN.__dict__, "artifact_id": COPY.replace("adsc", "adrc")}),
                  SafeChangePlan(**{**PLAN.__dict__,
                                    "provider": SafeChangeProvider.AZURE_POSTGRES})):
         with pytest.raises(SafeChangeLiveConfigurationError):
             await adapter(api).preflight(plan)
+    api.project = "another-project"
+    with pytest.raises(SafeChangeLiveConfigurationError):
+        await adapter(api).abandon_isolated(PLAN)
     assert api.calls == []
 
 
@@ -327,7 +344,9 @@ async def test_create_restores_to_the_newest_point_then_creates_the_primary_in_o
     assert (artifact.state, artifact.gcp_project_id, artifact.gcp_region) == (
         "READY", PROJECT, REGION)
     assert artifact.metadata == {"endpoint": COPY_PUBLIC_IP, "port": 5432, "restore_type": "pitr",
-                                 "sku": "2 vCPU ZONAL", "instance": f"{COPY}-primary"}
+                                 "sku": "2 vCPU ZONAL", "instance": f"{COPY}-primary",
+                                 "cluster_uid": f"uid-{COPY}", "etag": None,
+                                 "instance_uid": f"uid-{COPY}-primary"}
 
 
 async def test_the_source_primary_without_the_complexity_flag_still_gets_it_on_the_copy() -> None:
@@ -428,36 +447,97 @@ async def test_inspect_reads_absent_owned_and_not_owned_copies() -> None:
 
     api.clusters[COPY] = cluster(COPY, labels={})
     api.instances[(COPY, f"{COPY}-primary")] = instance(COPY, public=COPY_PUBLIC_IP)
+    assert (await lane.inspect_artifact(PLAN)).owner == ""
+    api.clusters[COPY]["labels"] = dict(OWN_LABELS)
+    assert (await lane.inspect_artifact(PLAN)).owner == ""
+    api.instances[(COPY, f"{COPY}-primary")]["labels"] = dict(OWN_LABELS)
     owned = await lane.inspect_artifact(PLAN)
-    assert owned is not None and owned.owner == "operator@example.com"  # owned by its name
+    assert owned is not None and owned.owner == "operator@example.com"
 
-    api.clusters[COPY]["labels"] = {"anti-demo-run-id": "someone-else"}
+    api.clusters[COPY]["labels"] = {**OWN_LABELS, "anti-demo-run-id": "someone-else"}
     assert (await lane.inspect_artifact(PLAN)).owner == ""
-    api.clusters[COPY]["labels"] = {"safe-change-provider": "rds"}
+    api.clusters[COPY]["labels"] = {**OWN_LABELS, "safe-change-provider": "rds"}
     assert (await lane.inspect_artifact(PLAN)).owner == ""
-    api.clusters[COPY]["labels"] = {"managed-by": "another-tool"}
+    api.clusters[COPY]["labels"] = {**OWN_LABELS, "managed-by": "another-tool"}
     assert (await lane.inspect_artifact(PLAN)).owner == ""
-    api.clusters[COPY]["labels"] = {"managed-by": "terraform", **OWN_LABELS}
+    api.clusters[COPY]["labels"] = {**OWN_LABELS, "managed-by": "terraform"}
+    assert (await lane.inspect_artifact(PLAN)).owner == ""
+    api.clusters[COPY]["labels"] = dict(OWN_LABELS)
     assert (await lane.inspect_artifact(PLAN)).owner == "operator@example.com"
 
-    api.clusters[COPY] = cluster(COPY, project="someone-elses")
+    api.clusters[COPY] = cluster(COPY, labels=OWN_LABELS, project="someone-elses")
     elsewhere = await lane.inspect_artifact(PLAN)
     assert elsewhere.owner == "" and elsewhere.gcp_project_id == "someone-elses"
 
 
-async def test_a_cluster_without_its_primary_is_not_a_serving_copy() -> None:
+@pytest.mark.parametrize("number", ["123", "456"])
+async def test_project_number_aliases_are_verified_on_both_resources(number):
+    primary = instance(COPY, labels=OWN_LABELS)
+    primary["name"] = primary["name"].replace(PROJECT, number)
+    api, transport, _ = client([
+        ("GET", f"/clusters/{COPY}", ok(cluster(COPY, labels=OWN_LABELS, project="123"))),
+        ("GET", f"/projects/{PROJECT}", ok({"projectNumber": "123", "projectId": PROJECT})),
+        ("GET", f"/clusters/{COPY}/instances", ok({"instances": [primary]})),
+    ])
+    lane = AlloyDbSafeChangeAdapter(CONFIG, api=api, password=lambda: "")
+    seen = await lane.inspect_artifact(PLAN)
+    assert seen.owner == (SCOPE.owner if number == "123" else "")
+    assert not transport.script
+
+
+@pytest.mark.parametrize(("phase", "state"), [
+    ("READY", "NO_PRIMARY"), ("MAINTENANCE", "NO_PRIMARY"), ("CREATING", "CREATING"),
+    ("EMPTY", "EMPTY"), ("FAILED", "FAILED"),
+])
+async def test_a_cluster_without_its_primary_is_not_a_serving_copy(phase, state) -> None:
     api = FakeAlloyDb()
-    api.clusters[COPY] = cluster(COPY)
-    seen = await adapter(api).inspect_artifact(PLAN)
-    assert seen.state == "NO_PRIMARY" and seen.metadata["endpoint"] == ""
+    api.clusters[COPY] = cluster(COPY, labels=OWN_LABELS, state=phase)
+    lane = adapter(api)
+    seen = await lane.inspect_artifact(PLAN)
+    assert seen.owner == SCOPE.owner and seen.state == state and seen.metadata["endpoint"] == ""
+    await lane.delete_isolated(PLAN, seen, Reports())
+    assert api.delete_force == [False] and COPY not in api.clusters
 
 
 async def test_a_copy_being_deleted_reads_deleting_and_its_primary_is_not_asked_for() -> None:
     api = FakeAlloyDb()
-    api.clusters[COPY] = cluster(COPY, state="DELETING")
+    api.clusters[COPY] = cluster(COPY, labels=OWN_LABELS, state="DELETING")
     seen = await adapter(api).inspect_artifact(PLAN)
     assert seen.state == "DELETING"
-    assert not any(call.startswith(f"get-instance:{COPY}") for call in api.calls)
+    assert api.calls == [f"get-cluster:{COPY}"]
+
+
+@pytest.mark.parametrize("listing", [
+    None, {"instances": None}, {"instances": [None]}, {"unexpected": []}, {"error": {}},
+    {"unreachable": [REGION]}, {"unreachable": None}, {"nextPageToken": "more"},
+    {"nextPageToken": None}, {"instances": [instance(COPY, labels=OWN_LABELS)] * 2},
+    {"instances": [{**instance(COPY, labels=OWN_LABELS), "instanceType": "READ_POOL"}]},
+    {"instances": [{**instance(COPY, labels=OWN_LABELS), "uid": " "}]},
+    {"instances": [{**instance(COPY, labels=OWN_LABELS), "name": f"{HOME}other/instances/x"}]},
+])
+async def test_only_a_complete_owned_census_allows_use_delete_or_abandon(listing, monkeypatch):
+    api = FakeAlloyDb()
+    lane = adapter(api)
+    artifact = await lane.create_isolated(PLAN, Reports())
+    monkeypatch.setattr(api, "request", lambda *_: ok(listing))
+    assert (await lane.inspect_artifact(PLAN)).owner == ""
+    with pytest.raises(SafeChangeLiveConfigurationError, match="no longer the owned one"):
+        await lane.connect_isolated(PLAN, artifact)
+    with pytest.raises(SafeChangeLiveConfigurationError, match="does not own"):
+        await lane.delete_isolated(PLAN, artifact, Reports())
+    await lane.abandon_isolated(PLAN)
+    assert not api.delete_force and not api.secret_reads
+
+
+async def test_a_failed_instance_list_is_not_an_empty_copy(monkeypatch):
+    api = FakeAlloyDb()
+    lane = adapter(api)
+    artifact = await lane.create_isolated(PLAN, Reports())
+    monkeypatch.setattr(api, "request", lambda *_: Response(404, None, {}))
+    with pytest.raises(SafeChangeControlPlaneError, match="404"):
+        await lane.delete_isolated(PLAN, artifact, Reports())
+    await lane.abandon_isolated(PLAN)
+    assert not api.delete_force
 
 
 # Connections --------------------------------------------------------------------------------------
@@ -565,6 +645,50 @@ async def test_a_delete_refused_for_a_running_operation_is_sent_again() -> None:
     api.refuse_queue = 2
     await lane.delete_isolated(PLAN, artifact, Reports())
     assert api.delete_force == [True] and COPY not in api.clusters
+    assert api.calls.count(f"list-instances:{COPY}") == 4  # create, delete, two retries
+
+
+@pytest.mark.parametrize("child", [False, True])
+async def test_a_new_uid_since_inspection_is_not_the_selected_copy(child):
+    api = FakeAlloyDb()
+    lane = adapter(api)
+    artifact = await lane.create_isolated(PLAN, Reports())
+    live = api.instances[(COPY, f"{COPY}-primary")] if child else api.clusters[COPY]
+    live["uid"] = "replacement"
+    with pytest.raises(SafeChangeLiveConfigurationError, match="no longer the owned one"):
+        await lane.connect_isolated(PLAN, artifact)
+    with pytest.raises(SafeChangeLiveConfigurationError, match="does not own"):
+        await lane.delete_isolated(PLAN, artifact, Reports())
+    assert not api.delete_force and not api.secret_reads
+
+
+@pytest.mark.parametrize("refused", [error(409, "ABORTED", "unable to queue"), throttled("9")])
+@pytest.mark.parametrize("change", ["cluster uid", "primary uid", "extra child", "owner"])
+async def test_every_delete_retry_rechecks_both_live_resources(refused, change):
+    path = f"/clusters/{COPY}"
+    live = {**cluster(COPY, labels=OWN_LABELS), "etag": "initial"}
+    primary = instance(COPY, labels=OWN_LABELS)
+    reads = [("GET", path, ok(live)), ("GET", f"{path}/instances", ok({"instances": [primary]}))]
+    now = {**live, "etag": "new"}
+    children = [instance(COPY, labels=OWN_LABELS)]
+    if change == "cluster uid":
+        now["uid"] = "replacement"
+    elif change == "primary uid":
+        children[0]["uid"] = "replacement"
+    elif change == "owner":
+        children[0]["labels"]["owner"] = "different"
+    else:
+        children.append({"name": f"{HOME}{COPY}/instances/stranger"})
+    api, transport, waits, _ = patient([
+        *reads, *reads, ("DELETE", f"{path}?force=true&etag=initial", refused),
+        ("GET", path, ok(now)), ("GET", f"{path}/instances", ok({"instances": children})),
+    ], (60,))
+    lane = AlloyDbSafeChangeAdapter(CONFIG, api=api, password=lambda: "", sleep=_sleep)
+    artifact = await lane.inspect_artifact(PLAN)
+    with pytest.raises(SafeChangeLiveConfigurationError, match="does not own"):
+        await lane.delete_isolated(PLAN, artifact, Reports())
+    assert not waits and not transport.script
+    assert [verb for verb, *_ in transport.calls] == ["GET"] * 4 + ["DELETE", "GET", "GET"]
 
 
 async def test_a_delete_that_fails_or_leaves_the_copy_listed_is_the_lanes_error() -> None:
@@ -652,6 +776,17 @@ def test_the_config_comes_from_the_sealed_section_alone() -> None:
 # Through the real client --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("refused", [
+    throttled(), error(401, "UNAUTHENTICATED", "expired"),
+    error(503, "UNAVAILABLE", "unknown outcome"), TimeoutError(),
+])
+def test_cluster_delete_never_replays_on_the_transport(refused):
+    api, transport, waits, _ = patient([("DELETE", f"/clusters/{COPY}?force=true", refused)], (60,))
+    with pytest.raises(GcpError):
+        api.delete_cluster(REGION, COPY, force=True)
+    assert len(transport.calls) == 1 and not waits
+
+
 async def test_the_restore_and_the_primary_go_to_alloydbs_own_urls_through_the_real_client():
     done = {"name": f"projects/{PROJECT}/locations/{REGION}/operations/op", "done": True,
             "response": {}}
@@ -661,8 +796,8 @@ async def test_the_restore_and_the_primary_go_to_alloydbs_own_urls_through_the_r
         ("GET", f"/clusters/{SOURCE}", ok(cluster(SOURCE))),
         ("POST", "/clusters:restore", ok(done)),
         ("POST", f"/clusters/{COPY}/instances?instanceId={COPY}-primary", ok(done)),
-        ("GET", f"/clusters/{COPY}/instances/{COPY}-primary", ok(copy_primary)),
         ("GET", f"/clusters/{COPY}", ok(cluster(COPY, labels=OWN_LABELS))),
+        ("GET", f"/clusters/{COPY}/instances", ok({"instances": [copy_primary]})),
     ]
     transport = ScriptedTransport(script)
     api = GcpClient(PROJECT, token_source=lambda: AccessToken("tok"), transport=transport,
@@ -682,4 +817,5 @@ async def test_the_restore_and_the_primary_go_to_alloydbs_own_urls_through_the_r
     primary = next(call for call in transport.calls if "/instances?" in call[1])
     assert primary[1] == (f"{ALLOYDB}/{HOME}{COPY}/instances?instanceId={COPY}-primary")
     assert primary[2]["labels"] == OWN_LABELS
+    assert transport.calls[-1] == ("GET", f"{ALLOYDB}/{HOME}{COPY}/instances", None)
     assert transport.script == []

@@ -132,6 +132,7 @@ def installed(
         pytest.fail(f"a real terraform was run: {arguments}")
 
     monkeypatch.setattr(gcp_lifecycle, "_require_terraform_version", lambda: None)
+    monkeypatch.setattr(gcp_lifecycle, "operator_principal", lambda: OPERATOR)
     monkeypatch.setattr(Terraform, "apply", lambda self: infra.apply())
     monkeypatch.setattr(Terraform, "outputs", lambda self: infra.outputs())
     monkeypatch.setattr(Terraform, "_terraform", no_terraform)

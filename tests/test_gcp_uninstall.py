@@ -337,7 +337,8 @@ def _no_proofs() -> list[tuple[str, str, Response]]:
 
 
 def _restored(name: str) -> dict[str, Any]:
-    labels = {"anti-demo-run-id": RUN, "owner": "operator_at_example_com"}
+    labels = {"anti-demo-run-id": RUN, "owner": "operator_at_example_com",
+              "expires-at": "1790000000"}
     if name in PROOFS:
         labels.update({"managed-by": "terraform", "anti-demo-purpose": "restore-proof"})
     else:
@@ -346,12 +347,19 @@ def _restored(name: str) -> dict[str, Any]:
                        "safe-change-source-id": "r2-src" if name == R2_COPY else "r3-src"})
         if name == R3_COPY:
             labels["anti-demo-contract"] = "recovery-v1"
-    return {"name": f"{HOME}/clusters/{name}", "state": "READY", "labels": labels}
+    return {"name": f"{HOME}/clusters/{name}", "state": "READY", "labels": labels,
+            "uid": f"uid-{name}", "clusterType": "PRIMARY"}
+
+
+def _copy_primary(name: str) -> dict[str, Any]:
+    return {"name": f"{HOME}/clusters/{name}/instances/{name}-primary",
+            "state": "READY", "labels": _restored(name)["labels"],
+            "uid": f"uid-{name}-primary", "instanceType": "PRIMARY"}
 
 
 def _copy_reads(name: str, *, state: str = "READY") -> list[tuple[str, str, Response]]:
     copy = _restored(name)
-    primary = {**copy, "name": f"{copy['name']}/instances/{name}-primary"}
+    primary = _copy_primary(name)
     return [("GET", f"/clusters/{name}", ok({**copy, "state": state})),
             ("GET", f"/clusters/{name}/instances", ok({"instances": [primary]}))]
 
@@ -359,7 +367,7 @@ def _copy_reads(name: str, *, state: str = "READY") -> list[tuple[str, str, Resp
 @pytest.mark.parametrize("name", [R2_COPY, R3_COPY, PROOFS[0]])
 @pytest.mark.parametrize("change", [
     "wrong-name", "project", "region", "no-labels", "anti-demo-run-id", "owner", "managed-by",
-    "anti-demo-round", "anti-demo-purpose",
+    "anti-demo-round", "anti-demo-purpose", "no-uid",
 ])
 def test_a_copy_name_is_not_authority_to_delete_a_foreign_cluster(name, change):
     live = _restored(name)
@@ -371,6 +379,8 @@ def test_a_copy_name_is_not_authority_to_delete_a_foreign_cluster(name, change):
         live["name"] = live["name"].replace(REGION, "us-east4")
     elif change == "no-labels":
         del live["labels"]
+    elif change == "no-uid":
+        del live["uid"]
     else:
         live["labels"][change] = "different"
     api, transport, _ = client([
@@ -397,8 +407,7 @@ def test_a_recovery_copy_with_a_conflicting_adapter_contract_is_not_deleted(labe
 @pytest.mark.parametrize("change", ["owner", "name", "extra", "more"])
 def test_a_cascading_delete_needs_the_exact_owned_primary(change):
     live = _restored(R3_COPY)
-    primary = _restored(R3_COPY)
-    primary["name"] += f"/instances/{R3_COPY}-primary"
+    primary = _copy_primary(R3_COPY)
     listing = {"instances": [primary]}
     if change == "owner":
         primary["labels"]["owner"] = "someone-else"
@@ -417,17 +426,48 @@ def test_a_cascading_delete_needs_the_exact_owned_primary(change):
     assert all(method == "GET" for method, *_ in transport.calls)
 
 
-def test_a_queue_retry_rechecks_the_copy_it_would_actually_delete():
+@pytest.mark.parametrize("refused", [error(409, "ABORTED", "unable to queue"), throttled("9")])
+@pytest.mark.parametrize("change", ["run", "cluster uid", "primary uid"])
+def test_a_queue_or_throttle_retry_rechecks_the_copy_it_would_actually_delete(refused, change):
     replacement = _restored(R3_COPY)
-    replacement["labels"]["anti-demo-run-id"] = "another-run"
+    reads = []
+    if change == "run":
+        replacement["labels"]["anti-demo-run-id"] = "another-run"
+    elif change == "cluster uid":
+        replacement["uid"] = "new-cluster"
+    else:
+        primary = {**_copy_primary(R3_COPY), "uid": "new-primary"}
+        reads.append(("GET", f"/clusters/{R3_COPY}/instances", ok({"instances": [primary]})))
+    api, transport, waits, _ = patient([
+        *_copy_reads(R3_COPY),
+        ("DELETE", f"/clusters/{R3_COPY}?force=true", refused),
+        ("GET", f"/clusters/{R3_COPY}", ok(replacement)),
+        *reads,
+    ], (60,))
+    slept = []
+    with pytest.raises(GcpSetupError, match="ownership"):
+        delete_copies(api, gcp_manifest(), sleep=slept.append)
+    assert slept == [9 if refused.status == 429 else OPERATION_QUEUE_RETRY_SECONDS]
+    assert not waits and not transport.script
+    assert [method for method, *_ in transport.calls].count("DELETE") == 1
+
+
+def test_a_retry_uses_the_current_etag_and_does_not_cascade_over_an_empty_copy():
+    path = f"/clusters/{R3_COPY}"
     api, transport, _ = client([
         *_copy_reads(R3_COPY),
-        ("DELETE", f"/clusters/{R3_COPY}", error(409, "ABORTED", "unable to queue")),
-        ("GET", f"/clusters/{R3_COPY}", ok(replacement)),
+        ("DELETE", f"{path}?force=true", throttled()),
+        ("GET", path, ok({**_restored(R3_COPY), "etag": "current"})),
+        ("GET", f"{path}/instances", ok({})),
+        ("DELETE", f"{path}?etag=current", ok(operation("del", done=True, response={}))),
+        ("GET", path, Response(404, None, {})),
+        ("GET", f"/clusters/{R2_COPY}", Response(404, None, {})),
+        *_no_proofs(),
     ])
-    with pytest.raises(GcpSetupError, match="ownership"):
-        delete_copies(api, gcp_manifest(), sleep=lambda _: None)
-    assert [method for method, *_ in transport.calls].count("DELETE") == 1
+    assert delete_copies(api, gcp_manifest(), sleep=lambda _: None) == [R3_COPY]
+    assert not transport.script
+    sends = [url for method, url, _ in transport.calls if method == "DELETE"]
+    assert len(sends) == 2 and "force" not in sends[1]
 
 
 def test_a_successful_operation_with_a_copy_still_present_is_not_absence():
@@ -438,6 +478,17 @@ def test_a_successful_operation_with_a_copy_still_present_is_not_absence():
     ])
     with pytest.raises(GcpSetupError, match="still exists"):
         delete_copies(api, gcp_manifest())
+
+
+def test_a_copy_already_deleting_is_only_waited_out():
+    api, transport, _ = client([
+        ("GET", f"/clusters/{R3_COPY}", ok({**_restored(R3_COPY), "state": "DELETING"})),
+        ("GET", f"/clusters/{R3_COPY}", Response(404, None, {})),
+        ("GET", f"/clusters/{R2_COPY}", Response(404, None, {})),
+        *_no_proofs(),
+    ])
+    assert delete_copies(api, gcp_manifest(), sleep=lambda _: None) == []
+    assert not transport.script and all(method == "GET" for method, *_ in transport.calls)
 
 
 def test_copies_are_deleted_by_their_one_name_each_and_waited_for() -> None:

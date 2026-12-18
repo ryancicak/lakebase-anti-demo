@@ -96,18 +96,21 @@ async def test_waiting_for_the_point_is_bounded() -> None:
     assert not api.instance_bodies
 
 
-async def test_a_copy_whose_contract_label_names_another_contract_is_not_round_threes() -> None:
-    # Round 2 and Round 3 copies differ by name (adsc- / adrc-); within the name, a contract label
-    # that names something else is a contradiction, while a missing one is not.
+async def test_the_recovery_contract_is_required_on_the_copy_and_its_primary() -> None:
     api = FakeAlloyDb()
     lane = adapter(api)
     api.clusters[COPY] = cluster(COPY, labels={**OWN_LABELS, "anti-demo-contract": "other"})
-    api.instances[(COPY, f"{COPY}-primary")] = instance(COPY, public=COPY_PUBLIC_IP)
+    primary = instance(COPY, public=COPY_PUBLIC_IP, labels={**OWN_LABELS, **CONTRACT})
+    api.instances[(COPY, f"{COPY}-primary")] = primary
     assert (await lane.inspect_recovery(PLAN)).owner == ""
     api.clusters[COPY] = cluster(COPY, labels={})
-    assert (await lane.inspect_recovery(PLAN)).owner == "operator@example.com"
+    assert (await lane.inspect_recovery(PLAN)).owner == ""
+    api.clusters[COPY] = cluster(COPY, labels=OWN_LABELS)
+    assert (await lane.inspect_recovery(PLAN)).owner == ""
     api.clusters[COPY] = cluster(COPY, labels={**OWN_LABELS, **CONTRACT})
     assert (await lane.inspect_recovery(PLAN)).owner == "operator@example.com"
+    del primary["labels"]["anti-demo-contract"]
+    assert (await lane.inspect_recovery(PLAN)).owner == ""
 
 
 @pytest.mark.parametrize("state", ["DELETING", "READY"])
@@ -117,7 +120,8 @@ async def test_an_unowned_copy_is_never_deleted_but_a_delete_in_progress_can_cle
 
     api = FakeAlloyDb()
     lane = adapter(api)
-    api.clusters[COPY] = cluster(COPY, state=state, labels={"anti-demo-contract": "other"})
+    api.clusters[COPY] = cluster(COPY, state=state,
+                                 labels={**OWN_LABELS, "anti-demo-contract": "other"})
     artifact = await lane.inspect_recovery(PLAN)
     refusal = ArtifactInTransitionError if state == "DELETING" else SafeChangeLiveConfigurationError
     with pytest.raises(refusal, match="does not own") as raised:
