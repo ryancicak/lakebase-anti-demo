@@ -17,7 +17,7 @@ itself. Nothing here calls ``hold_generation``; nothing here writes a manifest.
 The server stays what the wait gate needs it to be -- an outside observer of
 somebody else's mutation that happens to have started it.
 
-**Only ``verified_missing`` may spend money.** That is the one presence state
+**Only AWS ``verified_missing`` may spend money.** That is the one presence state
 meaning AWS was successfully read and positively reported the resources absent.
 ``unverified`` -- "I could not look" -- must never authorise a spend, and the
 inversion that makes this worth stating twice is that a *real* reap produces
@@ -68,6 +68,7 @@ from .lifecycle import (
 from .manifest import load_manifest, manifest_path
 from .process_registry import state_dir_from_environ
 from .reconcile import (
+    AZURE_RESUME_GUIDANCE,
     GCP_LOSS_GUIDANCE,
     GCP_RESUME_GUIDANCE,
     INSTALLATION_REPAIR_COMMAND,
@@ -217,14 +218,41 @@ def audience_for(caller_email: str | None) -> str:
 
 RECOVERY_OFFERED = "offered"
 
+AZURE_MANUAL_REFUSAL = (
+    "Automatic recovery is not available on Azure. For a confirmed loss, compare the "
+    "original Azure resource group with the installation manifest and Terraform state "
+    f"before making changes. {AZURE_RESUME_GUIDANCE}"
+)
 GCP_MANUAL_REFUSAL = (
     "Automatic recovery is not available on GCP. For a confirmed loss: "
     f"{GCP_LOSS_GUIDANCE} {GCP_RESUME_GUIDANCE}"
 )
 
 
+def manual_recovery_refusal(cloud: str) -> str:
+    return by_cloud(cloud, aws="", azure=AZURE_MANUAL_REFUSAL, gcp=GCP_MANUAL_REFUSAL)
+
+
 def requires_manual_recovery(cloud: str) -> bool:
-    return by_cloud(cloud, aws=False, azure=False, gcp=True)
+    return bool(manual_recovery_refusal(cloud))
+
+
+def recovery_cloud(*sources: str | None) -> str:
+    """The manager, seal and sweep must not override a non-AWS veto with an AWS fallback."""
+    for cloud in sources:
+        if cloud is not None and requires_manual_recovery(cloud):
+            return cloud
+    return "aws"
+
+
+def installation_detail(presence: InstallationPresence) -> str:
+    """The recovery screen must not promise that rerunning a ready Azure install repairs it."""
+    if presence.verified_missing and by_cloud(presence.cloud, aws=False, azure=True, gcp=False):
+        return (
+            f"The Azure resource group is missing {presence.absent} of {presence.sealed} "
+            "sealed Azure Database for PostgreSQL servers."
+        )
+    return presence.detail
 
 
 def deployed_state_directory() -> str:
@@ -265,10 +293,8 @@ def deployed_refusal(cloud: str = "aws") -> str:
     sentence is the one it always was.
     """
     cli = by_cloud(cloud, aws="aws", azure="az", gcp="gcloud")
-    guidance = (
-        GCP_MANUAL_REFUSAL
-        if requires_manual_recovery(cloud)
-        else f"Run '{installation_repair_command(cloud)}' from a checkout on the operator's "
+    guidance = manual_recovery_refusal(cloud) or (
+        f"Run '{installation_repair_command(cloud)}' from a checkout on the operator's "
         "machine. This screen will notice when it finishes."
     )
     return (
@@ -340,8 +366,8 @@ def unverified_refusal(presence: InstallationPresence, usd_per_day: str) -> str:
         "    aws sso login    # or whatever refreshes this install's AWS credentials\n"
         "    ./antidemo status\n"
         "\n"
-        "This screen answers itself within about 30 seconds of the credentials "
-        "coming back, with no restart.\n"
+        "Automatic checks resume about 30 seconds after a failed read finishes. "
+        "You can check again sooner without restarting.\n"
         "\n"
         "Read this next sentence before reaching for a workaround: if this "
         "account has automation that deletes idle resources, it takes the IAM "
@@ -749,7 +775,12 @@ def manifest_state() -> ManifestState:
     try:
         path = manifest_path()
     except RuntimeError as exc:
-        return ManifestState(exists=False, unreadable=str(exc))
+        # A deployed app has no local path, but its injected seal still identifies
+        # the edition, including before the run manager is available.
+        cloud = None
+        with contextlib.suppress(RuntimeError, OSError, ValueError):
+            cloud = installation_cloud(load_manifest())
+        return ManifestState(exists=False, unreadable=str(exc), cloud=cloud)
     if not path.exists():
         return ManifestState(exists=False)
     try:
@@ -764,7 +795,9 @@ def manifest_state() -> ManifestState:
             if manifest.status in TRANSITIONAL_STATUSES and not lock_is_held(
                 generation_lock_path(path)
             ):
-                recovery = GCP_RESUME_GUIDANCE
+                recovery = by_cloud(
+                    cloud, aws="", azure=AZURE_RESUME_GUIDANCE, gcp=GCP_RESUME_GUIDANCE
+                )
         else:
             recovery = transitional_status_recovery(manifest.status, manifest_path=path) or ""
     return ManifestState(
@@ -914,7 +947,7 @@ def _reap_intermediate(pid: int, *, timeout: float) -> None:
     serious half of a fork-safety defect. `os.fork` below runs from a process
     that is multi-threaded in production *by construction*: the endpoint that
     reaches here, `api.recover_installation`, awaits `observe_presence(force=
-    True)` on the line before, and that is `asyncio.to_thread` -- so the
+    True)` on the line before, and that uses the default executor -- so the
     executor's worker is alive and forking is exactly the hazard CPython's
     `DeprecationWarning: ... use of fork() may lead to deadlocks in the child`
     is complaining about. Only the calling thread survives into the child, so a
@@ -1245,15 +1278,14 @@ def build_offer(
     endpoint would allow.
     """
     # The detached mutator, its plan and its quote are all for `antidemo setup`.
-    # Neither a cached sweep nor a re-read manifest may send a GCP install down that path.
-    if requires_manual_recovery(presence.cloud) or (
-        state.cloud is not None and requires_manual_recovery(state.cloud)
-    ):
+    cloud = recovery_cloud(presence.cloud, state.cloud)
+    manual = manual_recovery_refusal(cloud)
+    if manual:
         hosted = deployed()
         return RecoveryOffer(
             offered=False,
             code=CODE_DEPLOYED if hosted else CODE_MANUAL_RECOVERY,
-            refusal=deployed_refusal("gcp") if hosted else GCP_MANUAL_REFUSAL,
+            refusal=deployed_refusal(cloud) if hosted else manual,
             confirmation_phrase="",
             usd_per_day="",
             plan="",

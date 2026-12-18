@@ -125,7 +125,7 @@ async def test_a_forced_recheck_does_not_reopen_round_three_while_waiting(monkey
 
 
 @asynccontextmanager
-async def _delayed_sweep(monkeypatch):
+async def _delayed_sweep(monkeypatch, *, manifest=None):
     """Hold the first worker after it has read the inventory, before it can publish."""
     measured = threading.Event()
     release = threading.Event()
@@ -139,7 +139,7 @@ async def _delayed_sweep(monkeypatch):
         return result
 
     monkeypatch.setattr(lifecycle, "_observe_installation_presence", hold_first)
-    pending = asyncio.create_task(lifecycle.installation_presence_async())
+    pending = asyncio.create_task(lifecycle.installation_presence_async(manifest=manifest))
     try:
         assert await asyncio.to_thread(measured.wait, 5)
         yield pending
@@ -148,8 +148,59 @@ async def _delayed_sweep(monkeypatch):
         await pending
 
 
-@pytest.mark.parametrize("force", [False, True])
-async def test_a_late_healthy_sweep_cannot_reopen_a_newer_loss(monkeypatch, force) -> None:
+@pytest.mark.parametrize("sync_first", [False, True])
+async def test_normal_polls_share_one_worker_even_when_the_first_disconnects(
+    monkeypatch, sync_first
+) -> None:
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    present = InstallationPresence(PRESENCE_PRESENT, cloud="gcp")
+    submitted = []
+    submit = loop.run_in_executor
+
+    def record(executor, fn, *args):
+        submitted.append(fn)
+        return submit(executor, fn, *args)
+
+    def sweep(_manifest):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=5)
+        return present, None, lifecycle.INSTALLATION_PRESENCE_TTL_SECONDS
+
+    lifecycle.reset_installation_presence_cache()
+    monkeypatch.setattr(lifecycle, "_observe_installation_presence", sweep)
+    monkeypatch.setattr(loop, "run_in_executor", record)
+    first = asyncio.create_task(
+        asyncio.to_thread(lifecycle.installation_presence)
+        if sync_first else lifecycle.installation_presence_async()
+    )
+    followers = []
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        # All polls enter before the marker, while the first worker is still blocked.
+        followers = [asyncio.create_task(selfheal.observe_presence()) for _ in range(40)]
+        marker = asyncio.Event()
+        loop.call_soon(marker.set)
+        await marker.wait()
+        cancelled = followers.pop()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert not any(task.done() for task in followers)
+    finally:
+        release.set()
+        responses = await asyncio.gather(*followers)
+
+    assert len(submitted) == 1  # Not even a waiting thread per poll.
+    assert all(answer is present for answer, _ in responses)
+
+
+async def test_a_late_healthy_sweep_cannot_reopen_a_forced_loss(monkeypatch) -> None:
     manifest = _installation()
     google = FakeGoogle(manifest)
     monkeypatch.setattr("server.gcp_runtime.app_gcp_client", lambda _: google)
@@ -158,7 +209,7 @@ async def test_a_late_healthy_sweep_cannot_reopen_a_newer_loss(monkeypatch, forc
 
     async with _delayed_sweep(monkeypatch) as pending:
         google.gone.add("r3-src")
-        loss, _ = await selfheal.observe_presence(force=force)
+        loss, _ = await selfheal.observe_presence(force=True)
         assert loss.affected_rounds == {R3}
 
     assert pending.result() is loss
@@ -218,6 +269,24 @@ async def test_a_superseded_sweep_cannot_borrow_another_clouds_verdict(monkeypat
     assert lifecycle.cached_installation_report() is report
     assert lifecycle.installation_presence(manifest=manifest).affected_rounds == {R3}
     assert lifecycle.cached_installation_report() is None
+
+
+async def test_refresh_and_cached_answers_are_scoped_to_the_installation(monkeypatch) -> None:
+    one = SimpleNamespace(cloud="azure", installation_id="one", run_id="run")
+    two = SimpleNamespace(cloud="azure", installation_id="two", run_id="run")
+
+    def sweep(manifest):
+        state = PRESENCE_PRESENT if manifest is one else PRESENCE_UNVERIFIED
+        return InstallationPresence(state, cloud="azure"), None, 30.0
+
+    monkeypatch.setattr(lifecycle, "_observe_installation_presence", sweep)
+    lifecycle.reset_installation_presence_cache()
+    async with _delayed_sweep(monkeypatch, manifest=one) as pending:
+        other = await lifecycle.installation_presence_async(manifest=two)
+        assert other.state == PRESENCE_UNVERIFIED
+        assert lifecycle.installation_observation_after(other)[0] is other
+    assert pending.result().state == PRESENCE_NEVER_CHECKED
+    assert lifecycle.installation_presence(manifest=one).state == PRESENCE_PRESENT
 
 
 @pytest.mark.parametrize("replace", [False, True])
@@ -283,6 +352,32 @@ async def test_banner_uses_the_sweeps_age_and_both_expiries(monkeypatch) -> None
     assert (await selfheal.observe_presence())[0] is loss
     now += 1
     assert (await selfheal.observe_presence())[0].state == PRESENCE_PRESENT
+
+
+async def test_failed_sweep_backs_off_from_completion_but_ages_from_start(monkeypatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(lifecycle, "time", SimpleNamespace(monotonic=lambda: now))
+    blind = InstallationPresence(PRESENCE_UNVERIFIED)
+    present = InstallationPresence(PRESENCE_PRESENT)
+    timeout = lifecycle.INSTALLATION_PRESENCE_FAILURE_TTL_SECONDS
+
+    def slow_read(_manifest):
+        nonlocal now
+        now += 2 * timeout
+        return blind, None, timeout
+
+    lifecycle.reset_installation_presence_cache()
+    monkeypatch.setattr(lifecycle, "_observe_installation_presence", slow_read)
+    assert await selfheal.observe_presence() == (blind, 2 * timeout)
+    monkeypatch.setattr(
+        lifecycle,
+        "_observe_installation_presence",
+        lambda _: (present, None, lifecycle.INSTALLATION_PRESENCE_TTL_SECONDS),
+    )
+    now += timeout - 1
+    assert await selfheal.observe_presence() == (blind, 3 * timeout - 1)
+    now += 1
+    assert await selfheal.observe_presence() == (present, 0.0)
 
 
 @pytest.mark.parametrize(

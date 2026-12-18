@@ -511,9 +511,14 @@ def seal_installation_presence_sweep(monkeypatch):
     Tests that exercise a reap call `reset_installation_presence_cache()` and
     stub the sweep; monkeypatch restores this afterwards either way.
     """
+    from unittest.mock import ANY
+
     from server import lifecycle
     from server.reconcile import PRESENCE_PRESENT, InstallationPresence
 
+    # The synthetic verdict covers both the server's default scope and explicit
+    # CLI manifests. A real sweep after a reset publishes its own scope instead.
+    monkeypatch.setattr(lifecycle, "_PRESENCE_SCOPE", ANY)
     monkeypatch.setattr(
         lifecycle,
         "_INSTALLATION_PRESENCE",

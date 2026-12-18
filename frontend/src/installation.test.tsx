@@ -508,6 +508,8 @@ it('names the installation\u2019s own cloud when the server says which', () => {
   const copy = bannerCopy(status({ state: 'unverified', checked: true, reason: 'The sweep failed', cloud: 'azure' }))
   expect(copy?.instead).toContain('az login')
   expect(copy?.instead).not.toContain('aws sso login')
+  expect(copy?.instead).toContain('Recovery is manual')
+  expect(copy?.instead).not.toContain('the recovery control will appear')
   expect(copy?.lede).not.toContain('AWS')
 })
 
@@ -520,20 +522,41 @@ it('names the GCP edition’s project, sign-in and engine when the server says s
   expect(`${copy?.title} ${copy?.lede} ${copy?.instead}`).not.toMatch(/\b(AWS|Azure|IAM)\b/)
 })
 
-it('reports a partial GCP loss without declaring every round lost or offering a paid repair', async () => {
+it.each([
+  ['azure', 'Azure subscription'],
+  ['gcp', 'Google Cloud project'],
+] as const)('reports a partial %s loss without declaring every round lost or offering a paid repair', async (cloud, account) => {
   const refusal = 'Inspect the original installation before trying again.'
   stubApi(gone({
-    cloud: 'gcp',
+    cloud,
     absent_resources: 1,
     recovery: { ...status().recovery, code: 'manual_recovery', refusal },
   }))
   render(<InstallationBanner />)
-  const lede = await screen.findByText(/Google Cloud project was read and 1 of 7/)
+  const lede = await screen.findByText(`${account} was read and 1 of 7`, { exact: false })
   expect(lede.textContent).toContain('round-select screen')
   expect(lede.textContent).not.toContain('Every round')
   expect(screen.getByText(refusal)).toBeInTheDocument()
   expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
   expect(screen.getAllByRole('button')).toHaveLength(1)
+})
+
+it.each(['azure', 'gcp'] as const)('ignores even an old server’s paid offer on %s', async (cloud) => {
+  const { posted } = stubApi(gone({ cloud, transitional_recovery: 'Run ./antidemo setup' }))
+  render(<InstallationBanner />)
+  await screen.findByText(/Automatic recovery is unavailable/)
+  expect(screen.queryByText(/confirm it below|AWS|\$8\.35|antidemo setup/)).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /Show what recovery would do/ })).toBeNull()
+  expect(screen.getAllByRole('button')).toHaveLength(1)
+  expect(posted).toHaveLength(0)
+})
+
+it('does not present an old AWS attempt as an Azure repair', async () => {
+  stubApi(gone({ cloud: 'azure', attempt: attempt({ log_tail: ['creating aurora'] }) }))
+  render(<InstallationBanner />)
+  await screen.findByText(/Azure subscription was read/)
+  expect(screen.queryByText(/RE-CREATING THE INFRASTRUCTURE|creating aurora/)).toBeNull()
+  expect(screen.queryByLabelText('Recovery log')).toBeNull()
 })
 
 it('reads a server that predates the cloud field as the AWS edition', () => {

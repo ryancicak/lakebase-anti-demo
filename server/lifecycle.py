@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1318,6 +1319,11 @@ _PRESENCE_LOCK = threading.Lock()
 _PRESENCE_STARTED = 0
 _PRESENCE_PUBLISHED = 0
 _PRESENCE_CHECKED_AT = 0.0
+# None is this process's selected manifest (both /readyz and the banner). Callers
+# holding an explicit seal may be checking a different installation or generation.
+type _PresenceScope = tuple[str, str | None, str | None] | None
+_PRESENCE_SCOPE: _PresenceScope = None
+_PRESENCE_FLIGHTS: dict[_PresenceScope, Future[InstallationPresence]] = {}
 
 
 def reset_installation_presence_cache(*, rechecking: bool = False) -> None:
@@ -1325,24 +1331,25 @@ def reset_installation_presence_cache(*, rechecking: bool = False) -> None:
     global _INSTALLATION_PRESENCE, _PRESENCE_PUBLISHED
     with _PRESENCE_LOCK:
         _PRESENCE_PUBLISHED = _PRESENCE_STARTED
+        # A forced recheck must not join a read started before the operator asked.
+        _PRESENCE_FLIGHTS.clear()
         last = _INSTALLATION_PRESENCE[1]
         retain = rechecking and last is not None and last.round_scoped
         _INSTALLATION_PRESENCE = (0.0, last if retain else None, None)
 
 
-def _fresh_installation_presence(
-    manifest: DemoManifest | None, now: float
-) -> InstallationPresence | None:
-    expires_at, cached, _ = _INSTALLATION_PRESENCE
-    if cached is None or now >= expires_at:
+def _presence_scope(manifest: DemoManifest | None) -> _PresenceScope:
+    if manifest is None:
         return None
-    if manifest is not None and installation_cloud(manifest) != cached.cloud:
-        return None
-    return cached
+    return (
+        installation_cloud(manifest),
+        getattr(manifest, "installation_id", None),
+        getattr(manifest, "run_id", None),
+    )
 
 
 def installation_observation_after(
-    sweep: InstallationPresence,
+    sweep: InstallationPresence, *, scope: _PresenceScope = None
 ) -> tuple[InstallationPresence, float]:
     """Recheck a worker's answer against the published verdict and its actual age.
 
@@ -1355,6 +1362,7 @@ def installation_observation_after(
         if (
             last is not None
             and last.cloud == sweep.cloud
+            and (scope == _PRESENCE_SCOPE or (scope is None and last is sweep))
             and (now < expires_at or last.round_scoped)
         ):
             return last, now - _PRESENCE_CHECKED_AT
@@ -1546,32 +1554,74 @@ def _observe_gcp_presence(
     return presence, None, INSTALLATION_PRESENCE_TTL_SECONDS
 
 
-def installation_presence(*, manifest: DemoManifest | None = None) -> InstallationPresence:
-    """Whether the sealed residents are still in the installation's AWS account, Azure resource
-    group or Google Cloud project.
-
-    Cache misses can overlap, including a forced recheck during a slow readiness probe.
-    Reads only -- nothing here writes a manifest, deletes anything, or takes the
-    generation lock, so it stays inside the D9 boundary.
-    """
-    global _INSTALLATION_PRESENCE, _PRESENCE_CHECKED_AT, _PRESENCE_PUBLISHED, _PRESENCE_STARTED
-    with _PRESENCE_LOCK:
-        moment = time.monotonic()
-        cached = _fresh_installation_presence(manifest, moment)
-        if cached is not None:
-            return cached
-        _PRESENCE_STARTED += 1
-        generation = _PRESENCE_STARTED
-
+def _refresh_installation_presence(
+    manifest: DemoManifest | None, scope: _PresenceScope, generation: int
+) -> InstallationPresence:
+    global _INSTALLATION_PRESENCE, _PRESENCE_CHECKED_AT, _PRESENCE_PUBLISHED, _PRESENCE_SCOPE
+    moment = time.monotonic()
     presence, report, ttl = _observe_installation_presence(manifest)
+    # A failed read can itself take longer than its retry interval. Back off from
+    # completion without making the observation (especially a paid repair) younger.
+    expires_at = (time.monotonic() if presence.state == PRESENCE_UNVERIFIED else moment) + ttl
 
     with _PRESENCE_LOCK:
         if generation > _PRESENCE_PUBLISHED:
             _PRESENCE_PUBLISHED = generation
             _PRESENCE_CHECKED_AT = moment
-            _INSTALLATION_PRESENCE = (moment + ttl, presence, report)
+            _PRESENCE_SCOPE = scope
+            _INSTALLATION_PRESENCE = (expires_at, presence, report)
             return presence
-    return installation_observation_after(presence)[0]
+    return installation_observation_after(presence, scope=scope)[0]
+
+
+def _presence_read(
+    manifest: DemoManifest | None, *, loop: asyncio.AbstractEventLoop | None = None
+) -> InstallationPresence | Future[InstallationPresence]:
+    """Join before submitting work: even a thread waiting on another thread costs a worker."""
+    global _PRESENCE_STARTED
+    scope = _presence_scope(manifest)
+    with _PRESENCE_LOCK:
+        expires_at, cached, _ = _INSTALLATION_PRESENCE
+        if cached is not None and scope == _PRESENCE_SCOPE and time.monotonic() < expires_at:
+            return cached
+        pending = _PRESENCE_FLIGHTS.get(scope)
+        if pending is not None:
+            return pending
+        _PRESENCE_STARTED += 1
+        generation = _PRESENCE_STARTED
+        answer: Future[InstallationPresence] = Future()
+        _PRESENCE_FLIGHTS[scope] = answer
+
+    def retire(done: Future[InstallationPresence]) -> None:
+        with _PRESENCE_LOCK:
+            # A reset may already have installed a replacement for the same scope.
+            if _PRESENCE_FLIGHTS.get(scope) is done:
+                del _PRESENCE_FLIGHTS[scope]
+
+    def refresh() -> None:
+        try:
+            observed = _refresh_installation_presence(manifest, scope, generation)
+        except BaseException as exc:
+            # Propagate unexpected worker failures to every waiter and release the slot.
+            answer.set_exception(exc)
+        else:
+            answer.set_result(observed)
+
+    answer.add_done_callback(retire)
+    if loop is None:
+        refresh()
+    else:
+        try:
+            loop.run_in_executor(None, refresh)
+        except RuntimeError as exc:  # Executor shut down before submission.
+            answer.set_exception(exc)
+    return answer
+
+
+def installation_presence(*, manifest: DemoManifest | None = None) -> InstallationPresence:
+    """Whether the sealed residents are still present. A synchronous caller can wait in place."""
+    read = _presence_read(manifest)
+    return read.result() if isinstance(read, Future) else read
 
 
 async def installation_presence_async(
@@ -1582,11 +1632,11 @@ async def installation_presence_async(
     The sweep is three paginated boto calls. Awaited inline it would stall every
     other request on this worker, including the SSE stream a live bout rides on.
     """
-    # Banner polls of a warm cache need neither a second cache nor a worker.
-    cached = _fresh_installation_presence(manifest, time.monotonic())
-    if cached is not None:
-        return cached
-    return await asyncio.to_thread(installation_presence, manifest=manifest)
+    read = _presence_read(manifest, loop=asyncio.get_running_loop())
+    if isinstance(read, Future):
+        # A timed-out poll must not cancel the sweep or its other waiters.
+        return await asyncio.shield(asyncio.wrap_future(read))
+    return read
 
 
 def cached_installation_report() -> ReconciliationReport | None:

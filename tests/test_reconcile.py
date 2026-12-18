@@ -556,7 +556,9 @@ def test_the_presence_sentences_are_each_installations_own_clouds() -> None:
     # A count alone does not identify any particular lost capability.
     assert gone("gcp").capabilities == ()
     assert "the resource group was read" in gone("azure").detail
-    assert "Run './antidemo azure-setup'" in gone("azure").detail
+    assert "resume an incomplete setup, run './antidemo azure-setup'" in gone("azure").detail
+    assert "Do not rely on a rerun" in gone("azure").detail
+    assert "re-applies Terraform and reseeds" not in gone("azure").detail
     blind = InstallationPresence(PRESENCE_UNVERIFIED, sealed=9, reason="why", cloud="gcp")
     assert blind.detail.startswith("THE SEALED GCP INFRASTRUCTURE COULD NOT BE CHECKED: why.")
     assert "the project was never read" in blind.detail

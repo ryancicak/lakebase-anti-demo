@@ -426,6 +426,13 @@ def installation_repair_command(cloud: str) -> str:
     )
 
 
+AZURE_RESUME_GUIDANCE = (
+    f"To resume an incomplete setup, run '{installation_repair_command('azure')}' from the "
+    "original checkout with the original Azure settings. A ready manifest skips Terraform "
+    "apply and seeding. Do not rely on a rerun to restore deleted servers."
+)
+
+
 PRESENCE_PRESENT = "verified_present"
 PRESENCE_MISSING = "verified_missing"
 PRESENCE_UNVERIFIED = "unverified"
@@ -509,6 +516,12 @@ class InstallationPresence:
                     f"MISSING GCP RESOURCES: the project is missing {self.absent} of {self.sealed} "
                     f"sealed resources for this {databases} installation.{scope} "
                     f"{GCP_LOSS_GUIDANCE} {GCP_RESUME_GUIDANCE}"
+                )
+            if cloud == "Azure":
+                return (
+                    f"MISSING AZURE RESOURCES: the resource group was read and {self.absent} of "
+                    f"{self.sealed} sealed resources are absent. Check the original manifest and "
+                    f"Terraform state before making changes. {AZURE_RESUME_GUIDANCE}"
                 )
             return (
                 f"THE SEALED {cloud.upper()} INFRASTRUCTURE IS GONE: the {where} was read and "

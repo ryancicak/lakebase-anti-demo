@@ -954,6 +954,25 @@ def _installation_cloud(request: Request, *, fallback: str = "aws") -> str:
     return getattr(getattr(request.app.state, "run_manager", None), "cloud", fallback)
 
 
+def _recovery_presence(
+    request: Request, state: selfheal.ManifestState, presence: InstallationPresence
+) -> InstallationPresence:
+    selected = _installation_cloud(request, fallback=state.cloud or presence.cloud)
+    cloud = selfheal.recovery_cloud(selected, state.cloud, presence.cloud)
+    if selected != presence.cloud or cloud != presence.cloud:
+        # A sweep for another edition is not evidence that anything here is missing.
+        return InstallationPresence(
+            PRESENCE_UNVERIFIED, cloud=cloud, reason="the installation and sweep disagree on cloud"
+        )
+    return presence
+
+
+def _deployed_recovery_refusal(request: Request) -> str:
+    # A deployed POST never sweeps. The seal can still name the cloud without a manager.
+    cloud = selfheal.recovery_cloud(_installation_cloud(request), selfheal.manifest_state().cloud)
+    return selfheal.deployed_refusal(cloud)
+
+
 @router.get("/installation", response_model=InstallationView)
 async def get_installation(request: Request, recheck: bool = False) -> InstallationView:
     """Whether the sealed infrastructure is still there, and what may be done.
@@ -971,19 +990,13 @@ async def get_installation(request: Request, recheck: bool = False) -> Installat
     """
     presence, age = await selfheal.observe_presence(force=recheck)
     state = selfheal.manifest_state()
-    cloud = _installation_cloud(request, fallback=state.cloud or presence.cloud)
-    if cloud != presence.cloud:
-        # An unreadable manifest can leave the sweep with its default cloud. It is not
-        # evidence for this installation, least of all a reason to offer a paid repair.
-        presence = InstallationPresence(
-            PRESENCE_UNVERIFIED, cloud=cloud, reason="the sweep did not check this cloud"
-        )
+    presence = _recovery_presence(request, state, presence)
     held, holder = selfheal.mutation_in_progress()
     offer = selfheal.build_offer(presence, state)
     view = InstallationView(
-        cloud=cloud,
+        cloud=presence.cloud,
         state=presence.state,
-        detail=presence.detail,
+        detail=selfheal.installation_detail(presence),
         sealed_resources=presence.sealed,
         absent_resources=presence.absent,
         checked=presence.checked,
@@ -992,7 +1005,7 @@ async def get_installation(request: Request, recheck: bool = False) -> Installat
         deployed=selfheal.deployed(),
         manifest_status=state.status,
         manifest_run_id=state.run_id,
-        transitional_recovery=state.transitional_recovery if state.cloud == cloud else "",
+        transitional_recovery=state.transitional_recovery if state.cloud == presence.cloud else "",
         mutation_in_progress=held,
         mutation_holder=holder,
         recovery=_offer_view(offer),
@@ -1048,7 +1061,7 @@ async def recover_installation(
     if selfheal.deployed():
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=selfheal.deployed_refusal(_installation_cloud(request)),
+            detail=_deployed_recovery_refusal(request),
         )
     denial = selfheal.authorisation_refusal(
         getattr(request.client, "host", "") or "",
@@ -1056,11 +1069,10 @@ async def recover_installation(
     )
     if denial:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=denial)
-    if selfheal.requires_manual_recovery(_installation_cloud(request)):
+    manual = selfheal.manual_recovery_refusal(_installation_cloud(request))
+    if manual:
         # A live sweep cannot authorize the AWS mutator here. Leave the cached verdict intact.
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail=selfheal.GCP_MANUAL_REFUSAL
-        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=manual)
     try:
         selfheal.recovery_paths()
     except (RuntimeError, OSError, ValueError) as exc:
@@ -1068,12 +1080,13 @@ async def recover_installation(
         # Physically the deployed case, so it gets the deployed words.
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=selfheal.deployed_refusal(_installation_cloud(request)),
+            detail=_deployed_recovery_refusal(request),
         ) from exc
 
     # The live read. Condition 2 of D9a: never a cached or inferred verdict.
     presence, _ = await selfheal.observe_presence(force=True)
     state = selfheal.manifest_state()
+    presence = _recovery_presence(request, state, presence)
     offer = selfheal.build_offer(presence, state)
     if not offer.offered:
         raise HTTPException(status_code=_REFUSAL_STATUS.get(offer.code, 409), detail=offer.refusal)
