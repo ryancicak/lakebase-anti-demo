@@ -96,7 +96,7 @@ each edition's own commands:
    backup that carries the run's label or was taken of one of its clusters,
    including clusters from an interrupted apply not yet in the manifest; the unlabeled resources, by
    name; any IAM binding that names the installation's service accounts; and the
-   App, Lakebase projects, Round 4 pipeline and repair artifacts, Unity Catalog
+   App and its workspace source, Lakebase projects, Round 4 pipeline and repair artifacts, Unity Catalog
    objects and secret scope.
    Its last line is `ALL GONE` or `LEFT: <n> resources`, and a read that failed
    makes it exit 2, never pass. The Azure edition has no such script: its
@@ -107,6 +107,21 @@ each edition's own commands:
    either edition. It exists for Aurora's resume, and neither Flexible Server nor
    AlloyDB pauses by itself. Running the one command again on a ready
    installation is the restart step's redeploy on both (below).
+
+### Google Cloud runner upgrade regression
+
+For a change to the GCP runner files, also rehearse an upgrade from the previous
+tag in a disposable installation. This is **additional** to the fresh lifecycle,
+not a substitute. Use a separate App name, source path and installation directory;
+do not share a project with unrelated resources. When quota is limited, complete
+the upgrade and uninstall before starting the fresh installation.
+
+With the old App running, the board idle and the warmer enabled, switch the
+disposable checkout to the exact candidate and run the [upgrade](GCP.md#upgrades-and-retries)
+without intervention. Verify the same App principal, a new active snapshot and
+the new runner digests, no pending refresh, all six cards startable, and a fresh
+Round 5 proof. Verify the pool is off after settlement. Uninstall and require
+both `ALL GONE` checks. Do not stop the App by hand to make the upgrade pass.
 
 ## 3. The one command
 

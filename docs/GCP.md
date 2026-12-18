@@ -120,8 +120,8 @@ zone is sealed with the installation the first time it runs.
 Use that same command with the original checkout and `.env.bootstrap` to resume an incomplete
 install. The wrapper loads the settings for `./antidemo gcp-setup` and checks for Terraform
 1.12 or newer before provisioning. After a transient error the installer retries up to twice.
-It asks no question: once both
-preflights pass, it builds. State, Terraform's variables, the clusters' admin password and the App's record
+It asks no question: once both preflights pass, it builds.
+State, Terraform's variables, the clusters' admin password and the App's record
 are kept in `.anti-demo-gcp/`, which is gitignored. In order, it:
 
 1. **Checks the workspace and the project** ([What you need](#what-you-need)). Nothing is built
@@ -155,7 +155,9 @@ are kept in `.anti-demo-gcp/`, which is gitignored. In order, it:
      one merge batch into the Delta history, the history registered in Unity Catalog, and the
      stream paused. A failed proof also attempts to pause the stream. A retry can reuse the
      run's Avro backfill or a committed Delta write, but must still verify the baseline row
-     exactly once. Keep the original replication-password file with the generation;
+     exactly once. Keep `round6-replication-password` and `round6-backfill.json` with the
+     generation. A partial installation with old files but no proof of their origin cannot
+     safely reuse them;
    - Round 5: both runners installed through their instance metadata, each lane's database roles,
      the managed pool proved off at rest from the competitor's runner, the bell's pool update
      validated by AlloyDB without running it, and each lane's control secret in Secret Manager. A
@@ -303,6 +305,34 @@ take no labels, and removal finds them by name.
   The claim is the order's delivery, not identical tables.
 - **One opponent.** The edition offers AlloyDB for PostgreSQL alone, and every bout is two lanes in
   the workspace's region.
+
+## Upgrades and retries
+
+Run the [one command](#one-command) from the original Git checkout. Use Terraform 1.12
+or newer. Do not rename the App, reuse another installation's state or use the AWS
+`--deploy-only` path.
+
+When the runner files change, wait for all bouts and cleanup to finish. The App's
+background preflights share a metadata channel with setup even while the board is idle.
+Setup takes the six round leases and the Round 5 cleanup lease, stops App compute, and
+waits for exclusive access to the warmer. It checks the VM identities before replacing
+the runners. Databricks requires running compute to deploy, so setup starts it again
+before changing the App's resource bindings. A redeploy with current runners and no
+pending upgrade does not stop compute first.
+
+An interrupted upgrade may leave compute stopped. Keep `.anti-demo-gcp/` intact and
+rerun the same command when the reported problem is resolved. `runner-refresh.json`
+records a pending cutover even if the new runner seal is already on disk.
+`app-source.json` records the files the installer owns in the workspace. The first
+upgrade from v1.4.0 verifies the old files against the active deployment snapshot.
+An edited file, different service principal or ambiguous resource lookup requires
+operator verification. Do not remove the records to bypass a refusal.
+
+After a restart, **READY means a new card can be prepared**. It is not proof that
+background work has stopped. Prepare can finish recovery left by an interruption.
+Before leaving a test installation, verify that the managed sync pipeline is idle,
+Datastream is paused, the managed pool is off and no temporary copy or Spark batch
+is active. See the [Google Cloud release checks](RELEASING.md#3-the-one-command).
 
 ## What it costs
 

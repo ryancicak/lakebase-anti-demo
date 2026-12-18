@@ -253,13 +253,13 @@ same with `./antidemo gcp-cleanup`; see
 
 ## Which version is running
 
-The app shows its release — `v1.4.0` — in the bottom-right corner of the title
+The app shows its release — `v1.4.1` — in the bottom-right corner of the title
 screen, on the staff roll's title card and on the card it holds at the end.
 `GET /api/version` says the same, plus the exact commit when `bootstrap.sh`
 deployed it:
 
 ```json
-{"version": "1.4.0", "commit": "0123456789ab", "dirty": false}
+{"version": "1.4.1", "commit": "0123456789ab", "dirty": false}
 ```
 
 `dirty` is `true` when the deployed tree had uncommitted changes. Every release
@@ -269,8 +269,13 @@ test holds them equal — and is tagged `v<version>` once it has passed
 
 ## Upgrading an existing installation
 
-Pull the new release into the checkout the installation was made from. Coming
-from v1.3.1 or v1.3.0, refresh the Round 5 runner with `./antidemo runner
+Pull the new release into the checkout the installation was made from.
+[Upgrading from v1.4.0](docs/DEPLOY.md#upgrading-from-v140) needs no shared
+runner or coordination migration. On Google Cloud, schedule downtime: the
+installer stops the App while it updates the two Round 5 runners and starts
+compute again for the deployment.
+
+Coming from v1.3.1 or v1.3.0, refresh the Round 5 runner with `./antidemo runner
 refresh`, then run the usual `./bootstrap.sh --deploy-only`:
 [Upgrading from v1.3.1](docs/DEPLOY.md#upgrading-from-v131). Coming from v1.2.2,
 v1.2.1 or v1.2.0, the steps are the same:
