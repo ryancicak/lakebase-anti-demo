@@ -262,23 +262,87 @@ off on its way back is. The app's own 503 still fails the scenario.
 
 ## 5. Tag
 
-With every edition's cycle passed on one commit:
+**Only after all three cycles and final removals pass on one commit.** The
+commit must be on `main` and have passed its own `main` CI run. A squash merge
+is a new commit even if the files are identical. Qualify the merged SHA if you
+squash. The version in `pyproject.toml` and `frontend/package.json` must already
+be right. Do not bump it or commit release notes after testing.
 
-1. That commit already carries the new version in `pyproject.toml` and
-   `frontend/package.json` (a test holds them equal). Bumping it afterwards is a
-   change like any other, and the bar is evidence for one build.
-2. Tag it: `git tag -a v<version> <commit> -m "v<version>"` and push the tag.
-3. Publish a GitHub release whose notes say what changed, how it was verified
-   (from each edition's `summary.md`), and what is still known to be limited.
-4. Say in the upgrade notes what an existing installation must run before
-   `./bootstrap.sh --deploy-only --yes`: `./antidemo runner refresh` if the
-   Round 5 runner changed since the last release, and
-   `./antidemo coordination-upgrade` if the coordination schema gained a table or
-   a grant, as it does in the upgrade from v1.1.1. `--deploy-only` alone neither
-   creates nor grants coordination tables, and the app then refuses to boot;
-   `--apply --reset-ready` is not the upgrade either, because it resets both
-   database lanes. [Upgrading from v1.1.1](DEPLOY.md#upgrading-from-v111) is the
-   sequence. An Azure or Google Cloud installation upgrades with its edition's
-   one command, `./bootstrap.sh --apply --deploy-app --yes`, run again in its
-   folder; say whether anything must come before it, as
-   [Upgrading from v1.3.1](DEPLOY.md#upgrading-from-v131) does.
+### One-time repository setup
+
+Before the first automated release, protect version tags in GitHub under
+**Settings → Rules → Rulesets**. Use an active **tag** ruleset for `v*.*.*`
+that restricts updates and deletions without bypasses. Leave creation available
+to the release owner. The workflow requires a protected ref and an admin push.
+GitHub reports whether a ruleset applies, not which rules it enforces. Check the
+two restrictions explicitly: release creation by tag name cannot lock a tag
+against concurrent changes.
+
+### Prepare the approval
+
+The release owner checks the three `summary.md` files and the separate lifecycle,
+upgrade and teardown evidence. CI does **not** run these cloud tests. The tag
+annotation is the owner's sign-off and the public release notes. Never attach
+raw evidence or include workspace, account or operator identifiers.
+
+Write a local Markdown file outside the tracked tree. Replace every placeholder.
+The first line binds approval to the version and full 40-character commit SHA;
+leave a blank line after it. The rest goes to GitHub verbatim. Use these section
+headings and one line per cloud in the verification section:
+
+```text
+Release approved: v<version> <full SHA>
+
+<What changed since the last published release, not just the last tag.>
+
+## Upgrading
+<Commands per edition and any downtime.>
+
+## How it was verified
+- AWS: PASS; ALL GONE. <AWS summary>
+- Azure: PASS; ALL GONE. <Azure summary>
+- Google Cloud: PASS; ALL GONE. <Google Cloud summary>
+
+## Known limits
+<What was not measured or could not be checked.>
+```
+
+Give counts and outcomes, including the upgrade when required. Record the
+unsupported Azure backup windows as inconclusive, never as successful backups.
+For AWS, say whether `./antidemo runner refresh` or `./antidemo coordination-upgrade`
+must precede `./bootstrap.sh --deploy-only --yes`. The deploy alone neither
+creates nor grants coordination tables. `--apply --reset-ready` resets both
+lanes and is not an upgrade. See [Upgrading from v1.1.1](DEPLOY.md#upgrading-from-v111).
+For Azure and Google Cloud, say what must precede the usual
+`./bootstrap.sh --apply --deploy-app --yes` in the original directory; see
+[Upgrading from v1.3.1](DEPLOY.md#upgrading-from-v131).
+
+### Publish once
+
+Set `TAG`, `COMMIT` and `NOTES` to the stable `vMAJOR.MINOR.PATCH` tag, the
+tested SHA and the path to that file. Fetch main, create the annotated tag
+locally, then check it before pushing. `--cleanup=verbatim` preserves Markdown
+headings. The annotation itself becomes public on push.
+
+```bash
+git fetch --no-tags origin main &&
+  git tag -a --cleanup=verbatim -F "$NOTES" "$TAG" "$COMMIT" &&
+  python3 scripts/publish_release.py --check "$TAG" &&
+  git push --no-follow-tags origin "refs/tags/$TAG"
+```
+
+Push **one tag** as a repository admin. For commits containing the
+[release workflow](../.github/workflows/release.yml), this is the publication
+step. It checks the approval and tag identity again, verifies the admin and CI,
+then creates a GitHub Release and verifies Latest matches the commit and notes.
+It will not overwrite a draft, promote a prerelease, move Latest backwards or
+create a missing tag. A repeat run verifies a matching release without editing
+it. Verify the action and the release page; a tag alone is not a GitHub Release.
+
+If a check fails, inspect the run before retrying. Never move a public tag to
+another commit. For a commit predating the workflow, or a pre-existing draft,
+finish manually **after the same checks**. Verify the remote tag resolves to
+the tested commit and the notes contain the final results. For a reviewed
+draft use `gh release edit "$TAG" --verify-tag --draft=false --latest`; for an
+approved annotated tag without a release use
+`gh release create "$TAG" --verify-tag --notes-from-tag --latest`.
