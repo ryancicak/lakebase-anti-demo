@@ -663,7 +663,7 @@ def remove_lanes(
                                       echo=echo, sleep=sleep, clock=clock)]
 
 
-def _clusters_from_first_seal(manifest: DemoManifest) -> dict[str, str] | None:
+def sealed_prefix(manifest: DemoManifest) -> str | None:
     """Recover a legacy prefix from independent sealed names, never state or today's shell."""
 
     gcp, stable_id = manifest.gcp, manifest.installation_id
@@ -679,7 +679,18 @@ def _clusters_from_first_seal(manifest: DemoManifest) -> dict[str, str] | None:
     inferred = infra_cluster_names(manifest.run_id, stable_id, name_prefix=prefix)
     if any(seal.cluster != inferred[key] for key, seal in gcp.clusters.items()):
         return None
-    return inferred
+    # Terraform uses only the first 12 characters, but the whole input must be valid
+    # (no trailing hyphen). Use the original default when it yields the same names.
+    if prefix == INFRA_NAME_PREFIX[:12]:
+        return INFRA_NAME_PREFIX
+    return prefix + "x" if prefix.endswith("-") else prefix
+
+
+def _clusters_from_first_seal(manifest: DemoManifest) -> dict[str, str] | None:
+    prefix = sealed_prefix(manifest)
+    if prefix is None:
+        return None
+    return infra_cluster_names(manifest.run_id, manifest.installation_id, name_prefix=prefix)
 
 
 def _manifest_rounds(manifest: DemoManifest, variables: Mapping[str, Any]) -> dict[str, str]:
@@ -869,13 +880,37 @@ def delete_listed_backups(
     """Consume the original `backups_of` selection, never a raw list without its run and sources.
     Each cluster's chain goes newest first, the chains side by side. Return the names gone."""
 
-    chains: dict[str, list[Mapping[str, Any]]] = {}
-    for backup in backups:
-        _backup_name(api, region, backup)
-        if (not isinstance(backups, _RunBackups) or not backups.owns(api, backup)
-                or not backup.get("clusterName")):
+    def identity(item: Mapping[str, Any]) -> dict[str, Any]:
+        name = _backup_name(api, region, item)
+        if (not isinstance(backups, _RunBackups) or not backups.owns(api, item)
+                or not item.get("clusterName") or not item.get("uid")
+                or any(not isinstance(item[key], str) or not item[key].strip()
+                       for key in ("uid", "clusterUid", "etag") if key in item)):
             raise GcpSetupError("AlloyDB backup is not a verified backups_of selection")
-        chains.setdefault(_short(backup["clusterName"]), []).append(backup)
+        return {"name": name, "uid": item["uid"], "labels": dict(item.get("labels", {})),
+                "clusterName": _live_path(api, item["clusterName"]),
+                "clusterUid": item.get("clusterUid"), "createTime": item.get("createTime"),
+                "type": item.get("type")}
+
+    def read_owned(listed: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        name = listed["name"]
+        try:
+            live = api.get_backup(region, name)
+            if live is None:
+                return None
+            if identity(live) != listed:
+                raise GcpSetupError(f"AlloyDB backup {name} changed identity; not deleting")
+        except GcpError as error:
+            # An unreadable identity must stop cleanup, not become a refused-delete warning.
+            raise GcpSetupError(f"Cannot verify AlloyDB backup {name}: {error}") from error
+        echo(f"DELETE AlloyDB backup {name}")
+        return live
+
+    # Pin the selection before any chain starts. Only the etag may be refreshed on a retry.
+    chains: dict[str, list[Mapping[str, Any]]] = {}
+    for item in backups:
+        listed = identity(item)
+        chains.setdefault(_short(listed["clusterName"]), []).append(listed)
     gone: list[str] = []
     while any(chains.values()):
         started: list[tuple[str, dict[str, Any] | None]] = []
@@ -883,22 +918,11 @@ def delete_listed_backups(
             if not chains[cluster]:
                 continue
             listed = chains[cluster].pop(0)
-            backup = _short(listed["name"])
-            # A previous incremental delete can take minutes. Never trust the old list alone
-            # to delete a replacement, even if its short ID happens to be identical.
-            live = api.get_backup(region, backup)
-            if live is None:
-                gone.append(backup)
-                continue
-            if (_backup_name(api, region, live) != backup
-                    or live.get("labels", {}) != listed.get("labels", {}) or any(
-                    live.get(key) != listed.get(key)
-                    for key in ("uid", "clusterName", "clusterUid", "createTime"))):
-                raise GcpSetupError(f"AlloyDB backup {backup} changed identity; not deleting")
-            echo(f"DELETE AlloyDB backup {backup}")
+            backup = listed["name"]
             try:
-                started.append((backup, api.delete_backup(region, backup,
-                                                          bound_seconds=bound_seconds)))
+                operation = api.delete_backup(region, backup, bound_seconds=bound_seconds,
+                                              verify=lambda item=listed: read_owned(item))
+                started.append((backup, operation))
             except GcpError as error:
                 echo(f"WARN  AlloyDB {error}")  # "backup <name> was not deleted: <Google's words>"
         for backup, operation in started:
@@ -1592,9 +1616,9 @@ def _only_retryable(log: str) -> bool:
 
 #: The installer's default for older generations without a prefix on record.
 INFRA_NAME_PREFIX = gcp_lifecycle.INFRA_NAME_PREFIX
-#: `infra/gcp/variables.tf`'s default `nat_address_count`, which `terraform_vars` never writes.
+#: `infra/gcp/variables.tf`'s default `nat_address_count` for legacy installations.
 #: Cloud NAT's addresses are ``<installation>-nat``, then ``-nat-2`` up to the count.
-INFRA_NAT_ADDRESS_COUNT = 4
+INFRA_NAT_ADDRESS_COUNT = gcp_lifecycle.INFRA_NAT_ADDRESS_COUNT
 #: Every round `infra/gcp/locals.tf` names a cluster for (`all_round_keys`). A first apply that
 #: stopped makes r2's and r3's at most; a backup of a cluster that never stood matches nothing.
 INFRA_ROUND_KEYS = ("r2", "r3", "r4", "r5", "r6")
@@ -1788,6 +1812,7 @@ class _StateGuard:
         self, *, run_id: str, project: str, region: str, clusters: frozenset[str],
         variables: Mapping[str, Any], manifest: DemoManifest | None = None,
         record: ProvisionRecord | None = None, project_number: Callable[[], str] | None = None,
+        generation: Generation | Path | None = None,
     ) -> None:
         self.run_id, self.project, self.region = run_id, project, region
         self.variables = variables
@@ -1877,8 +1902,7 @@ class _StateGuard:
         self.net = f"{self.home}/global/networks/{self.network}"
         self.sub = f"{self.regional}/subnetworks/{self.subnet}"
         self.psa = f"{base}-psa"
-        self.addresses = [f"{base}-nat", *(f"{base}-nat-{i}"
-                                           for i in range(2, _nat_address_count(variables) + 1))]
+        self.addresses = nat_names(base, verified_nat_count(generation, base, variables))
         identity = _slug(stable, "identity")
         accounts = {
             "runner": gcp.runner_service_account if gcp else
@@ -2256,6 +2280,7 @@ def check_cluster_state(
     record = read_provision_record(files) if _generation_file(files.provision_record) else None
     guard = _StateGuard(run_id=run_id, project=project, region=region, clusters=clusters,
                         manifest=manifest, record=record, project_number=project_number,
+                        generation=path,
                         variables=generation_variables(files) if variables is None else variables)
     guard.check(path)
 
@@ -2285,7 +2310,7 @@ def _generation_guard(
         raise GcpSetupError("Terraform destroy requires a GCP manifest or provision record")
     guard = _StateGuard(run_id=run_id, project=project, region=region, clusters=clusters,
                         manifest=manifest, record=record, variables=variables,
-                        project_number=project_number)
+                        project_number=project_number, generation=generation)
     guard.has_state = _generation_file(generation.state)
     return guard
 
@@ -2379,13 +2404,49 @@ def _stable_id_and_prefix(record: ProvisionRecord, variables: Mapping[str, Any])
 
 
 def _nat_address_count(variables: Mapping[str, Any]) -> int:
-    """How many NAT addresses the apply was given: the variables' `nat_address_count`, written
-    only by hand, else the default."""
+    """The recorded count, or the legacy default."""
 
     count = variables.get("nat_address_count", INFRA_NAT_ADDRESS_COUNT)
     if not isinstance(count, int) or not INFRA_NAT_ADDRESS_COUNT <= count <= 300:
         raise GcpSetupError("Invalid Terraform nat_address_count")
     return count
+
+
+def nat_names(base: str, count: int) -> list[str]:
+    return [f"{base}-nat", *(f"{base}-nat-{n}" for n in range(2, count + 1))]
+
+
+def verified_nat_count(
+    generation: Generation | Path | None, base: str, variables: Mapping[str, Any],
+) -> int:
+    """v1.4.0 could inherit a count without saving it. The output supplies a count,
+    never arbitrary names: every address and the router must match the sealed prefix.
+    A destroyed state may retain the original output only in its backup.
+    """
+
+    if generation is not None and "nat_address_count" not in variables:
+        # The independent census diagnoses each file separately. A malformed backup
+        # must not prevent it from reading names from the intact primary and vice versa.
+        separate = isinstance(generation, Path)
+        paths = (generation,) if separate else (generation.state, state_backup(generation))
+        for path in paths:
+            if not _generation_file(path):
+                continue
+            try:
+                nat = _read_state(path).get("outputs", {}).get("nat", {}).get("value")
+            except (OSError, ValueError, AttributeError, RecursionError) as error:
+                if separate and isinstance(error, (OSError, ValueError)):
+                    raise
+                raise GcpSetupError(f"Cannot read {path.name} to verify NAT sizing") from error
+            if nat is None:
+                continue
+            names = nat.get("address_names") if isinstance(nat, dict) else None
+            if (not isinstance(names, list) or nat.get("router") != f"{base}-router"
+                    or not INFRA_NAT_ADDRESS_COUNT <= len(names) <= 300
+                    or names != nat_names(base, len(names))):
+                raise GcpSetupError(f"Cannot verify the original NAT addresses in {path.name}")
+            return len(names)
+    return _nat_address_count(variables)
 
 
 def env_file(environ: Mapping[str, str] | None = None) -> Path:
@@ -2659,10 +2720,13 @@ class _WorkspaceTargets:
     def scope(self, name: str) -> list[Any]:
         from .gcp_deploy import MANIFEST_SECRET
 
-        # list_secrets can be lazy. An unconsumed iterator proves neither absence nor
-        # that a recursive scope deletion would remove just this installation's manifest.
+        # v1.4.0 also stored the database login here. An upgrade removes the App
+        # binding, not the key. Recognize only that exact pair, never read either
+        # value, and still reject the legacy key on its own or any unrelated key.
         items = list(self.workspace.secrets.list_secrets(name))
-        if any(_value(item, "key") != MANIFEST_SECRET for item in items):
+        keys = [_value(item, "key") for item in items]
+        if keys and keys != [MANIFEST_SECRET] and not (
+                len(keys) == 2 and MANIFEST_SECRET in keys and "alloydb-admin-password" in keys):
             raise GcpSetupError(f"Unexpected contents in secret scope {name}")
         return items
 

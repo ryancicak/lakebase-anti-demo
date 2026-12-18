@@ -278,6 +278,11 @@ class Shell:
             return subprocess.CompletedProcess(arguments, 0, "", "")
         if command == "plan":
             return subprocess.CompletedProcess(arguments, self.plan, "", "")
+        if command == "show":
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({
+                "complete": True, "applyable": True, "errored": False,
+                "resource_changes": [{"change": {"actions": ["create"]}}],
+            }), "")
         if command == "apply":
             code = self.applies.pop(0)
             return subprocess.CompletedProcess(
@@ -304,7 +309,10 @@ def test_the_password_reaches_terraform_as_a_write_only_variable_and_nothing_els
     Terraform(_generation(tmp_path), inputs(), run=shell, sleep=lambda _: None,
               echo=echoed.append).apply()
     commands = [arguments[1] for arguments, _ in shell.calls]
-    assert commands == ["init", "plan", "apply"]
+    assert commands == ["init", "plan", "show", "apply"]
+    (_, _), (plan, _), (show, _), (apply, _) = shell.calls
+    assert f"-out={show[-1]}" in plan and apply[-1] == show[-1]
+    assert not Path(show[-1]).parent.exists()
     init, _ = shell.calls[0]
     assert f"-backend-config=path={tmp_path / '.anti-demo-gcp' / 'terraform.tfstate'}" in init
     for arguments, env in shell.calls:
@@ -314,6 +322,31 @@ def test_the_password_reaches_terraform_as_a_write_only_variable_and_nothing_els
     tfvars = (tmp_path / ".anti-demo-gcp" / "terraform.tfvars.json").read_text(encoding="utf-8")
     assert "alloydb_password" not in tfvars
     assert echoed == ["APPLY infra/gcp (attempt 1 of 3)"]
+
+
+@pytest.mark.parametrize("actions", [
+    ["delete"], ["delete", "create"], ["create", "delete"], ["forget"], [], ["unexpected"],
+])
+def test_setup_does_not_apply_destructive_terraform_plans(tmp_path, actions):
+    shell = Shell(plan=2, applies=[])
+
+    def run(args, **kwargs):
+        result = shell(args, **kwargs)
+        if args[1] == "show":
+            payload = json.loads(result.stdout)
+            payload["resource_changes"].append({"change": {"actions": actions}})
+            result.stdout = json.dumps(payload)
+        return result
+
+    with pytest.raises(GcpSetupError, match="deletion, replacement"):
+        Terraform(_generation(tmp_path), inputs(), run=run).apply()
+    assert [args[1] for args, _ in shell.calls] == ["init", "plan", "show"]
+
+
+@pytest.mark.parametrize("document", ["", "null", "{}", '{"resource_changes":[null]}'])
+def test_unreadable_plans_are_not_approved(document):
+    with pytest.raises(GcpSetupError, match="Cannot verify"):
+        Terraform._require_safe_plan(subprocess.CompletedProcess([], 0, document, ""))
 
 
 def test_a_plan_with_nothing_to_change_applies_nothing(tmp_path) -> None:
@@ -330,6 +363,7 @@ def test_a_queued_refusal_is_applied_again_within_the_bound(tmp_path) -> None:
     Terraform(_generation(tmp_path), inputs(), run=shell, sleep=slept.append,
               echo=lambda _: None).apply()
     assert [arguments[1] for arguments, _ in shell.calls].count("apply") == 2 and slept == [60.0]
+    assert [arguments[1] for arguments, _ in shell.calls].count("show") == 2
     exhausted = Shell(plan=2, applies=[1] * TERRAFORM_ATTEMPTS)
     with pytest.raises(GcpSetupError, match="terraform apply failed"):
         Terraform(_generation(tmp_path), inputs(), run=exhausted, sleep=lambda _: None,

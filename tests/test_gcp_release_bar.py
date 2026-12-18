@@ -479,15 +479,17 @@ def test_the_recorder_follows_the_operation_and_keeps_googles_error() -> None:
     assert recorder.ended.is_set() and recorder.error == "9: the cluster is busy"
 
 
-def test_the_status_at_a_moment_is_the_last_sample_no_later_than_its_tolerance() -> None:
+def test_overlap_requires_a_fresh_sample_after_the_bell() -> None:
     recorder = gcp_backup.Recorder(None, "us-west1", "r2-src", "op")
     recorder.samples = [(NOW, "READY", "InProgress"),
                         (NOW + timedelta(seconds=4), "READY", "InProgress"),
                         (NOW + timedelta(seconds=9), "READY", "Succeeded")]
 
     assert recorder.operation_at(NOW) == "InProgress"
+    assert recorder.operation_at(NOW + timedelta(seconds=3)) == "InProgress"
+    assert recorder.operation_at(NOW + timedelta(seconds=5)) == "Succeeded"
     assert recorder.operation_at(NOW - timedelta(seconds=10)) is None
-    assert recorder.operation_at(NOW + timedelta(seconds=30)) == "Succeeded"
+    assert recorder.operation_at(NOW + timedelta(seconds=30)) is None
     assert recorder.operation_at(None) is None
 
 
@@ -578,6 +580,12 @@ def _bout(passed: bool = True, **fields: Any) -> dict[str, Any]:
                                  bell_at=NOW + timedelta(seconds=3), isolation_failures=[]),
                  _recorder((NOW, "InProgress"), (NOW + timedelta(seconds=4), "InProgress")),
                  _bout(), ([], []), id="passed"),
+    pytest.param(SimpleNamespace(refusal=None, arm_sent_at=NOW,
+                                 bell_at=NOW + timedelta(seconds=2), isolation_failures=[]),
+                 _recorder((NOW, "InProgress"), (NOW + timedelta(seconds=8), "Succeeded")),
+                 _bout(), ([], ["no fresh backup observation after the bell; "
+                                "overlap is unverified"]),
+                 id="sampling-gap"),
 ])
 def test_a_bout_inside_a_backup_is_judged_as_azure_judges_its_own(
     harness: Any, recorder: Any, row: Any, expected: Any

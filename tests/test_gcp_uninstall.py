@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from databricks.sdk.errors import BadRequest, NotFound, PermissionDenied
 from databricks.sdk.service.jobs import JobPermissions
-from test_gcp_api import PROJECT, REGION, client, error, ok, operation
+from test_gcp_api import PROJECT, REGION, client, error, ok, operation, patient, throttled
 from test_gcp_lifecycle import sealed_round4
 from test_gcp_manifest import cluster
 from test_gcp_manifest import manifest as gcp_section
@@ -40,7 +40,7 @@ from server.gcp_lifecycle import (
     new_provision_record,
     terraform_vars,
 )
-from server.gcp_spark import PARK_POLL_SECONDS
+from server.gcp_spark import PARK_POLL_SECONDS, SparkBatchJob, SparkLaneError
 from server.gcp_uninstall import (
     BACKUP_TYPE,
     BUCKET_PREFIXES,
@@ -159,6 +159,7 @@ def backup(name: str, of: str, created: str, *, run: str | None = None,
 
     labels = {"labels": {"anti-demo-run-id": run, "managed-by": "terraform"}} if run else {}
     return {"name": f"{HOME}/backups/{name}", "clusterName": f"{HOME}/clusters/{of}",
+            "uid": f"uid-{name}", "clusterUid": f"uid-{of}",
             "createTime": created, "type": kind, "state": "READY", **labels}
 
 
@@ -686,12 +687,128 @@ def test_a_backup_delete_out_of_time_and_unreadable_after_is_never_called_gone()
 def test_a_backup_delete_alloydb_refuses_to_queue_is_sent_again() -> None:
     item = backup("automated-bkp-1", "r2-src", "2026-11-11T06:00:00Z", run=RUN)
     api, transport, _ = client([
-        ("GET", "/backups?", ok({"backups": [item]})), _backup_read(item),
-        ("DELETE", "/backups/automated-bkp-1", error(409, "ABORTED", "unable to queue")),
+        ("GET", "/backups?", ok({"backups": [item]})),
+        _backup_read({**item, "etag": "a/b+c="}),
+        ("DELETE", "/backups/automated-bkp-1?etag=a%2Fb%2Bc%3D",
+         error(409, "ABORTED", "unable to queue")),
+        _backup_read({**item, "etag": "new"}),
         *_deleted("automated-bkp-1"),
     ])
     assert delete_backups(api, gcp_manifest(), echo=lambda _l: None) == ["automated-bkp-1"]
-    assert [method for method, _, _ in transport.calls].count("DELETE") == 2
+    assert [method for method, _, _ in transport.calls] == [
+        "GET", "GET", "DELETE", "GET", "DELETE", "GET"]
+    assert transport.calls[4][1].endswith("/automated-bkp-1?etag=new") and not transport.script
+
+
+@pytest.mark.parametrize("refused", [
+    error(409, "ABORTED", "unable to queue"), OSError("lost acknowledgement"),
+    error(503, "UNAVAILABLE", "gateway"), Response(401, None, {}), throttled(),
+])
+def test_no_retry_deletes_a_replacement_even_with_the_same_run_and_source(refused):
+    item = backup("b-mine", "r2-src", "2026-11-11T06:00:00Z", run=RUN)
+    api, transport, _ = client([
+        ("GET", "/backups?", ok({"backups": [item]})), _backup_read(item),
+        ("DELETE", item["name"], refused), _backup_read({**item, "uid": "replacement"}),
+    ])
+    with pytest.raises(GcpSetupError, match="identity"):
+        delete_backups(api, gcp_manifest())
+    assert [method for method, *_ in transport.calls] == ["GET", "GET", "DELETE", "GET"]
+    assert not transport.script
+
+
+@pytest.mark.parametrize("change", [
+    {"labels": {"anti-demo-run-id": "other-run"}}, {"labels": {"owner": "another-owner"}},
+    {"clusterName": f"{HOME}/clusters/r3-src"}, {"clusterUid": "another-cluster"},
+    {"clusterName": f"projects/999/locations/{REGION}/clusters/r2-src"},
+    {"createTime": "2026-11-12T06:00:00Z"}, {"etag": []},
+])
+def test_the_retry_after_a_long_throttle_rechecks_the_entire_backup_identity(change):
+    item = backup("b-mine", "r2-src", "2026-11-11T06:00:00Z", kind="CONTINUOUS")
+    numbered = {**item, "name": item["name"].replace(PROJECT, "123"),
+                "clusterName": item["clusterName"].replace(PROJECT, "123")}
+    api, transport, slept, _ = patient([
+        ("GET", "/backups?", ok({"backups": [numbered]})),
+        ("GET", f"cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}",
+         ok({"projectNumber": "123"})),
+        *[_backup_read(item), ("DELETE", item["name"], throttled())] * 5,
+        _backup_read({**item, **change}),
+    ], (30.0,))
+    with pytest.raises(GcpSetupError):
+        delete_backups(api, gcp_manifest())
+    assert slept[-1] == 30.0 and not transport.script
+    assert [m for m, *_ in transport.calls] == ["GET", "GET", *(["GET", "DELETE"] * 5), "GET"]
+
+
+@pytest.mark.parametrize("uid", [None, " ", 1])
+def test_a_backup_without_a_verified_uid_cannot_be_deleted(uid):
+    item = backup("b-mine", "r2-src", "2026-11-11T06:00:00Z", run=RUN)
+    item["uid"] = uid
+    api, transport, _ = client([("GET", "/backups?", ok({"backups": [item]})),
+                                _backup_read(item)])
+    with pytest.raises(GcpSetupError):
+        delete_backups(api, gcp_manifest())
+    assert all(method == "GET" for method, *_ in transport.calls)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_a_lost_delete_ack_needs_a_direct_404_to_count_as_gone(status):
+    item = backup("b-mine", "r2-src", "2026-11-11T06:00:00Z", run=RUN)
+    api, transport, _ = client([
+        ("GET", "/backups?", ok({"backups": [item]})), _backup_read(item),
+        ("DELETE", item["name"], OSError("lost acknowledgement")),
+        ("GET", item["name"], Response(status, None, {})),
+    ])
+    if status == 404:
+        assert delete_backups(api, gcp_manifest()) == ["b-mine"]
+    else:
+        with pytest.raises(GcpSetupError, match="Cannot verify"):
+            delete_backups(api, gcp_manifest())
+    assert [method for method, *_ in transport.calls] == ["GET", "GET", "DELETE", "GET"]
+
+
+def _batch_pages(rows):
+    for start in range(0, len(rows), 100):
+        page = {"batches": rows[start:start + 100]}
+        if start + 100 < len(rows):
+            page["nextPageToken"] = f"at-{start + 100}"
+        yield ("GET", f"pageToken=at-{start}" if start else "/batches?", ok(page))
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_park_sees_active_and_unverified_batches_beyond_two_thousand_records(uncertain):
+    ended = [batch(f"adr4-job-{i}", "SUCCEEDED") for i in range(2000)]
+    running = batch("adr4-last", "RUNNING")
+    extra = [batch("adr4-unknown", "NEW_STATE")] if uncertain else []
+    api, transport, _ = client([
+        *_batch_pages([*ended, running, *extra]),
+        ("GET", "/batches/adr4-last", ok(running)),
+        ("POST", "/operations/run-adr4-last:cancel", ok({})),
+        *([] if uncertain else _batch_pages([*ended, batch("adr4-last", "CANCELLED")])),
+    ])
+    job = SparkBatchJob(api, REGION, run_id=RUN, round_key="r4", sleep=lambda _: None)
+    if uncertain:
+        with pytest.raises(SparkLaneError, match="adr4-unknown"):
+            job.park()
+    else:
+        assert job.park() == ["adr4-last"]
+    assert not transport.script
+
+
+def test_uninstall_checks_all_batch_records_but_resolves_the_project_number_only_once():
+    names = [f"adr4-job-{i}" for i in range(2001)]
+    rows = [batch(name, "SUCCEEDED") for name in names]
+    for row in rows:
+        row["name"] = row["name"].replace(PROJECT, "123456789012")
+    api, transport, _ = client([
+        *_batch_pages(rows),
+        ("GET", f"cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}",
+         ok({"projectNumber": "123456789012"})),
+        *(call for name, row in zip(names, rows, strict=True) for call in (
+            ("GET", f"/batches/{name}", ok(row)), ("DELETE", f"/batches/{name}", ok({})))),
+    ])
+    assert remove_lanes(api, gcp_manifest(), echo=lambda _: None) == [
+        f"Spark batch {name}" for name in names]
+    assert not transport.script
 
 
 def test_ended_batches_are_deleted_and_one_in_flight_cancelled_seen_to_end_then_deleted() -> None:
@@ -2124,12 +2241,12 @@ def test_the_scope_and_the_backups_also_take_what_terraforms_state_names(tmp_pat
                          ids=["the default", "set by hand"])
 def test_the_scope_asks_for_every_nat_address_the_apply_was_given(tmp_path, written, count) -> None:
     # A first apply that stopped before writing its state leaves Cloud NAT's addresses only where
-    # Cloud Asset's lagging index and these names can find them. The installer never writes
-    # nat_address_count, so the variables name another count only if edited by hand.
+    # Cloud Asset's lagging index and these names can find them. The installer freezes
+    # the count in the variables, including an explicit non-default count.
     generation = _stopped(tmp_path)
     if written is not None:
         variables = json.loads(generation.tfvars.read_text(encoding="utf-8"))
-        assert "nat_address_count" not in variables
+        assert variables["nat_address_count"] == 4
         generation.tfvars.write_text(json.dumps({**variables, "nat_address_count": written}),
                                      encoding="utf-8")
     record = ProvisionRecord.read(generation.provision_record)

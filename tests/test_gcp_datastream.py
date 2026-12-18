@@ -389,6 +389,46 @@ def test_park_waits_for_a_start_before_pausing_and_bounds_the_wait() -> None:
     assert not transport.script
 
 
+def test_an_unconfirmed_resume_stays_owed_across_park_attempts() -> None:
+    ticks = [0.0]
+    paused = ("GET", "/streams/r6-stream", ok({"state": "PAUSED"}))
+    api, transport, _ = client([
+        ("PATCH", "/streams/r6-stream", OSError("lost response")),
+    ] * 5 + [
+        paused, paused, paused,  # first park reaches the bound
+        paused,  # the next park still can't trust the pre-bell state
+        ("GET", "/streams/r6-stream", ok({"state": "STARTING"})),
+        ("GET", "/streams/r6-stream", ok({"state": "RUNNING"})),
+        ("PATCH", "/streams/r6-stream", ok(operation("pause", done=True))),
+        paused, paused,
+    ])
+    control = StreamControl(api, REGION, "r6-stream", clock=lambda: ticks[0],
+                            sleep=lambda _s: ticks.__setitem__(0, ticks[0] + 300))
+    with pytest.raises(GcpError, match="no answer"):
+        control.resume()
+    with pytest.raises(DatastreamLaneError, match="PAUSED"):
+        control.pause()
+    assert control.pause() == "PAUSED"
+    assert control.pause() == "PAUSED"  # the next Prepare needs just one read
+    assert not transport.script
+
+
+@pytest.mark.parametrize("transition", ["RUNNING", "PAUSED"])
+def test_an_unknown_operation_outcome_never_proves_pause(monkeypatch, transition) -> None:
+    initial = "RUNNING" if transition == "PAUSED" else "PAUSED"
+    api, _, _ = client([
+        ("GET", "/streams/r6-stream", ok({"state": initial})),
+        ("PATCH", "/streams/r6-stream", ok(operation("move"))),
+        ("GET", "/streams/r6-stream", ok({"state": "PAUSED"})),
+    ])
+    monkeypatch.setattr(api, "wait_operation", lambda *a, **kw: ("Timeout", {}))
+    control = StreamControl(api, REGION, "r6-stream")
+    if transition == "RUNNING":
+        control.resume()
+    with pytest.raises(DatastreamLaneError, match="Timeout"):
+        control.pause()
+
+
 def test_the_streams_first_file_is_an_avro_under_its_own_prefix_since_the_start() -> None:
     since = datetime(2026, 11, 10, 3, 0, tzinfo=UTC)
     older = {"name": "r6/datastream/round6/a.avro", "timeCreated": "2026-11-10T02:59:00Z"}
@@ -650,6 +690,51 @@ def test_prepare_parks_the_batches_and_pauses_the_stream_and_starts_nothing() ->
     assert world.stream_events == ["pause"] and job.parks == 1 and not job.runs
 
 
+async def test_an_early_towel_waits_out_the_bells_pending_resume(monkeypatch) -> None:
+    lane, world, job = gcp_lane()
+    inspecting, activated = threading.Event(), threading.Event()
+    cancel = job.park
+    reads = []
+
+    def park(notify):
+        # The stream still looked PAUSED at the first check. The resume lands while
+        # Spark cancellation is in flight, before the two workers join.
+        assert inspecting.wait(timeout=2)
+        world.stream_state = "RUNNING"
+        activated.set()
+        return cancel(notify)
+
+    def read(region, stream):
+        # Even the first GET after the operation completes can be stale.
+        reads.append(world.stream_state if reads else "PAUSED")
+        inspecting.set()
+        return {"state": reads[-1]}
+
+    def move(region, stream, state):
+        world.stream_events.append(state)
+        if state == "PAUSED":
+            assert world.stream_state == "RUNNING"
+            world.stream_state = state
+        return operation(state)
+
+    def wait(service, op, *, bound_seconds):
+        assert job.runs, "the bell must not wait for Datastream before submitting Spark"
+        if op == operation("RUNNING"):
+            inspecting.set()
+            assert activated.wait(timeout=2)
+        return "Succeeded", {}
+
+    api = SimpleNamespace(get_stream=read, set_stream_state=move, wait_operation=wait)
+    lane._stream = StreamControl(api, REGION, "r6-stream", sleep=lambda _s: None)
+    monkeypatch.setattr(job, "park", park)
+    await lane.start()
+    assert job.runs and not inspecting.is_set()
+    await lane.park(quiet)
+    assert job.runs[0]["cancelled"] and world.stream_state == "PAUSED"
+    assert world.stream_events == ["RUNNING", "PAUSED"]
+    assert reads == ["PAUSED", "RUNNING", "PAUSED"]
+
+
 @pytest.mark.parametrize("verb", ["confirm_parked", "park"])
 def test_a_batch_park_failure_does_not_skip_the_pause(monkeypatch, verb) -> None:
     lane, world, job = gcp_lane()
@@ -685,11 +770,12 @@ def test_park_reports_a_pause_failure_even_if_cancel_also_fails(monkeypatch, can
         assert job.parks == 1
 
 
-def test_a_stream_that_never_started_refuses_to_arm_by_name() -> None:
+@pytest.mark.parametrize("verb", ["confirm_parked", "park"])
+def test_a_stream_that_never_started_cannot_confirm_pause(verb) -> None:
     lane, world, _ = gcp_lane()
     world.stream_state = "NOT_STARTED"
     with pytest.raises(Round6RaceError, match="never started"):
-        asyncio.run(lane.confirm_parked(quiet))
+        asyncio.run(getattr(lane, verb)(quiet))
 
 
 def test_a_bout_resumes_the_stream_submits_one_merge_batch_and_verifies() -> None:

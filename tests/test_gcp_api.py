@@ -633,13 +633,30 @@ def test_every_page_of_the_regions_backups_is_read() -> None:
         refused.list_backups(REGION)
 
 
+@pytest.mark.parametrize("refusal", [Response(401, None, {}), throttled()])
+def test_a_caller_verified_non_idempotent_delete_is_never_replayed_by_name(refusal):
+    api, transport, slept, _ = patient([("DELETE", "/backups/one", refusal)], (30.0,))
+    url = f"{ALLOYDB}/{api.backup_path(REGION, 'one')}"
+    assert api.request("DELETE", url, idempotent=False) == refusal
+    assert len(transport.calls) == 1 and not slept
+
+
+def _verified_backup() -> dict[str, str]:
+    """Stand in for the uninstaller's live ownership check in the transport-only tests."""
+
+    return {"uid": "original"}
+
+
 def test_a_backup_delete_answers_its_operation_or_none_when_already_gone() -> None:
     api, transport, _ = client([
         ("DELETE", "/backups/automated-bkp-1", ok(operation("op-b"))),
         ("DELETE", "/backups/automated-bkp-2", Response(404, None, {})),
     ])
-    assert api.delete_backup(REGION, "automated-bkp-1")["name"].endswith("op-b")
-    assert api.delete_backup(REGION, "automated-bkp-2") is None
+    with pytest.raises(ValueError, match="ownership"):
+        api.delete_backup(REGION, "automated-bkp-1", verify=None)  # type: ignore[arg-type]
+    started = api.delete_backup(REGION, "automated-bkp-1", verify=_verified_backup)
+    assert started["name"].endswith("op-b")
+    assert api.delete_backup(REGION, "automated-bkp-2", verify=_verified_backup) is None
     assert transport.calls[0][:2] == (
         "DELETE", f"{ALLOYDB}/projects/{PROJECT}/locations/{REGION}/backups/automated-bkp-1")
 
@@ -657,10 +674,10 @@ def test_a_queued_backup_delete_is_sent_again_and_other_refusals_are_immediate()
     ])
     api = GcpClient(PROJECT, token_source=lambda: AccessToken("tok"), transport=transport,
                     sleep=slept.append)
-    assert api.delete_backup(REGION, "b1")["name"].endswith("op-b1")
+    assert api.delete_backup(REGION, "b1", verify=_verified_backup)["name"].endswith("op-b1")
     assert slept == [OPERATION_QUEUE_RETRY_SECONDS]
     with pytest.raises(GcpError, match="backup b2 was not deleted: FAILED_PRECONDITION") as kept:
-        api.delete_backup(REGION, "b2")
+        api.delete_backup(REGION, "b2", verify=_verified_backup)
     assert slept == [OPERATION_QUEUE_RETRY_SECONDS]  # never sent again
     assert PROJECT not in str(kept.value) and kept.value.code == "FAILED_PRECONDITION"
     clock = [0.0]
@@ -668,7 +685,7 @@ def test_a_queued_backup_delete_is_sent_again_and_other_refusals_are_immediate()
                          clock=clock)
     stuck._sleep = lambda seconds: clock.__setitem__(0, clock[0] + 300.0)
     with pytest.raises(GcpError, match="ABORTED"):
-        stuck.delete_backup(REGION, "b3", bound_seconds=600.0)
+        stuck.delete_backup(REGION, "b3", verify=_verified_backup, bound_seconds=600.0)
 
 
 def test_metadata_is_merged_under_the_vms_fingerprint() -> None:
@@ -815,6 +832,23 @@ def test_a_google_error_inside_http_200_is_not_an_empty_listing():
     assert failed.value.code == "PERMISSION_DENIED" and PROJECT not in str(failed.value)
 
 
+@pytest.mark.parametrize(("last", "reason"), [
+    ({"nextPageToken": "more"}, "repeated nextPageToken"),
+    ({"nextPageToken": "another"}, "page limit"),
+    ({"batches": [None]}, "invalid batches entry"),
+    ({"batches": [{"state": "SUCCEEDED"}]}, "unnamed batches entry"),
+])
+def test_batch_history_must_end_cleanly_even_after_a_page_of_ended_records(last, reason):
+    api, transport, _ = client([
+        ("GET", "/batches?", ok({"batches": [{"name": "done", "state": "SUCCEEDED"}],
+                                 "nextPageToken": "more"})),
+        ("GET", "pageToken=more", ok(last)),
+    ])
+    with pytest.raises(GcpError, match=reason) as failed:
+        api.list_batches(REGION, pages=2)
+    assert failed.value.code == "INCOMPLETE_LIST" and not transport.script
+
+
 def test_real_empty_and_metadata_only_pages_are_not_failures():
     api, transport, _ = client([
         ("GET", "/clusters", ok({})),
@@ -882,6 +916,25 @@ def test_a_refusal_naming_the_project_has_it_cut_out() -> None:
 def test_an_empty_project_is_refused_at_construction() -> None:
     with pytest.raises(ValueError, match="project is empty"):
         GcpClient("  ", token_source=lambda: AccessToken("tok"))
+
+
+@pytest.mark.parametrize("bad", [
+    error(403, "PERMISSION_DENIED", "denied"), ok({}), ok({"projectNumber": "not-a-number"}),
+    ok({"projectNumber": "123", "projectId": "another-project"}),
+    ok({"projectNumber": "123", "error": {}}),
+])
+def test_only_a_verified_project_number_is_cached_and_only_on_that_client(bad):
+    path = f"cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}"
+    api, transport, _ = client([
+        ("GET", path, bad),
+        ("GET", path, ok({"projectId": PROJECT, "projectNumber": "123"})),
+    ])
+    with pytest.raises(GcpError):
+        api.project_number()
+    assert api.project_number() == api.project_number() == "123"
+    assert len(transport.calls) == 2
+    other, _, _ = client([("GET", path, ok({"projectNumber": "456"}))])
+    assert other.project_number() == "456"
 
 
 # Names, labels and bindings: what the inventory, the lease and ALL GONE call -------------------

@@ -177,6 +177,8 @@ class AccessToken:
 
 
 TokenSource = Callable[[], AccessToken]
+#: Read and verify the current resource; None only on a direct 404. Raise on uncertainty.
+VerifiedRead = Callable[[], Mapping[str, Any] | None]
 
 
 @dataclass(frozen=True)
@@ -285,6 +287,7 @@ class GcpClient:
         if not project.strip():
             raise ValueError("project is empty")
         self._project = project
+        self._project_number: str | None = None
         self._token_source = token_source
         self._transport = transport
         self._sleep = sleep
@@ -320,7 +323,7 @@ class GcpClient:
 
     def request(
         self, method: str, url: str, body: Any = None, *, idempotent: bool = True,
-        timeout: float | None = None,
+        timeout: float | None = None, verify_delete: VerifiedRead | None = None,
     ) -> Response:
         """One Google API call, retried on throttling, a front end that answered nothing, and a
         gateway.
@@ -341,14 +344,25 @@ class GcpClient:
         A throttle that outlasts those retries is answered as it stands (the 429), unless the
         client has `throttle_waits`: then each pause is waited out in turn, reported, and the
         call's retries made again, and only a throttle that outlasts every pause is answered.
+
+        `verify_delete` rechecks ownership on every send, including transport and token retries.
+        A direct 404 ends the delete without sending it; otherwise use the fresh resource's etag.
+        A non-idempotent DELETE without this check leaves *all* retries to the caller: even a
+        401 or 429 can outlive the resource it verified.
         """
 
         data = json.dumps(body).encode() if body is not None else None
         if timeout is None:
             timeout = READ_TIMEOUT_SECONDS if method == "GET" else WRITE_TIMEOUT_SECONDS
+        if method == "DELETE" and not idempotent and verify_delete is None:
+            last = self._attempts(method, url, data, idempotent=False, timeout=timeout, attempts=1)
+            if last.status == 401:
+                self._token = None
+            return last
         pauses = iter(self._throttle_waits)
         while True:
-            last = self._attempts(method, url, data, idempotent=idempotent, timeout=timeout)
+            last = self._attempts(method, url, data, idempotent=idempotent, timeout=timeout,
+                                  verify_delete=verify_delete)
             if last.status != 429 or not self._throttle_pause(pauses, last, method, url):
                 return last
 
@@ -377,12 +391,19 @@ class GcpClient:
 
     def _attempts(self, method: str, url: str, data: bytes | None, *, idempotent: bool,
                   timeout: float, attempts: int = REQUEST_ATTEMPTS,
-                  before_send: Callable[[], float] | None = None) -> Response:
+                  before_send: Callable[[], float] | None = None,
+                  verify_delete: VerifiedRead | None = None) -> Response:
         """One call's own bounded retries (`request`), and its last answer."""
 
         last: Response | None = None
         reminted = False
         for attempt in range(attempts):
+            target = url
+            if verify_delete is not None:
+                live = verify_delete()
+                if live is None:
+                    return Response(404, None, {})
+                target += _query(etag=live.get("etag"))
             headers = {"Authorization": f"Bearer {self._bearer()}",
                        "Content-Type": "application/json"}
             # A slow token mint must not consume a guest-read slot or move its deadline.
@@ -393,7 +414,7 @@ class GcpClient:
             if method != "GET" and self._before_write is not None:
                 self._before_write()
             try:
-                last = self._transport(method, url, headers, data, wire_timeout)
+                last = self._transport(method, target, headers, data, wire_timeout)
             except _UNANSWERED as error:
                 if not idempotent or attempt == attempts - 1:
                     raise GcpError(f"Google gave no answer to a {method} "
@@ -469,9 +490,10 @@ class GcpClient:
                                for k in ("peering", "network", "service")):
                         raise incomplete("invalid service connection")
                     continue
-                # Spark's park must still see and cancel known siblings of a nameless
-                # batch. Both park and the inventory explicitly reject that batch.
-                if key == "batches" and "name" not in row and "state" in row:
+                # Park cancels known siblings before refusing a nameless active batch.
+                # It would skip an ended one entirely, so reject that here.
+                if (key == "batches" and "name" not in row and "state" in row
+                        and str(row["state"]) not in BATCH_ENDED_STATES):
                     continue
                 if not isinstance(row.get("name"), str) or not row["name"].strip():
                     raise incomplete(f"unnamed {key} entry")
@@ -800,20 +822,24 @@ class GcpClient:
                           "backups", f"the backups in {region}", pages=pages)
 
     def delete_backup(
-        self, region: str, backup: str, *, bound_seconds: float = OPERATION_QUEUE_BOUND_SECONDS,
+        self, region: str, backup: str, *, verify: VerifiedRead,
+        bound_seconds: float = OPERATION_QUEUE_BOUND_SECONDS,
     ) -> dict[str, Any] | None:
         """Start deleting a backup; the operation is returned for `wait_operation`, None when the
-        backup is already gone.
+        backup is already gone. `verify` must read the live backup and verify it against the
+        original selection before each attempt; the short ID alone can be reused.
 
         A refusal to queue (``ABORTED``) means nothing ran, as on an instance (FINDINGS 26), so the
         same DELETE is sent again every `OPERATION_QUEUE_RETRY_SECONDS` within `bound_seconds`, as
         `patch_instance` does. Any other refusal is a `GcpError` carrying Google's status.
         """
 
+        if not callable(verify):
+            raise ValueError("a backup delete requires a live ownership check")
         url = f"{ALLOYDB}/{self.backup_path(region, backup)}"
         started = self._clock()
         while True:
-            response = self.request("DELETE", url)
+            response = self.request("DELETE", url, verify_delete=verify)
             if response.status == 404:
                 return None
             if response.status == 200 and isinstance(response.body, dict):
@@ -1011,9 +1037,13 @@ class GcpClient:
                           f"batch {batch}")
 
     def list_batches(self, region: str, *, filter: str | None = None,
-                     pages: int = 20) -> list[dict[str, Any]]:
+                     pages: int = 1_000) -> list[dict[str, Any]]:
         """The region's batches, newest first, narrowed by Dataproc's filter grammar (for one
-        installation: ``labels.anti-demo-run-id = <run>``)."""
+        installation: ``labels.anti-demo-run-id = <run>``).
+
+        Ended records accumulate until uninstall. Allow 100,000 records at full pages without
+        filtering out unfamiliar states or treating a truncated history as evidence of a park.
+        """
 
         url = (f"{DATAPROC}/{self.location_path(region)}/batches"
                f"{_query(filter=filter, pageSize=100, orderBy='create_time desc')}")
@@ -1156,6 +1186,8 @@ class GcpClient:
             for attempt in range(REQUEST_ATTEMPTS):
                 headers = {"Authorization": f"Bearer {self._bearer()}",
                            "Content-Type": content_type, "Content-Length": str(len(data))}
+                if self._before_write is not None:
+                    self._before_write()
                 try:
                     last = self._transport("POST", url, headers, data, WRITE_TIMEOUT_SECONDS)
                 except _UNANSWERED as error:
@@ -1197,12 +1229,17 @@ class GcpClient:
                            f"bucket {bucket}'s IAM policy")
 
     def project_number(self) -> str:
-        """The project's number, which Google's service agents are named after."""
+        """Resolve the immutable number once per client, never caching a failed lookup."""
 
-        body = self._read(f"{CLOUD_RESOURCE_MANAGER}/{self.project_path}", "the project")
-        if body is None or not body.get("projectNumber"):
-            raise GcpError("the project's number could not be read")
-        return str(body["projectNumber"])
+        if self._project_number is None:
+            body = self._read(f"{CLOUD_RESOURCE_MANAGER}/{self.project_path}", "the project") or {}
+            number = str(body.get("projectNumber", ""))
+            if ({"error", "errors", "code", "status"}.intersection(body)
+                    or body.get("projectId", self.project) != self.project
+                    or not re.fullmatch("[1-9][0-9]*", number)):
+                raise GcpError("the project's number could not be read")
+            self._project_number = number
+        return self._project_number
 
     # Names, labels and bindings: the inventory, the lease and ALL GONE -------------------------
 

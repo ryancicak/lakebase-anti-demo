@@ -66,6 +66,7 @@ import re
 import secrets
 import string
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -100,6 +101,7 @@ from .targets import ConnectionMaterial
 GENERATION = PROJECT_ROOT / ".anti-demo-gcp"
 TERRAFORM_ROOT = PROJECT_ROOT / "infra" / "gcp"
 INFRA_NAME_PREFIX = "lakebase-anti-demo"
+INFRA_NAT_ADDRESS_COUNT = 4
 #: Every cluster's initial user. Rounds 2 and 3's restored copies carry its login over.
 ADMIN_LOGIN = "postgres"
 #: The rounds whose AlloyDB clusters the first apply stands and seals (infra/gcp's `rounds`
@@ -175,6 +177,7 @@ class GcpInputs:
     #: Explicitly choosing the default name is different from omitting it on resume.
     app_name_explicit: bool = False
     name_prefix: str = INFRA_NAME_PREFIX
+    nat_address_count: int = INFRA_NAT_ADDRESS_COUNT
 
 
 @dataclass(frozen=True)
@@ -304,6 +307,9 @@ def inputs_from_environment(environ: Mapping[str, str] | None = None) -> GcpInpu
     prefix = env.get("TF_VAR_name_prefix", INFRA_NAME_PREFIX)
     if not re.fullmatch(r"[a-z][a-z0-9-]{1,22}[a-z0-9]", prefix) or "--" in prefix:
         raise GcpSetupError("TF_VAR_name_prefix is not a valid infra/gcp name prefix")
+    count = env.get("TF_VAR_nat_address_count", str(INFRA_NAT_ADDRESS_COUNT))
+    if not re.fullmatch(r"[0-9]{1,3}", count) or not INFRA_NAT_ADDRESS_COUNT <= int(count) <= 300:
+        raise GcpSetupError("TF_VAR_nat_address_count must be a whole number from 4 to 300")
     # An AWS or Azure value in the env file is refused by bootstrap.sh, which names its line; one
     # the operator's shell exported is never read here, and `GcpSetup.run` drops it.
     # ANTI_DEMO_OPERATOR_IP names the operator's address outright, as on AWS (an address or its
@@ -325,6 +331,7 @@ def inputs_from_environment(environ: Mapping[str, str] | None = None) -> GcpInpu
         app_name=app_name or lifecycle.DEFAULT_APP_NAME,
         app_name_explicit=bool(app_name),
         name_prefix=prefix,
+        nat_address_count=int(count),
     )
 
 
@@ -352,6 +359,7 @@ def inputs_from_manifest(manifest: DemoManifest, generation: Generation) -> GcpI
         warehouse_id=str(getattr(manifest.round4, "warehouse_id", "") or ""),
         app_name=str(record.get("name") or lifecycle.DEFAULT_APP_NAME),
         name_prefix=variables.get("name_prefix", INFRA_NAME_PREFIX),
+        nat_address_count=variables.get("nat_address_count", INFRA_NAT_ADDRESS_COUNT),
     )
 
 
@@ -505,6 +513,7 @@ def terraform_vars(
         "run_id": record.run_id,
         "installation_id": record.installation_id,
         "name_prefix": inputs.name_prefix,
+        "nat_address_count": inputs.nat_address_count,
         "owner": inputs.owner or record.databricks_user,
         "expires_at": _epoch_seconds(record.expires_at),
         "operator_cidr": inputs.operator_cidr,
@@ -606,7 +615,12 @@ class Terraform:
 
     def _environment(self) -> dict[str, str]:
         password = self._generation.admin_password.read_text(encoding="utf-8").strip()
-        return {**os.environ, "TF_VAR_alloydb_password": password, "TF_IN_AUTOMATION": "1",
+        # These inputs belong to the generation, including when a legacy install is
+        # resumed from a different shell. Never allow ambient plan/apply flags.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TF_CLI_ARGS")
+               and k not in ("TF_VAR_name_prefix", "TF_VAR_nat_address_count")}
+        return {**env, "TF_WORKSPACE": "default", "TF_VAR_alloydb_password": password,
+                "TF_IN_AUTOMATION": "1",
                 "GOOGLE_CLOUD_PROJECT": self._inputs.project_id}
 
     def _terraform(self, *args: str, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -627,17 +641,24 @@ class Terraform:
         """
 
         self.init()
-        plan = self._terraform("plan", "-input=false", "-no-color", "-detailed-exitcode",
-                               f"-var-file={self._generation.tfvars}", timeout=1800)
-        if plan.returncode == 0:
-            self._echo("OK    infra/gcp matches its state: nothing to apply")
-            return
-        if plan.returncode != 2:
-            raise GcpSetupError(f"terraform plan failed: {_tail(plan)}")
         for attempt in range(1, TERRAFORM_ATTEMPTS + 1):
-            self._echo(f"APPLY infra/gcp (attempt {attempt} of {TERRAFORM_ATTEMPTS})")
-            result = self._terraform("apply", "-input=false", "-no-color", "-auto-approve",
-                                     f"-var-file={self._generation.tfvars}", timeout=5400)
+            # Never auto-approve a *second* plan. Partial applies require a new,
+            # independently checked plan. TemporaryDirectory is private to the user.
+            with tempfile.TemporaryDirectory(prefix="anti-demo-plan-") as directory:
+                saved = str(Path(directory) / "setup.tfplan")
+                plan = self._terraform("plan", "-input=false", "-no-color", "-detailed-exitcode",
+                                       f"-out={saved}", f"-var-file={self._generation.tfvars}",
+                                       timeout=1800)
+                if plan.returncode == 0:
+                    self._echo("OK    infra/gcp matches its state: nothing to apply")
+                    return
+                if plan.returncode != 2:
+                    raise GcpSetupError(f"terraform plan failed: {_tail(plan)}")
+                shown = self._terraform("show", "-json", saved, timeout=600)
+                self._require_safe_plan(shown)
+                self._echo(f"APPLY infra/gcp (attempt {attempt} of {TERRAFORM_ATTEMPTS})")
+                result = self._terraform("apply", "-input=false", "-no-color", saved,
+                                         timeout=5400)
             log = f"{result.stdout}\n{result.stderr}"
             if result.returncode == 0:
                 return
@@ -646,6 +667,26 @@ class Terraform:
             self._echo(f"WAIT  Google refused part of the apply for the moment; applying again in "
                        f"{TERRAFORM_RETRY_SECONDS:.0f}s, for only what the last run missed")
             self._sleep(TERRAFORM_RETRY_SECONDS)
+
+    @staticmethod
+    def _require_safe_plan(shown: subprocess.CompletedProcess[str]) -> None:
+        """Changing the runner or the deployment must never silently replace a database."""
+
+        try:
+            plan = json.loads(shown.stdout)
+            if (shown.returncode or not isinstance(plan, dict) or plan.get("errored") is not False
+                    or plan.get("applyable") is not True or plan.get("complete") is not True
+                    or plan.get("deferred_changes")
+                    or not isinstance(plan.get("resource_changes"), list)):
+                raise ValueError
+            for change in plan["resource_changes"]:
+                if change["change"]["actions"] not in (
+                        ["no-op"], ["create"], ["read"], ["update"]):
+                    raise GcpSetupError("GCP setup refused a plan containing deletion, replacement "
+                                        "or an unsupported action. Check the original installation "
+                                        "inputs and state; nothing was applied.")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise GcpSetupError("Cannot verify the saved Terraform plan; not applying") from exc
 
     def state_addresses(self) -> frozenset[str]:
         """Every resource address in Terraform's state; none before the first apply."""
@@ -2009,6 +2050,36 @@ class GcpSetup:
               f"{_gcp(manifest).bucket} and the network {_gcp(manifest).network}", flush=True)
         return manifest
 
+    def _pin_layout(self, manifest: DemoManifest) -> None:
+        """Recover v1.4.0's implicit Terraform variables from the original installation.
+
+        The first 12 prefix characters determine every resource name. Both the old
+        bucket and the independently sealed cluster names must agree before a reapply.
+        """
+
+        from .gcp_uninstall import generation_variables, sealed_prefix, verified_nat_count
+
+        gcp = _gcp(manifest)
+        variables = generation_variables(self.generation)
+        prefix = sealed_prefix(manifest)
+        if prefix is None:
+            raise GcpSetupError("Cannot establish the original GCP name_prefix; not applying")
+        saved = variables.get("name_prefix", prefix)
+        if (not isinstance(saved, str) or saved[:12] != prefix[:12]
+                or "--" in saved or not re.fullmatch("[a-z][a-z0-9-]{1,22}[a-z0-9]", saved)):
+            raise GcpSetupError("Terraform name_prefix differs from the installation seal")
+        count = verified_nat_count(self.generation, gcp.network, variables)
+        if (("TF_VAR_name_prefix" in os.environ and self.inputs.name_prefix[:12] != saved[:12])
+                or ("TF_VAR_nat_address_count" in os.environ
+                    and self.inputs.nat_address_count != count)):
+            raise GcpSetupError("Remove conflicting TF_VAR_name_prefix or TF_VAR_nat_address_count "
+                                "to resume with the recorded installation layout")
+        if "name_prefix" not in variables or "nat_address_count" not in variables:
+            if not {"run_id", "installation_id", "project", "region"} <= variables.keys():
+                raise GcpSetupError("Cannot pin the original layout without Terraform variables")
+            merge_terraform_vars(self.generation.tfvars,
+                                 {"name_prefix": saved, "nat_address_count": count})
+
     def _run_once(self) -> DemoManifest:
         self._scrub_other_clouds()
         os.environ["ANTI_DEMO_MANIFEST"] = str(self.generation.manifest)
@@ -2021,6 +2092,8 @@ class GcpSetup:
         if expected_user is not None and expected_user != databricks_user:
             raise GcpSetupError(f"this installation was set up by {expected_user},"
                                 f" not {databricks_user}")
+        if manifest is not None and self.generation.state.exists():
+            self._pin_layout(manifest)
         # A proof may have started Datastream without reaching its seal. Park it before
         # another step can fail, but never pause a sealed lane owned by a running App.
         if manifest and _gcp(manifest).round6 is None and "r6" in _gcp(manifest).clusters:

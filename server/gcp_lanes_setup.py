@@ -628,13 +628,53 @@ def _settle_start(api: GcpClient, region: str, stream: str, state: str) -> str:
     return state
 
 
+def _owned_stream(
+    api: GcpClient, manifest: DemoManifest, stream: str,
+) -> dict[str, Any] | None:
+    """A derived name is only a candidate. Require the creation labels and full live path."""
+
+    gcp = _gcp(manifest)
+    refusal = f"Cannot verify ownership of Datastream stream {stream}"
+    if api.project != gcp.project_id or not manifest.run_id.strip() or not manifest.owner.strip():
+        raise GcpLaneSetupError(refusal)
+    current = api.get_stream(gcp.region, stream)
+    if current is None:
+        return None
+    if not isinstance(current, Mapping) or "error" in current:
+        raise GcpLaneSetupError(refusal)
+    name = current.get("name")
+    # Datastream may return the project's number instead of its ID.
+    if isinstance(name, str) and (alias := re.match(r"projects/([0-9]+)/", name)):
+        if alias[1] != api.project_number():
+            raise GcpLaneSetupError(refusal)
+        name = f"projects/{gcp.project_id}/{name[alias.end():]}"
+    labels = current.get("labels")
+    expected = gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at)
+    if (name != api.stream_path(gcp.region, stream) or not isinstance(labels, Mapping)
+            or labels.get("anti-demo-round") != "r6"
+            or any(labels.get(key) != expected[key] for key in (
+                "anti-demo-run-id", "owner", "managed-by"))):
+        raise GcpLaneSetupError(refusal)
+    return current
+
+
 def _pause_proof_stream(
-    api: GcpClient, region: str, stream: str, state: str | None, *, echo: Callable[[str], None],
+    api: GcpClient, manifest: DemoManifest, stream: str, *,
+    allow_unstarted: bool, echo: Callable[[str], None],
 ) -> None:
-    if state is not None:
+    region = _gcp(manifest).region
+    current = _owned_stream(api, manifest, stream)
+    if allow_unstarted and (current is None or current.get("state") == STREAM_NOT_STARTED):
+        return
+    state = str((current or {}).get("state") or "")
+    if state == "STARTING":
         state = _settle_start(api, region, stream, state)
+        if (_owned_stream(api, manifest, stream) or {}).get("state") != state:
+            raise GcpLaneSetupError(f"the state of stream {stream} changed before pause")
     if state in STREAM_ACTIVE_STATES:
         set_stream_state(api, region, stream, STREAM_PAUSED)
+        if (_owned_stream(api, manifest, stream) or {}).get("state") != STREAM_PAUSED:
+            raise GcpLaneSetupError(f"the stream {stream} is not confirmed PAUSED")
         with suppress(Exception):
             echo(f"PAUSED Datastream stream {stream} between bouts")
     elif state != STREAM_PAUSED:
@@ -646,29 +686,32 @@ def park_inherited_round6(
 ) -> None:
     """Stop an interrupted proof before even the seed or Round 4 can fail on the next run.
 
-    Only a sealed cluster identifies the stream, and a sealed lane belongs to the App.
+    A sealed cluster gives the candidate name, and a sealed lane belongs to the App.
     """
 
     gcp = _gcp(manifest)
     if gcp.round6 is not None or "r6" not in gcp.clusters:
         return
     stream = f"{gcp.clusters['r6'].cluster}-stream"
-    state = stream_state(api, gcp.region, stream)
-    if state not in (None, STREAM_NOT_STARTED):
-        _pause_proof_stream(api, gcp.region, stream, state, echo=echo)
+    _pause_proof_stream(api, manifest, stream, allow_unstarted=True, echo=echo)
 
 
 @contextmanager
 def _park_after_proof(
-    api: GcpClient, region: str, stream: str, *, echo: Callable[[str], None],
+    api: GcpClient, manifest: DemoManifest, stream: str, *, echo: Callable[[str], None],
 ) -> Iterator[Callable[[], None]]:
     """Track this attempt's START as well as a stream inherited running from an earlier one."""
 
+    region = _gcp(manifest).region
+    _owned_stream(api, manifest, stream)  # refuse a collision before touching even the source
     pending_start = False
 
     def start() -> None:
         nonlocal pending_start
         echo(f"START Datastream stream {stream} (a first start took 138 s in Phase 0)")
+        current = _owned_stream(api, manifest, stream)
+        if not current or current.get("state") not in (STREAM_PAUSED, STREAM_NOT_STARTED):
+            raise GcpLaneSetupError(f"the state of stream {stream} changed before START")
         pending_start = True
         set_stream_state(api, region, stream, STREAM_RUNNING)
         pending_start = False  # the start was observed RUNNING
@@ -686,14 +729,11 @@ def _park_after_proof(
                 # be the pre-request state, and a pause during STARTING can be refused.
                 with suppress(Exception):
                     echo(f"CHECK Datastream stream {stream}: waiting for an unconfirmed START")
-                state = wait_stream_state(api, region, stream, (STREAM_RUNNING,),
-                                          bound_seconds=PROOF_START_RECOVERY_SECONDS)
+                wait_stream_state(api, region, stream, (STREAM_RUNNING,),
+                                  bound_seconds=PROOF_START_RECOVERY_SECONDS)
                 pending_start = False
-            else:
-                state = stream_state(api, region, stream)
-            stopped_before_start = failure is not None and state in (None, STREAM_NOT_STARTED)
-            if not stopped_before_start:
-                _pause_proof_stream(api, region, stream, state, echo=echo)
+            _pause_proof_stream(api, manifest, stream, allow_unstarted=failure is not None,
+                                echo=echo)
         except Exception as cleanup:
             reason = " after an unconfirmed START" if pending_start else ""
             warning = (f"WARNING Could not confirm Datastream stream {stream} is PAUSED{reason}: "
@@ -749,18 +789,19 @@ def _avro_generation(api: GcpClient, bucket: str, item: Mapping[str, Any]) -> st
 
 
 def _round6_backfill(
-    api: GcpClient, region: str, stream: str, state: str, output_prefix: str, since: datetime,
-    *, run_id: str, record_file: Path | None, start: Callable[[], None],
+    api: GcpClient, manifest: DemoManifest, stream: str, state: str, output_prefix: str,
+    since: datetime, *, record_file: Path | None, start: Callable[[], None],
     echo: Callable[[str], None],
 ) -> tuple[_BackfillRecord, dict[str, Any], str]:
     """Only this run's backfill can be replayed. A paused stream by itself proves nothing."""
 
     bucket, prefix = gs_split(output_prefix)
+    region = _gcp(manifest).region
     state = _settle_start(api, region, stream, state)
     if state not in (STREAM_NOT_STARTED, STREAM_PAUSED, STREAM_RUNNING):
         raise GcpLaneSetupError(f"cannot prove Round 6: stream {stream} is {state or 'UNKNOWN'}")
 
-    current = api.get_stream(region, stream) or {}
+    current = _owned_stream(api, manifest, stream) or {}
     if current.get("state") != state:
         raise GcpLaneSetupError(f"the state of stream {stream} changed before proof")
     try:
@@ -770,7 +811,7 @@ def _round6_backfill(
     if created.tzinfo is None or since.tzinfo is None:
         raise GcpLaneSetupError("Round 6 needs timezone-aware stream and proof times")
     since = max(created, since)
-    scope = {"run_id": run_id, "region": region, "stream": stream,
+    scope = {"run_id": manifest.run_id, "region": region, "stream": stream,
              "created": current["createTime"], "output_prefix": output_prefix}
     record = _BackfillRecord.read(record_file)
     if record is not None and (record.scope != scope or not created <= record.since <= since
@@ -943,7 +984,7 @@ def ensure_round6_lane(
             port=cluster.port, username=ROUND6_REPLICATION_ROLE, password=replication_password,
             database=database, ca_certificate=pem, labels=labels)
 
-    with _park_after_proof(api, gcp.region, stream, echo=echo) as start:
+    with _park_after_proof(api, manifest, stream, echo=echo) as start:
         if manifest.round6 is None:
             raise GcpLaneSetupError("Round 6's AlloyDB lane needs Round 6's Lakebase seal first")
         if not cluster.public_ip:
@@ -1000,7 +1041,7 @@ def ensure_round6_lane(
 
         started = now()
         record, avro, generation = _round6_backfill(
-            api, gcp.region, stream, state, output_prefix, started, run_id=manifest.run_id,
+            api, manifest, stream, state, output_prefix, started,
             record_file=backfill_record, start=start, echo=echo)
         subnet = f"projects/{gcp.project_id}/regions/{gcp.region}/subnetworks/{gcp.subnet}"
         job = SparkBatchJob(api, gcp.region, run_id=manifest.run_id, round_key="r6")

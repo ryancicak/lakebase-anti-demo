@@ -252,13 +252,14 @@ def wait_stream_state(
         state = stream_state(api, region, stream)
         if state in accepted:
             return str(state)
-        if state in STREAM_FAILED_STATES:
-            raise DatastreamLaneError(f"the stream {stream} is {state}")
         if state is None:
             raise DatastreamLaneError(f"the stream {stream} does not exist")
+        if state not in STREAM_ACTIVE_STATES and state not in (STREAM_PAUSED, STREAM_NOT_STARTED):
+            raise DatastreamLaneError(f"the stream {stream} is {state or 'UNKNOWN'}")
         if clock() - started >= bound_seconds:
-            raise DatastreamLaneError(f"the stream {stream} was still {state} after "
-                                      f"{bound_seconds:.0f}s")
+            raise DatastreamLaneError(
+                f"the stream {stream} was still {state} after {bound_seconds:.0f}s "
+                f"waiting for {', '.join(sorted(accepted))}")
         sleep(STATE_POLL_SECONDS)
 
 
@@ -275,6 +276,8 @@ def set_stream_state(
         outcome, detail = api.wait_operation(DATASTREAM, operation, bound_seconds=bound_seconds)
         if outcome == "Failed":
             raise DatastreamLaneError(f"the stream {stream} could not be set {state}: {detail}")
+        if outcome != "Succeeded":
+            raise DatastreamLaneError(f"the stream {stream}'s change to {state}: {outcome}")
         wait_stream_state(api, region, stream, (state,), bound_seconds=bound_seconds,
                           sleep=sleep, clock=clock)
     return operation
@@ -369,6 +372,7 @@ class StreamControl:
         self.stream = stream
         self._clock = clock
         self._sleep = sleep
+        self._pending_resume: dict[str, Any] | None = None
 
     def state(self) -> str | None:
         return stream_state(self._api, self.region, self.stream)
@@ -376,14 +380,43 @@ class StreamControl:
     def resume(self) -> dict[str, Any]:
         """The bell's call: ask for ``RUNNING`` and return at once; the slot replays the commit."""
 
-        return set_stream_state(self._api, self.region, self.stream, STREAM_RUNNING, wait=False)
+        if self._pending_resume is not None:
+            raise DatastreamLaneError(f"the stream {self.stream} already has a pending resume")
+        # Mark intent before the PATCH: losing its response doesn't cancel the resume.
+        self._pending_resume = {}
+        operation = set_stream_state(self._api, self.region, self.stream, STREAM_RUNNING,
+                                     wait=False)
+        self._pending_resume = operation or {}
+        return operation
+
+    def _state_for_park(self) -> str | None:
+        """PAUSED can still be the pre-bell reading, even as Spark cancellation finishes."""
+
+        pending = self._pending_resume
+        if pending is None:
+            return self.state()
+        if pending.get("name"):
+            outcome, _ = self._api.wait_operation(DATASTREAM, pending,
+                                                  bound_seconds=STATE_BOUND_SECONDS)
+            if outcome == "Failed":  # terminal, but still check what actually runs
+                self._pending_resume = None
+                return self.state()
+            if outcome != "Succeeded":
+                raise DatastreamLaneError(f"the stream {self.stream}'s resume: {outcome}")
+        # The stream read can lag the operation. With no operation handle this is
+        # our only evidence the request landed. Keep the intent if the wait fails.
+        state = wait_stream_state(self._api, self.region, self.stream,
+                                  STREAM_ACTIVE_STATES - {"STARTING"},
+                                  sleep=self._sleep, clock=self._clock)
+        self._pending_resume = None
+        return state
 
     def pause(self, notify: Callable[[str], None] | None = None) -> str:
         """Park: a reading stream is paused and seen paused; a paused or never-started one is left
         alone. Returns the state the stream ended in."""
 
         say = notify or (lambda _message: None)
-        state = self.state()
+        state = self._state_for_park()
         if state is None:
             raise DatastreamLaneError(f"the stream {self.stream} does not exist")
         if state == "STARTING":  # a pause during a start can be refused
@@ -451,7 +484,7 @@ class Round6DatastreamLane:
 
         return say
 
-    async def _park_both(self, notify: Notify) -> str:
+    async def _park_both(self, notify: Notify) -> None:
         """Neither a failed cancellation nor its wait can keep the stream reading."""
 
         say = self._threaded_notify(notify)
@@ -467,17 +500,18 @@ class Round6DatastreamLane:
             raise batches
         if isinstance(state, BaseException):
             raise state
-        return state
-
-    async def confirm_parked(self, notify: Notify) -> None:
-        """Park (Prepare): no batch in flight, the stream paused and healthy."""
-
-        state = await self._park_both(notify)
         if state == STREAM_NOT_STARTED:
             raise Round6RaceError(
                 "Round 6's Datastream stream has never started. Check its installation and "
                 f"resume incomplete setup with '{GCP_RESUME_COMMAND}' in the original checkout."
             )
+        if state != STREAM_PAUSED:
+            raise Round6RaceError("Round 6's Datastream stream is not confirmed paused")
+
+    async def confirm_parked(self, notify: Notify) -> None:
+        """Park (Prepare): no batch in flight, the stream paused and healthy."""
+
+        await self._park_both(notify)
 
     async def read_source(self, order_id: str) -> LiveOrder | None:
         return await self._orders.read(order_id)

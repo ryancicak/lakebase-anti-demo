@@ -303,7 +303,8 @@ def install(tmp_path, monkeypatch):
     monkeypatch.setattr(gcp_deploy, "_run", run)
     kwargs = dict(profile=manifest.databricks.profile, app_name=record["name"], manifest=manifest,
                   principal=manifest.databricks.user, staged=staged, generation=generation,
-                  client_id=record["client_id"], check=lambda: events.append("check"))
+                  staged_revision=stamp.copy(), client_id=record["client_id"],
+                  check=lambda: events.append("check"))
     return SimpleNamespace(workspace=workspace, manifest=manifest, record=record, staged=staged,
                            generation=generation, receipt=generation.root / "app-source.json",
                            source=source, live=live, files=files, stamp=stamp, events=events,
@@ -312,6 +313,27 @@ def install(tmp_path, monkeypatch):
 
 def _hashes(files):
     return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+
+@pytest.mark.parametrize("change", [{"dirty": True}, {"commit": "b" * 40}])
+def test_cannot_restamp_a_prebuilt_tree_with_another_revision(install, change):
+    install.stamp.update(change)
+    with pytest.raises(GcpDeployError, match="checkout changed"):
+        install.deploy()
+    assert not install.events
+
+
+def test_a_checkout_change_during_sync_does_not_publish(install, monkeypatch):
+    upload = install.files.upload
+
+    def concurrent_change(*args, **kwargs):
+        upload(*args, **kwargs)
+        install.stamp["commit"] = "b" * 40
+
+    monkeypatch.setattr(install.files, "upload", concurrent_change)
+    with pytest.raises(GcpDeployError, match="checkout changed"):
+        install.deploy()
+    assert not set(install.events).intersection({"publish", "bind", "deploy"})
 
 
 def test_without_a_prebuilt_stage_the_deploy_builds_and_packages_once(install, monkeypatch):

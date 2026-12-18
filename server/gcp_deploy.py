@@ -186,12 +186,23 @@ def build_stamp(root: Path = PROJECT_ROOT) -> dict[str, object] | None:
                             text=True, check=False).stdout.strip()
     if len(commit) != 40:
         return None
-    dirty = bool(subprocess.run(["git", "--no-optional-locks", "status", "--porcelain",
-                                 "--untracked-files=no"],
-                                cwd=root, capture_output=True, text=True,
-                                check=False).stdout.strip())
-    return {"commit": commit, "dirty": dirty,
+    status = subprocess.run(["git", "--no-optional-locks", "status", "--porcelain",
+                             "--untracked-files=no"],
+                            cwd=root, capture_output=True, text=True, check=False)
+    if status.returncode:
+        raise GcpDeployError("Cannot establish whether the App checkout is clean")
+    return {"commit": commit, "dirty": bool(status.stdout.strip()),
             "deployed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def check_revision(stamp: dict[str, object] | None) -> dict[str, object]:
+    """Never label an earlier stage with the HEAD found after a long runner upgrade."""
+
+    current = build_stamp()
+    if (not stamp or not current or current["commit"] != stamp["commit"]
+            or current["dirty"] != stamp["dirty"]):
+        raise GcpDeployError("App checkout changed after staging or has no verifiable revision")
+    return current.copy()
 
 
 def _folders(names: Iterable[str]) -> set[str]:
@@ -327,6 +338,7 @@ def deploy(
     manifest: DemoManifest,
     principal: str,
     staged: Path | None = None,
+    staged_revision: dict[str, object] | None = None,
     generation: Generation | None = None,
     client_id: str = "",
     check: Callable[[], None] | None = None,
@@ -358,11 +370,11 @@ def deploy(
         return live
 
     if staged is None:
+        staged_revision = build_stamp()
         build_frontend()
     bundle = _bundle(staged or PROJECT_ROOT, prebuilt=staged is not None)
-    stamp = build_stamp()
-    if stamp is not None:
-        bundle["build-info.json"] = (json.dumps(stamp) + "\n").encode()
+    stamp = check_revision(staged_revision)
+    bundle["build-info.json"] = (json.dumps(stamp) + "\n").encode()
     app = live_app()
     if (app.get("compute_status") or {}).get("state") == "STOPPED":
         # Resume even if the previous attempt sealed both runners and then stopped
@@ -375,6 +387,7 @@ def deploy(
     active = app.get("active_deployment") or {}
     print(f"SYNC  the source to {remote}", flush=True)
     _sync_source(workspace, generation, identity, active, bundle, check)
+    check_revision(stamp)
     if (live_app().get("active_deployment") or {}).get("deployment_id") != active.get(
             "deployment_id"):
         raise GcpDeployError("Another App deployment replaced the snapshot during sync")

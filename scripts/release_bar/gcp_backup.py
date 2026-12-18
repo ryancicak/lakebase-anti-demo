@@ -194,15 +194,14 @@ class Recorder(threading.Thread):
             self.stopped.wait(POLL_SECONDS)
 
     def operation_at(self, moment: datetime | None) -> str | None:
-        """The backup's last status read no later than BELL_TOLERANCE_SECONDS after `moment`."""
+        """The first fresh observation at or after the event; never carry a sample forward."""
 
         if moment is None:
             return None
-        latest = None
         for at, _, operation in self.samples:
-            if (at - moment).total_seconds() <= BELL_TOLERANCE_SECONDS:
-                latest = operation
-        return latest
+            if 0 <= (at - moment).total_seconds() <= BELL_TOLERANCE_SECONDS:
+                return operation
+        return None
 
 
 class OnDemandBackup:
@@ -505,6 +504,8 @@ def judge(
                 "isolation failures)"], []
     if recorder is not None and recorder.error:
         return [], [f"Google accepted the backup, then failed it: {recorder.error}"]
+    if bout["backup_at_bell"] is None:
+        return [], ["no fresh backup observation after the bell; overlap is unverified"]
     if bout["backup_at_bell"] != IN_PROGRESS:
         return [], ["the backup had ended before the bell, so the bout did not race inside it"]
     return [], []

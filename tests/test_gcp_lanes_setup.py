@@ -23,7 +23,7 @@ from test_gcp_manifest import manifest as gcp_section_values
 from test_manifest_v9 import gcp_manifest
 
 from server import gcp_lanes_setup, lifecycle
-from server.gcp_api import Response
+from server.gcp_api import CLOUD_RESOURCE_MANAGER, Response
 from server.gcp_datastream import wait_for_new_object, wait_stream_state
 from server.gcp_inventory import (
     InventoryScope,
@@ -49,6 +49,7 @@ from server.gcp_lanes_setup import (
     install_lanes,
     lanes_terraform_vars,
     new_role_password,
+    park_inherited_round6,
     prove_batch,
     refuse_unreadable_source,
     reseal_clusters,
@@ -73,6 +74,8 @@ PROOF_START = datetime(2026, 11, 10, 3, tzinfo=UTC)
 BACKFILL = {"name": "r6/datastream/round6/round6_live_orders/2026/11/10/03/00/a.avro",
             "timeCreated": "2026-11-10T03:00:24Z", "size": "1234"}
 HISTORY_COMMIT = "r6/history/alloydb/_delta_log/00000000000000000000.json"
+STREAM_LABELS = {"anti-demo-run-id": "gcp-20261109-test", "owner": "operator_at_example_com",
+                 "managed-by": "terraform", "anti-demo-round": "r6"}
 
 
 def output_cluster(key: str, number: int) -> dict[str, Any]:
@@ -102,11 +105,14 @@ def full_manifest(**gcp_overrides: Any) -> Any:
 class FakeApi:
     """The Google calls the lanes installer makes, recorded; nothing reaches Google."""
 
+    project = PROJECT
+
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
         self.objects: dict[str, int] = {}
         self.profiles: set[str] = set()
         self.streams: dict[str, str] = {}
+        self.stream_labels = dict(STREAM_LABELS)
         self.stream_created = "2026-11-10T02:55:00Z"
         self.commit_created = "2026-11-10T03:03:00Z"
         self.files: list[dict[str, str]] = []
@@ -157,14 +163,19 @@ class FakeApi:
         self.profiles.add(profile)
         return {"name": f"operations/{profile}"}
 
+    def stream_path(self, region: str, stream: str) -> str:
+        return f"projects/{self.project}/locations/{region}/streams/{stream}"
+
     def get_stream(self, region: str, stream: str) -> dict[str, Any] | None:
         state = self.streams.get(stream)
-        return None if state is None else {"name": stream, "state": state,
-                                            "createTime": self.stream_created}
+        return None if state is None else {
+            "name": self.stream_path(region, stream), "state": state,
+            "labels": dict(self.stream_labels), "createTime": self.stream_created}
 
     def create_stream(self, region: str, stream: str, body: dict) -> dict[str, Any]:
         self.calls.append(("create_stream", (stream, body)))
         self.streams[stream] = "NOT_STARTED"
+        self.stream_labels = dict(body.get("labels", {}))
         return {"name": f"operations/{stream}"}
 
     def set_stream_state(self, region: str, stream: str, state: str) -> dict[str, Any]:
@@ -512,6 +523,57 @@ def test_an_interrupted_proof_is_parked_even_before_install_reads_its_inputs(tmp
     assert api.streams["r6-src-stream"] == "RUNNING"
 
 
+@pytest.mark.parametrize("changed", [
+    {"labels": {}},
+    {"labels": {**STREAM_LABELS, "anti-demo-run-id": "another-run"}},
+    {"labels": {**STREAM_LABELS, "owner": "another-owner"}},
+    {"labels": {**STREAM_LABELS, "managed-by": "someone-else"}},
+    {"labels": {**STREAM_LABELS, "anti-demo-round": "r5"}},
+    {"name": "r6-src-stream"},
+    {"name": f"projects/other-project/locations/{REGION}/streams/r6-src-stream"},
+    {"name": f"projects/234567890123/locations/{REGION}/streams/r6-src-stream"},
+    {"name": f"projects/{PROJECT}/locations/us-east4/streams/r6-src-stream"},
+    {"name": f"projects/{PROJECT}/locations/{REGION}/streams/other-stream"},
+])
+def test_inherited_stream_needs_positive_ownership_and_its_full_path(changed):
+    live = {"name": f"projects/{PROJECT}/locations/{REGION}/streams/r6-src-stream",
+            "state": "RUNNING", "labels": STREAM_LABELS, **changed}
+    api, transport, _ = client([
+        ("GET", "/streams/r6-src-stream", ok(live)),
+        ("GET", CLOUD_RESOURCE_MANAGER, ok({"projectNumber": "123456789012"})),
+    ])
+    with pytest.raises(GcpLaneSetupError, match="ownership"):
+        park_inherited_round6(api, full_manifest())
+    assert all(method == "GET" for method, *_ in transport.calls)
+
+
+def test_the_client_project_cannot_substitute_for_the_manifest_project():
+    api = FakeApi()
+    api.project = "other-project"
+    api.streams["r6-src-stream"] = "RUNNING"
+    with pytest.raises(GcpLaneSetupError, match="ownership"):
+        park_inherited_round6(api, full_manifest())  # type: ignore[arg-type]
+    assert not api.calls
+
+
+def test_inherited_stream_accepts_the_projects_verified_number_and_a_renewed_lease():
+    live = {"name": f"projects/123456789012/locations/{REGION}/streams/r6-src-stream",
+            "labels": {**STREAM_LABELS, "expires-at": "1800000000"}}
+    paused = {**live, "name": f"projects/{PROJECT}/locations/{REGION}/streams/r6-src-stream",
+              "state": "PAUSED"}
+    api, transport, _ = client([
+        ("GET", "/streams/r6-src-stream", ok({**live, "state": "RUNNING"})),
+        ("GET", CLOUD_RESOURCE_MANAGER, ok({"projectNumber": "123456789012"})),
+        ("PATCH", "/streams/r6-src-stream", ok(operation("pause", done=True))),
+        ("GET", "/streams/r6-src-stream", ok(paused)),
+        ("GET", "/streams/r6-src-stream", ok(paused)),
+    ])
+    park_inherited_round6(api, full_manifest())
+    assert [body for method, _, body in transport.calls if method == "PATCH"] == [
+        {"state": "PAUSED"}]
+    assert not transport.script
+
+
 def test_a_failed_manifest_save_leaves_the_lane_unsealed_in_memory_too(tmp_path, monkeypatch):
     manifest = _lakebase_rounds(full_manifest(round4=spark_lane()))
     setup = SimpleNamespace(generation=Generation(tmp_path),
@@ -811,6 +873,45 @@ def test_an_inherited_running_stream_is_paused_even_if_setup_fails_before_start(
     with pytest.raises(OSError, match="upload failed"):
         round6_lane(monkeypatch, api)
     assert api.streams["r6-src-stream"] == "PAUSED"
+
+
+@pytest.mark.parametrize("initial", ["RUNNING", "PAUSED", "NOT_STARTED"])
+def test_direct_proof_never_adopts_a_foreign_stream(monkeypatch, initial):
+    api = FakeApi()
+    api.streams["r6-src-stream"] = initial
+    del api.stream_labels["owner"]
+    with pytest.raises(GcpLaneSetupError, match="ownership"):
+        round6_lane(monkeypatch, api)
+    assert not api.calls
+
+
+@pytest.mark.parametrize("when", ["before start", "lost start", "before pause"])
+def test_proof_rechecks_ownership_at_each_stream_change(monkeypatch, when):
+    api = FakeApi()
+    move = api.set_stream_state
+
+    def replaced(region, stream, state):
+        op = move(region, stream, state)
+        if when == "lost start" and state == "RUNNING":
+            api.stream_labels.clear()
+            raise OSError("lost start")
+        return op
+
+    def echo(line):
+        if ((when == "before start" and line.startswith("START Datastream"))
+                or (when == "before pause" and "SUCCEEDED" in line)):
+            api.stream_labels["anti-demo-run-id"] = "another-run"
+
+    monkeypatch.setattr(api, "set_stream_state", replaced)
+    if when == "lost start":
+        with pytest.raises(OSError, match="lost start") as failed:
+            round6_lane(monkeypatch, api, echo=echo)
+        assert "ownership" in failed.value.__notes__[0]
+    else:
+        with pytest.raises(GcpLaneSetupError, match="ownership"):
+            round6_lane(monkeypatch, api, echo=echo)
+    assert [move[1] for call, move in api.calls if call == "stream_state"] == (
+        [] if when == "before start" else ["RUNNING"])
 
 
 @pytest.mark.parametrize("missing", ["Lakebase seal", "public address"])

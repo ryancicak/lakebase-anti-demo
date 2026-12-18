@@ -299,14 +299,17 @@ def refresh_and_deploy(
     record = gcp_uninstall.read_app_record(manifest, generation)
     if record.get("name") != name or record.get("client_id") != client_id:
         raise GcpSetupError("The App and the runner refresh record disagree")
+    revision = gcp_deploy.build_stamp()
     gcp_deploy.build_frontend()
     staged = gcp_deploy.stage_source()
     try:
+        gcp_deploy.check_revision(revision)
+
         def deploy(updated: DemoManifest, check: Callable[[], None]) -> str:
             return gcp_deploy.deploy(
                 workspace, profile=updated.databricks.profile, app_name=name, manifest=updated,
                 principal=updated.databricks.user, staged=staged, generation=generation,
-                client_id=client_id, check=check)
+                staged_revision=revision, client_id=client_id, check=check)
 
         return asyncio.run(_cutover(_RefreshFence(manifest, workspace), workspace, manifest,
                                     generation, name, client_id, install, deploy))
