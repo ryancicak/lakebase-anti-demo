@@ -122,6 +122,7 @@ from server.server_launch import (
     read_restart_history,
     restart_record_path,
 )
+from server.version import APP_VERSION
 
 # Here, at import, because this is the one file every way of starting the server
 # goes through: `antidemo serve`, `antidemo serve --background`, a bare `uvicorn
@@ -2572,7 +2573,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Lakebase: The Anti-Demo",
-    version="0.1.0",
+    version=APP_VERSION,
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
