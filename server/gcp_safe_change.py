@@ -82,6 +82,7 @@ from .safe_change_live import (
 )
 
 _LABEL = "AlloyDB for PostgreSQL"
+COPY_CONTRACT_LABEL = "anti-demo-contract"
 #: The newest point Round 2 asks for first: now minus this. A point five seconds old was accepted
 #: on a cluster whose automated backup had run six minutes earlier (FINDINGS 25).
 NEWEST_POINT_LAG_SECONDS = 5.0
@@ -253,6 +254,7 @@ class AlloyDbSafeChangeAdapter:
         # timeout. Other writes must also drain before a startup lease is released.
         self._restores_in_flight: set[asyncio.Future[Any]] = set()
         self._writes_in_flight: set[asyncio.Future[Any]] = set()
+        self._abandon_task: asyncio.Task[None] | None = None
 
     # Calls ----------------------------------------------------------------------------------------
 
@@ -402,12 +404,17 @@ class AlloyDbSafeChangeAdapter:
     def verify_copy(
         cls, api: GcpClient, cluster: Mapping[str, Any], *, project: str, region: str,
         run_id: str, owner: str, source: str, primary_name: str,
+        sealed_labels: Mapping[str, str] | None = None,
     ) -> tuple[bool, Mapping[str, Any] | None]:
         """Shared by the live lanes and uninstall. A failed census is never an empty one."""
 
         copy = cls.copy_id(run_id)
         path = f"projects/{project}/locations/{region}/clusters/{copy}"
         expected = cls._identity_labels(run_id, owner, source)
+        # Older installations could use the contract key for a policy value or lease date.
+        # Round 2 wrote that exact value; Round 3 always overwrote it with its own contract.
+        if cls.round_key == "r2" and sealed_labels and COPY_CONTRACT_LABEL in sealed_labels:
+            expected[COPY_CONTRACT_LABEL] = sealed_labels[COPY_CONTRACT_LABEL]
 
         def owned(resource: Any, target: str) -> bool:
             if (not isinstance(resource, Mapping)
@@ -428,7 +435,7 @@ class AlloyDbSafeChangeAdapter:
                     and all(labels.get(key) == value for key, value in expected.items())
                     and labels.get("anti-demo-round", cls.round_key) == cls.round_key
                     and "anti-demo-purpose" not in labels
-                    and (cls.round_key == "r3" or "anti-demo-contract" not in labels))
+                    and (COPY_CONTRACT_LABEL in expected or COPY_CONTRACT_LABEL not in labels))
 
         if (api.project != project or copy == source or not owned(cluster, path)
                 or cluster.get("clusterType", "PRIMARY") != "PRIMARY"):
@@ -471,6 +478,8 @@ class AlloyDbSafeChangeAdapter:
     async def settle_pending_mutations(self) -> None:
         """Drain a cancelled instance create or cluster delete before reusing the copy name."""
 
+        if self._abandon_task is not None:
+            await self._settle({self._abandon_task}, "abandon")
         await self._settle(self._writes_in_flight, "mutation")
 
     async def _settle(self, pending: set[asyncio.Future[Any]], kind: str) -> None:
@@ -497,7 +506,8 @@ class AlloyDbSafeChangeAdapter:
         owned, primary = await self._call(
             self.verify_copy, self._api, cluster, project=self.config.project_id,
             region=self.config.region, run_id=plan.scope.run_id, owner=plan.scope.owner,
-            source=plan.source_id, primary_name=self.primary_name(plan.artifact_id))
+            source=plan.source_id, primary_name=self.primary_name(plan.artifact_id),
+            sealed_labels=self._labels(plan))
         project, region, cluster_id = (
             (self.config.project_id, self.config.region, plan.artifact_id)
             if owned else _cluster_name(cluster))
@@ -836,6 +846,19 @@ class AlloyDbSafeChangeAdapter:
         """Issue the delete of a cancelled lane's copy and return at once."""
 
         self._assert_plan(plan)
+        # The engine can stop waiting without cancelling us. Track the whole attempt,
+        # including the initial GET, before yielding; a second caller joins the first.
+        if self._abandon_task is None:
+            self._abandon_task = asyncio.create_task(self._abandon_copy(plan))
+            self._abandon_task.add_done_callback(self._abandon_done)
+        await asyncio.shield(self._abandon_task)
+
+    def _abandon_done(self, task: asyncio.Task[None]) -> None:
+        self._abandon_task = None
+        if not task.cancelled():
+            task.exception()  # the caller may already have stopped waiting
+
+    async def _abandon_copy(self, plan: SafeChangePlan) -> None:
         # Without waiting for a restore request still on its way: cleanup waits for that one.
         try:
             current = await self._read_copy(plan)

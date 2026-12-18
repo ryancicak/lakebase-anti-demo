@@ -21,13 +21,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import UTC, datetime
 
-from .gcp_safe_change import AlloyDbSafeChangeAdapter
+from .gcp_safe_change import COPY_CONTRACT_LABEL, AlloyDbSafeChangeAdapter
 from .recovery import RecoveryPlan, deterministic_recovery_artifact_id
 from .safe_change import ArtifactInspection, SafeChangeSqlConnection
 
 #: The label the AWS and Azure recovery adapters add as a tag (server/recovery_live.py), so one
 #: ownership rule holds across the clouds.
-_CONTRACT_LABEL = "anti-demo-contract"
 _CONTRACT_VALUE = "recovery-v1"
 
 
@@ -49,7 +48,7 @@ class AlloyDbRecoveryAdapter(AlloyDbSafeChangeAdapter):
     """The `RecoveryAdapter` for AlloyDB for PostgreSQL."""
 
     round_key = "r3"
-    extra_labels = {_CONTRACT_LABEL: _CONTRACT_VALUE}
+    extra_labels = {COPY_CONTRACT_LABEL: _CONTRACT_VALUE}
 
     @classmethod
     def copy_id(cls, run_id: str) -> str:

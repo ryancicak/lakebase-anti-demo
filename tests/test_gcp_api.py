@@ -134,6 +134,19 @@ def test_a_401_mints_a_new_token_and_sends_the_call_once_more() -> None:
     assert minted[0] == 2 and transport.bearers == ["stale", "fresh"]
 
 
+@pytest.mark.parametrize("status", [401, 429, 503])
+@pytest.mark.parametrize(("operation", "fragment"), [
+    ("delete_batch", "/batches/"), ("delete_stream", "/streams/"),
+    ("delete_connection_profile", "/connectionProfiles/"),
+])
+def test_a_delete_cannot_retry_on_a_name_without_fresh_proof(status, operation, fragment):
+    api, transport, _ = client([("DELETE", fragment, error(status, "refused", "fixture"))])
+    with pytest.raises(GcpError) as caught:
+        getattr(api, operation)(REGION, "example")
+    assert caught.value.status == status
+    assert len(transport.calls) == 1
+
+
 def test_throttling_is_retried_after_its_retry_after() -> None:
     slept: list[float] = []
     transport = ScriptedTransport([

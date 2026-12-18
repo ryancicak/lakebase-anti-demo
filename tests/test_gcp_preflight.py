@@ -526,6 +526,53 @@ def test_the_zone_and_the_labels_are_held_to_their_grammars() -> None:
     assert not check_labels({"team": "demo"}, "team").ok
 
 
+def test_new_policy_and_lease_inputs_cannot_claim_the_recovery_contract():
+    key = "anti-demo-contract"
+    for finding in (check_labels({key: "recovery-v1"}, None), check_labels({}, key)):
+        assert not finding.ok and key in finding.detail
+
+
+@pytest.mark.parametrize("setting", [
+    'policy_labels={"anti-demo-contract"="legacy"}', "lease_date_label=anti-demo-contract",
+])
+def test_offline_contract_validation_on_create_and_destroy(tmp_path, setting):
+    import json
+    import shutil
+
+    terraform = shutil.which("terraform")
+    if not terraform:
+        pytest.skip("needs Terraform")
+    # Only Terraform's built-in resource, no Google provider or remote state.
+    variables = (REPO / "infra/gcp/variables.tf").read_text(encoding="utf-8")
+    section = variables[variables.index('variable "policy_labels"'):
+                        variables.index('variable "operator_cidr"')]
+    (tmp_path / "main.tf").write_text(
+        section + 'resource "terraform_data" "old" { input = [var.policy_labels, '
+        'var.lease_date_label] }\n')
+
+    def plan(*flags):
+        return subprocess.run(
+            [terraform, "plan", "-input=false", "-no-color", *flags],
+            cwd=tmp_path, capture_output=True, text=True, timeout=10,
+            env={"HOME": str(tmp_path), "CHECKPOINT_DISABLE": "1", "TF_IN_AUTOMATION": "1"})
+
+    ordinary = plan()
+    assert ordinary.returncode == 0 and "copy_contract_label_guard" not in ordinary.stdout
+    fresh = plan(f"-var={setting}")
+    assert fresh.returncode == 1 and "anti-demo-contract is reserved" in fresh.stderr, fresh.stderr
+
+    # Without existing state even a variable validation can appear to permit destroy.
+    (tmp_path / "terraform.tfstate").write_text(json.dumps({
+        "version": 4, "serial": 1, "resources": [{
+            "mode": "managed", "type": "terraform_data", "name": "old",
+            "provider": 'provider["terraform.io/builtin/terraform"]',
+            "instances": [{"schema_version": 0, "attributes": {"id": "old"}}],
+        }],
+    }))
+    removal = plan("-destroy", f"-var={setting}")
+    assert removal.returncode == 0 and "1 to destroy" in removal.stdout, removal.stderr
+
+
 def test_run_google_stops_at_the_sign_in_and_otherwise_runs_every_check_in_order() -> None:
     api, _, _ = client([])
     findings = run_google(api, region="us-west1", zone="us-west1-b", policy_labels={},

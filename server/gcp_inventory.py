@@ -27,10 +27,10 @@ neither counted against ALL GONE nor deleted.
 
 **The App's presence check asks the opposite question** (`absent_residents`): not "is anything
 left" but "is every resident the manifest sealed still standing", as the AWS edition counts its
-databases and runners and the Azure edition its servers. It reads through the same inventory, from
-the manifest alone (the App has no Terraform state), and a resident the search index has not
-caught up with is read directly before it is called absent, so a lagging index never reads as
-GONE. The one exception is the Private Services Access reserved range: the manifest seals its
+databases and runners and the Azure edition its servers. AlloyDB's regional list decides which
+sealed clusters exist. A stale index entry cannot keep a missing cluster or its primary
+present. Other residents missing from the index are read directly before they are called
+absent. The one exception is the Private Services Access reserved range: the manifest seals its
 range, not its name, and the search refuses its type, so it counts only once Compute's own list of
 the run's global addresses shows it (`run_global_addresses`), and is never called absent.
 
@@ -179,6 +179,8 @@ class InventoryScope:
         installations with a non-default name prefix. No prefix search of the project.
         """
 
+        if not self.confirm_assets:  # The App only reads residents, never teardown controls.
+            return self.named
         names = dict.fromkeys(self.named)
         for cluster in sorted(self.clusters):
             if cluster.endswith("-r5"):
@@ -508,7 +510,7 @@ def read_named(api: GcpClient, item: NamedResource, scope: InventoryScope) -> di
     """An exact-name match is a survivor even without labels; do not claim a conflicting one."""
 
     live = _read_named(api, item, scope.region)
-    if live is not None and scope.confirm_assets:
+    if live is not None:
         name = live.get("name") if isinstance(live, Mapping) else None
         if item.kind == "service_account" and isinstance(live, Mapping):
             name = live.get("email", name)
@@ -646,9 +648,9 @@ def inventory(api: GcpClient, scope: InventoryScope) -> list[Standing]:
 
     indexed = classify(api.search_resources(query=f'labels:"{scope.run_id}"',
                                              asset_types=ASSET_TYPES), scope)
-    listed = classify(api.list_clusters(scope.region), scope)
-    add(listed)
     if scope.confirm_assets:
+        listed = classify(api.list_clusters(scope.region), scope)
+        add(listed)
         direct = {f"//alloydb.googleapis.com/{item.full_name}" for item in listed}
         for item in indexed:
             if item.full_name not in direct:
@@ -657,7 +659,7 @@ def inventory(api: GcpClient, scope: InventoryScope) -> list[Standing]:
                     add([confirmed])
                 direct.add(item.full_name)
     else:
-        add(indexed)
+        add(_presence_assets(api, scope, indexed))
     if scope.members:
         add(Standing(item["name"], "global_address", "run label")
             for item in run_global_addresses(api, scope.run_id, teardown=True))
@@ -706,10 +708,8 @@ _RESIDENT_WORDS: Mapping[str, str] = {
     "global_address": "Private Services Access range",
 }
 
-#: What the inventory reports each kind of resident as. A labeled one is found by Cloud Asset's
-#: search, a cluster by AlloyDB's own list as well. One sealed by name counts only by that name's
-#: read, which is the resource's own answer: the search index can still list a bucket whose delete
-#: has finished.
+#: What the inventory reports each kind of resident as. A cluster counts only in AlloyDB's
+#: own list. A resource sealed by name counts only by that name's direct read.
 _FOUND_AS: Mapping[str, str] = {
     "cluster": CLUSTER_TYPE, "instance": INSTANCE_TYPE, "vm": VM_TYPE, "topic": TOPIC_TYPE,
     "network": "network", "subnetwork": "subnetwork", "bucket": "bucket",
@@ -774,8 +774,69 @@ def presence_scope(manifest: DemoManifest) -> InventoryScope:
     read the project's IAM policy or its Service Networking peering."""
 
     gcp = _gcp_section(manifest)
+    clusters = frozenset(item.name for item in sealed_residents(manifest)
+                         if item.kind == "cluster")
     return InventoryScope(run_id=manifest.run_id, region=gcp.region, copies=copy_names(manifest),
+                          project=gcp.project_id, clusters=clusters,
                           named=sealed_names(gcp), peering=False, confirm_assets=False)
+
+
+def _presence_assets(
+    api: GcpClient, scope: InventoryScope, indexed: list[Standing],
+) -> Iterable[Standing]:
+    """Use the service's snapshot for clusters, never a union with the lagging index."""
+
+    if getattr(api, "project", scope.project) != scope.project:
+        raise GcpError("unexpected AlloyDB project", code="INVALID_IDENTITY")
+    discovered = {item.name for item in indexed if item.type == CLUSTER_TYPE}
+    home = f"projects/{scope.project}/"
+
+    def canonical(path: str) -> str:
+        # The index and AlloyDB can use different aliases for the same project.
+        return path if path.startswith(home) else home + _project_path(api, path)
+
+    def regional() -> list[Standing]:
+        rows = api.list_clusters(scope.region)
+        invalid = GcpError("unverified regional AlloyDB list", code="INVALID_IDENTITY")
+        if not isinstance(rows, list):
+            raise invalid
+        live = []
+        for row in rows:
+            path = row.get("name") if isinstance(row, Mapping) else None
+            if (not isinstance(path, str) or not path.startswith("projects/")
+                    or not _local_cluster(path, scope)
+                    or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", _short(path))):
+                raise invalid
+            path = canonical(path)
+            name = _short(path)
+            labels = _live_labels(row)
+            if name in scope.clusters:
+                _check_ownership(labels, scope, name, CLUSTER_TYPE)
+                if RUN_LABEL in labels:
+                    discovered.add(name)
+                reason = "run label" if RUN_LABEL in labels else "cluster name"
+                live.append(Standing(name, CLUSTER_TYPE, reason, path))
+        return live
+
+    live = regional()
+    # Keep one shared confirmation for label discovery misses in a nonempty list.
+    # Neither a stale positive nor an empty regional list needs an extra poll.
+    if live and scope.clusters - discovered:
+        live = regional()
+    yield from live
+    parents = {item.name for item in live}
+    service = "//alloydb.googleapis.com/"
+    for item in indexed:
+        if item.type == CLUSTER_TYPE:
+            continue
+        if item.type == INSTANCE_TYPE:
+            parent, _, instance = resource_path(item.full_name).rpartition("/instances/")
+            if (not item.full_name.startswith(service) or instance != item.name
+                    or _short(parent) not in parents or not _local_cluster(parent, scope)):
+                continue
+            path = f"{service}{canonical(parent)}/instances/{instance}"
+            item = Standing(item.name, item.type, item.reason, path)
+        yield item
 
 
 def absent_residents(api: GcpClient, manifest: DemoManifest) -> list[SealedResident]:
@@ -785,7 +846,7 @@ def absent_residents(api: GcpClient, manifest: DemoManifest) -> list[SealedResid
     One inventory pass over `presence_scope`: Cloud Asset's search by the run's label, AlloyDB's
     own cluster list and a read of each resident sealed by name. The search index lags a create by
     minutes, so a labeled resident it doesn't list is read directly before it is called absent: a
-    cluster by AlloyDB's own list (by name, whatever its labels say), a primary by `get_instance`,
+    cluster by AlloyDB's own list (even without labels), a primary by `get_instance`,
     a runner by `get_compute_instance`, a topic by `get_topic`. A cluster that is gone took its
     primary with it, so that primary isn't asked for.
 
@@ -794,31 +855,36 @@ def absent_residents(api: GcpClient, manifest: DemoManifest) -> list[SealedResid
     """
 
     gcp = _gcp_section(manifest)
-    standing = inventory(api, presence_scope(manifest))
-    found = {(item.type, item.name) for item in standing}
-    unconfirmed = [resident for resident in sealed_residents(manifest)
-                   if (_FOUND_AS[resident.kind], resident.name) not in found]
-    gone_clusters: set[str] = set()
-    if any(resident.kind == "cluster" for resident in unconfirmed):
-        listed = {_short(str(item.get("name") or "")) for item in api.list_clusters(gcp.region)}
-        gone_clusters = {resident.name for resident in unconfirmed
-                         if resident.kind == "cluster" and resident.name not in listed}
+    scope = presence_scope(manifest)
+    found = {(item.type, item.name): item for item in inventory(api, scope)}
     absent: list[SealedResident] = []
-    for resident in unconfirmed:
-        if resident.kind == "cluster":
-            stands = resident.name not in gone_clusters
-        elif resident.kind == "instance":
-            stands = resident.cluster not in gone_clusters and api.get_instance(
-                gcp.region, str(resident.cluster), resident.name) is not None
-        elif resident.kind == "vm":
-            stands = api.get_compute_instance(gcp.zone, resident.name) is not None
-        elif resident.kind == "topic":
-            stands = api.get_topic(resident.name) is not None
-        else:
-            # Read by its sealed name inside the inventory, and that read found nothing.
-            stands = False
-        if not stands:
-            absent.append(resident)
+    for resident in sealed_residents(manifest):
+        hit = found.get((_FOUND_AS[resident.kind], resident.name))
+        if resident.kind == "instance":
+            parent = found.get((CLUSTER_TYPE, resident.cluster))
+            if parent is None:
+                absent.append(resident)
+                continue
+            path = f"{parent.full_name}/instances/{resident.name}"
+            if hit and hit.full_name == f"//alloydb.googleapis.com/{path}":
+                continue
+            live = api.get_instance(gcp.region, parent.name, resident.name)
+            if live is not None:
+                name = live.get("name") if isinstance(live, Mapping) else None
+                if (not isinstance(name, str)
+                        or (name not in (resident.name, path)
+                            and _project_path(api, name) != _project_path(api, path))):
+                    raise GcpError("unverified AlloyDB primary", code="INVALID_IDENTITY")
+                _check_ownership(_live_labels(live), scope, resident.name, INSTANCE_TYPE)
+                continue
+        elif hit:
+            continue
+        elif resident.kind in ("vm", "topic"):
+            zone = gcp.zone if resident.kind == "vm" else None
+            item = NamedResource(resident.kind, resident.name, zone)
+            if read_named(api, item, scope) is not None:
+                continue
+        absent.append(resident)
     return absent
 
 

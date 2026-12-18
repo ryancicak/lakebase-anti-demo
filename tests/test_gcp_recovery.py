@@ -8,6 +8,7 @@ again, the same point, never stepped back.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
@@ -54,9 +55,13 @@ def adapter(api: FakeAlloyDb, *, config=CONFIG, clock: list[float] | None = None
         sleep=_sleep, clock=tick)
 
 
-async def test_the_copy_is_restored_to_the_exact_point_with_the_contract_label() -> None:
+@pytest.mark.parametrize("config", [
+    CONFIG,
+    replace(CONFIG, policy_labels=(*CONFIG.policy_labels, ("anti-demo-contract", "legacy"))),
+])
+async def test_the_copy_is_restored_to_the_exact_point_with_the_contract_label(config) -> None:
     api = FakeAlloyDb()
-    artifact = await adapter(api).create_recovery(PLAN, RECOVERY_AT, Reports())
+    artifact = await adapter(api, config=config).create_recovery(PLAN, RECOVERY_AT, Reports())
     # Milliseconds, as the AWS and Azure lanes send their points.
     assert api.restore_points == [datetime(2026, 11, 9, 20, 6, 52, 982000, tzinfo=UTC)]
     assert api.restore_bodies[0]["labels"] == {**OWN_LABELS, **CONTRACT}

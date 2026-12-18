@@ -60,6 +60,42 @@ async def _catalog(client: AsyncClient) -> dict[RoundId, dict]:
     return {RoundId(item["id"]): item for item in response.json()["rounds"]}
 
 
+async def test_stale_cloud_asset_hits_cannot_keep_round_three_ready(monkeypatch):
+    manifest = _installation()
+    # Independent views: Cloud Asset still has the pre-delete snapshot, including the primary.
+    index = FakeGoogle(manifest)
+    live = FakeGoogle(manifest, gone=("r3-src",))
+    monkeypatch.setattr(live, "search_resources", index.search_resources)
+    monkeypatch.setattr("server.gcp_runtime.app_gcp_client", lambda _: live)
+    monkeypatch.setattr(lifecycle, "load_manifest", lambda: pytest.fail("read a local manifest"))
+    lifecycle.reset_installation_presence_cache()
+
+    loss = lifecycle.installation_presence(manifest=manifest)
+    assert (loss.state, loss.absent, loss.affected_rounds) == (PRESENCE_MISSING, 2, {R3})
+    assert live.asked("list_clusters") == [manifest.gcp.region]
+    assert not live.asked("get_instance")
+    assert api._catalog_presence("gcp") is loss
+    calls = list(live.calls)
+    async with _client() as client:
+        catalog = await _catalog(client)
+    assert {key for key, item in catalog.items() if item["availability"] != "ready"} == {R3}
+    assert live.calls == calls and len(index.asked("search_resources")) == 1
+
+
+@pytest.mark.parametrize("failure", ["denied", "malformed"])
+def test_untrustworthy_live_cluster_evidence_is_neither_present_nor_missing(monkeypatch, failure):
+    manifest = _installation()
+    google = FakeGoogle(manifest, refused="list_clusters")
+    if failure == "malformed":
+        monkeypatch.setattr(google, "list_clusters", lambda _: [{"name": "r3-src"}])
+    monkeypatch.setattr("server.gcp_runtime.app_gcp_client", lambda _: google)
+    presence, _, ttl = lifecycle._observe_gcp_presence(manifest)
+    assert presence.state == PRESENCE_UNVERIFIED
+    assert not presence.absent and not presence.affected_rounds
+    assert ttl == lifecycle.INSTALLATION_PRESENCE_FAILURE_TTL_SECONDS
+    assert not google.asked("list_global_addresses")
+
+
 async def test_catalog_and_board_use_the_last_sweep_until_another_answers(monkeypatch) -> None:
     manifest = _installation()
     google = FakeGoogle(manifest, gone=("r3-src",))

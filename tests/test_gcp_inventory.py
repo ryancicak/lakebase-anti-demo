@@ -541,9 +541,91 @@ def _project(clusters: list[str], *, indexed: list[str]) -> list[tuple[str, str,
         ("GET", "/global/networks/anti-demo-test-net", ok({"name": "anti-demo-test-net"})),
         ("GET", "/subnetworks/anti-demo-test-subnet", ok({"name": "anti-demo-test-subnet"})),
         ("GET", "/b/example-anti-demo-bucket", ok({"name": "example-anti-demo-bucket"})),
-        ("GET", f"/serviceAccounts/anti-demo-runner@{ACCOUNTS}", ok({"email": "runner"})),
-        ("GET", f"/serviceAccounts/anti-demo-spark@{ACCOUNTS}", ok({"email": "spark"})),
+        ("GET", f"/serviceAccounts/anti-demo-runner@{ACCOUNTS}",
+         ok({"email": f"anti-demo-runner@{ACCOUNTS}"})),
+        ("GET", f"/serviceAccounts/anti-demo-spark@{ACCOUNTS}",
+         ok({"email": f"anti-demo-spark@{ACCOUNTS}"})),
     ]
+
+
+@pytest.mark.parametrize(("live", "indexed"), [
+    ([], ["r3-src"]), ([], ["r2-src", "r3-src"]), (["r2-src"], ["r2-src", "r3-src"]),
+])
+def test_a_stale_index_cannot_resurrect_a_cluster_or_its_primary(live, indexed):
+    # The index still reports the lost cluster AND its primary. Only the regional
+    # service knows which clusters still exist; it need not be polled per resident.
+    api, transport, _ = client(_project(live, indexed=indexed))
+    absent = absent_residents(api, gcp_manifest())
+    expected = ["r3-src"] if live else ["r2-src", "r3-src"]
+    assert [str(item) for item in absent] == [
+        description for name in expected
+        for description in (f"AlloyDB cluster {name}", f"AlloyDB instance {name}-primary")
+    ]
+    assert not transport.script
+    urls = [url for method, url, _ in transport.calls if method == "GET"]
+    assert len(urls) == len(transport.calls)
+    assert sum(url.endswith("/locations/us-west1/clusters") for url in urls) == 1
+    assert not any("/instances/" in url for url in urls)
+
+
+@pytest.mark.parametrize("answer", [
+    error(403, "PERMISSION_DENIED", "cannot list clusters"),
+    ok({"unreachable": ["us-west1"]}),
+    ok({"clusters": [{"name": "r3-src"}]}),
+    ok({"clusters": [{"name": "projects/other-project/locations/us-west1/clusters/r3-src"}]}),
+    ok({"clusters": [{"name": f"projects/{PROJECT}/locations/us-east4/clusters/r3-src"}]}),
+    ok({"clusters": [{"name": f"projects/{PROJECT}/locations/us-west1/clusters/r3-src",
+                      "labels": []}]}),
+])
+def test_a_positive_index_cannot_replace_an_unverified_regional_list(answer):
+    script = _project([], indexed=["r2-src", "r3-src"])
+    script[1] = ("GET", "/locations/us-west1/clusters", answer)
+    api, transport, _ = client(script)
+    with pytest.raises(GcpError):
+        absent_residents(api, gcp_manifest())
+    assert all(method == "GET" for method, *_ in transport.calls)
+
+
+@pytest.mark.parametrize("numeric_in", ["index", "regional list"])
+def test_verified_project_aliases_do_not_force_one_get_per_primary(numeric_in):
+    script = _project(["r2-src", "r3-src"], indexed=["r2-src", "r3-src"])
+    rows = (script[0][2].body["results"] if numeric_in == "index"
+            else script[1][2].body["clusters"])
+    for row in rows:
+        row["name"] = row["name"].replace(f"projects/{PROJECT}/", "projects/123456789012/")
+    api, transport, _ = client([
+        *script, ("GET", f"cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}",
+                  ok({"projectId": PROJECT, "projectNumber": "123456789012"})),
+    ])
+    assert absent_residents(api, gcp_manifest()) == []
+    assert not transport.script and not any("/instances/" in url for _, url, _ in transport.calls)
+
+
+def test_an_indexed_instance_of_a_different_cluster_does_not_confirm_the_primary():
+    script = _project(["r2-src", "r3-src"], indexed=["r2-src", "r3-src"])
+    for row in script[0][2].body["results"]:
+        if row["name"].endswith("/instances/r3-src-primary"):
+            row["name"] = f"{alloydb('r2-src')}/instances/r3-src-primary"
+    api, transport, _ = client([
+        *script, ("GET", "/clusters/r3-src/instances/r3-src-primary", Response(404, None, {})),
+    ])
+    assert [str(item) for item in absent_residents(api, gcp_manifest())] == [
+        "AlloyDB instance r3-src-primary"]
+    assert not transport.script
+
+
+@pytest.mark.parametrize("answer", [
+    error(403, "PERMISSION_DENIED", "cannot read the instance"), ok({}),
+    ok({"name": f"projects/{PROJECT}/locations/us-west1/clusters/r2-src/instances/r3-src-primary"}),
+])
+def test_a_failed_or_malformed_primary_read_is_not_proof_of_absence_or_presence(answer):
+    api, transport, _ = client([
+        *_project(["r2-src", "r3-src"], indexed=["r2-src"]),
+        ("GET", "/clusters/r3-src/instances/r3-src-primary", answer),
+    ])
+    with pytest.raises(GcpError):
+        absent_residents(api, gcp_manifest())
+    assert not transport.script
 
 
 def test_a_cluster_alloydbs_own_list_has_lost_is_named_with_its_primary() -> None:

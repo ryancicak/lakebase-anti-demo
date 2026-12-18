@@ -389,12 +389,13 @@ def test_park_waits_for_a_start_before_pausing_and_bounds_the_wait() -> None:
     assert not transport.script
 
 
-@pytest.mark.parametrize(("status", "code"), [
-    (400, "INVALID_ARGUMENT"), (403, "PERMISSION_DENIED"),
+@pytest.mark.parametrize(("status", "code", "attempts"), [
+    (400, "INVALID_ARGUMENT", 1), (403, "PERMISSION_DENIED", 1),
+    (401, "UNAUTHENTICATED", 2), (429, "RESOURCE_EXHAUSTED", 5),
 ])
-def test_a_refused_resume_still_checks_the_stream_but_does_not_wait_for_activation(status, code):
-    api, transport, _ = client([
-        ("PATCH", "/streams/r6-stream", error(status, code, "resume refused")),
+def test_a_refused_resume_checks_stream_without_waiting_for_activation(status, code, attempts):
+    refused = ("PATCH", "/streams/r6-stream", error(status, code, "resume refused"))
+    api, transport, _ = client([refused] * attempts + [
         ("GET", "/streams/r6-stream", ok({"state": "PAUSED"})),
         ("PATCH", "/streams/r6-stream", ok(operation("retry", done=True))),
         ("GET", "/streams/r6-stream", ok({"state": "RUNNING"})),
@@ -407,7 +408,7 @@ def test_a_refused_resume_still_checks_the_stream_but_does_not_wait_for_activati
         control.resume()
     assert (refusal.value.status, refusal.value.code) == (status, code)
     assert control.pause() == "PAUSED"
-    assert [method for method, *_ in transport.calls] == ["PATCH", "GET"]
+    assert [method for method, *_ in transport.calls] == ["PATCH"] * attempts + ["GET"]
     control.resume()  # the next bell can submit normally
     assert control.pause() == "PAUSED"
     assert not transport.script

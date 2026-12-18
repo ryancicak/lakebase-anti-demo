@@ -26,7 +26,7 @@ import threading
 import time
 from collections.abc import Awaitable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -401,7 +401,64 @@ async def test_a_request_whose_thread_had_not_begun_is_never_sent_and_never_wait
     assert not api.sent.is_set() and api.restore_points == []
 
 
-async def test_a_cancelled_delete_worker_must_settle_before_reusing_the_copy() -> None:
+@pytest.mark.parametrize("round_number", [2, 3])
+@pytest.mark.parametrize("pause", ["inspection", "delete", "absent"])
+async def test_reset_drains_the_whole_shielded_abandon_after_its_wait_expires(
+    round_number, pause, monkeypatch,
+):
+    current = bout(round_number, cancel_teardown_timeout_seconds=0.01)
+    lane = current.engine.competitors[ALLOYDB]
+    api = current.api
+    api.clusters[api.copy] = cluster(api.copy, labels=lane._labels(current.plan))
+    read, delete = api.get_cluster, api.delete_cluster
+    entered, finish = threading.Event(), threading.Event()
+
+    def hold(phase):
+        if pause == phase and not entered.is_set():
+            entered.set()
+            assert finish.wait(5)
+
+    def get_cluster(region, name):
+        result = read(region, name)
+        hold("inspection")
+        return result
+
+    def delete_cluster(region, name, **options):
+        operation = delete(region, name, **options)
+        hold("delete")
+        api.clusters.pop(name, None)
+        hold("absent")  # A GET would already see a 404, but the worker hasn't answered.
+        return operation
+
+    monkeypatch.setattr(api, "get_cluster", get_cluster)
+    monkeypatch.setattr(api, "delete_cluster", delete_cluster)
+    try:
+        await current.engine._abandon_lane(current.plan, lane)
+        assert await asyncio.to_thread(entered.wait, 2)
+        # A second teardown must not replace the first pending attempt or send another DELETE.
+        await current.engine._abandon_lane(current.plan, lane)
+        waiting = asyncio.create_task(lane.settle_pending_mutations())
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        # A cancelled waiter and a bounded reset must both leave the original attempt intact.
+        lane.config = replace(CONFIG, request_settle_seconds=0)
+        refusal = SafeChangeControlPlaneError if round_number == 2 else RecoveryResetError
+        with pytest.raises(refusal):
+            await current.engine.reset(ALLOYDB)
+        assert api.calls.count(f"get-cluster:{api.copy}") == 1
+    finally:
+        lane.config = CONFIG
+        finish.set()
+    result = await asyncio.wait_for(current.cleanup(), 2)
+    assert result.lanes["competitor"].already_absent and api.delete_force == [False]
+
+
+@pytest.mark.parametrize("abandon", [False, True])
+async def test_a_cancelled_delete_worker_must_settle_before_reusing_the_copy(abandon) -> None:
     api = FakeAlloyDb()
     api.clusters[PLAN.artifact_id] = cluster(PLAN.artifact_id, labels=OWN_LABELS)
     lane = AlloyDbSafeChangeAdapter(
@@ -419,7 +476,8 @@ async def test_a_cancelled_delete_worker_must_settle_before_reusing_the_copy() -
     api.delete_cluster = held_delete  # type: ignore[method-assign]
     artifact = await lane.inspect_artifact(PLAN)
     assert artifact is not None
-    deleting = asyncio.create_task(lane.delete_isolated(PLAN, artifact, Reports()))
+    deleting = asyncio.create_task(lane.abandon_isolated(PLAN) if abandon else
+                                   lane.delete_isolated(PLAN, artifact, Reports()))
     try:
         assert await asyncio.to_thread(entered.wait, 2)
         deleting.cancel()

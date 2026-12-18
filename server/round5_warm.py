@@ -3656,25 +3656,20 @@ class Round5WarmCoordinator:
             already_closed = self._closed
             self._closed = True
             self._wake.set()
-            pending = [
+            pending: list[asyncio.Task[Any]] = [
                 task for task in self._cleanup_tasks.values() if not task.done()
             ]
         if already_closed:
             return
-        # 2. Stop new work: cancel the supervised loop so no further cycle runs. (The
-        #    per-cleanup-task heartbeats live inside each cleanup task, NOT this loop,
-        #    so cancelling the loop does not drop any in-flight cleanup's fence.)
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
+        # 2. Cancel only the supervisor. A submitted GCP harness can take minutes
+        #    to drain under its lease heartbeat, so it shares the cleanup deadline.
+        supervised = self._task
+        if supervised is not None:
+            supervised.cancel()
+            pending.append(supervised)
         self._capsule = None
-        # 3. Wait for every in-flight cleanup task to finish, fence held, but ONLY up to
-        #    a BOUNDED shutdown handoff deadline below the platform graceful-shutdown
-        #    grace. We NEVER cancel these tasks (a cancel cannot stop a shielded AWS
-        #    call and would detach it while dropping the fence). A converge that
-        #    finishes success -> N+1; one that hits fence-loss/exception leaves the slot
-        #    CLEANING for takeover.
+        # 3. Wait once without cancelling cleanup or interrupting the supervisor's
+        #    drain on timeout. Both must retain the fence until their workers stop.
         if pending:
             deadline = self._shutdown_handoff_deadline
             if shutdown_deadline_seconds is not None:
@@ -3695,27 +3690,29 @@ class Round5WarmCoordinator:
                 # the durable CLEANING + leases + heartbeat remain intact for takeover.
                 logger.error(
                     "round5_shutdown_blocked installation_id=%s reason=close_cancelled "
-                    "remaining=%d; leaving in-flight cleanup running with the fence "
+                    "remaining=%d; leaving in-flight work running with the fence "
                     "held (authority NOT revoked, store NOT closed)",
                     self.installation_id,
                     len([task for task in pending if not task.done()]),
                 )
                 raise
+            if supervised in done:
+                self._task = None
             for task in done:
                 if task.cancelled():
                     continue
                 exc = task.exception()
-                if exc is not None:
+                if exc is not None and task is not supervised:
                     logger.error(
                         "round5_cleanup_convergence_failed_at_close diagnostic=%s",
                         exc,
                         exc_info=exc,
                     )
             if still_pending:
-                # DEADLINE HIT while shielded AWS work may still be in flight. Do NOT
+                # DEADLINE HIT while shielded work may still be in flight. Do NOT
                 # revoke authority, release adopted engines, or close the store: any of
                 # those would either drop the fence while THIS process is still
-                # mutating or let a replica double-reconcile. Leave the durable CLEANING
+                # mutating or let a replica double-reconcile. Leave the durable
                 # slot + leases + the still-beating heartbeat in place and hand off to
                 # restart/takeover -- process death + coordinator lease TTL expiry is
                 # the takeover mechanism (the taker still _require_current_cleanup_owner).
@@ -3726,16 +3723,17 @@ class Round5WarmCoordinator:
                 )
                 logger.error(
                     "round5_shutdown_blocked installation_id=%s remaining=%d "
-                    "claim_ids=%s deadline_seconds=%.1f; retaining durable CLEANING + "
+                    "claim_ids=%s supervised_pending=%s deadline_seconds=%.1f; retaining slot + "
                     "leases + heartbeat for restart/takeover (authority NOT revoked, "
                     "adopted engines NOT released, store NOT closed)",
                     self.installation_id,
                     len(still_pending),
                     blocked_claims,
+                    supervised in still_pending,
                     deadline,
                 )
                 return
-        # 4. All in-flight cleanup finished within the deadline (or none was pending):
+        # 4. All in-flight work finished within the deadline (or none was pending):
         #    orderly close -- revoke authority (fail-closed for any late mutation),
         #    release adopted engines, then close the store.
         self._authority_revoked = True

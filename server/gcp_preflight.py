@@ -40,6 +40,7 @@ from . import lifecycle
 from .gcp_api import _UNANSWERED, SERVICE_USAGE, THROTTLE_WAIT_SECONDS, GcpClient, GcpError
 from .gcp_lifecycle import SUPPORTED_REGIONS, GcpSetupError
 from .gcp_manifest import LABEL_KEY_PATTERN, LABEL_VALUE_PATTERN, OWN_LABELS
+from .gcp_safe_change import COPY_CONTRACT_LABEL
 from .targets import TargetConfigurationError, lakebase_region_from_host
 
 CLOUD_RESOURCE_MANAGER = "https://cloudresourcemanager.googleapis.com/v1"
@@ -555,13 +556,15 @@ def check_zone(zone: str, region: str) -> Finding:
 def check_labels(policy_labels: Mapping[str, str], lease_date_label: str | None) -> Finding:
     """Every policy label is label-safe and none collides with the installation's own."""
 
+    # Reserve the copy contract at input, not when reading older manifests for cleanup.
+    reserved = OWN_LABELS | {COPY_CONTRACT_LABEL}
     problems: list[str] = []
     for name, value in policy_labels.items():
         if re.fullmatch(LABEL_KEY_PATTERN, name) is None:
             problems.append(f"{name!r} is not a label-safe key")
         elif re.fullmatch(LABEL_VALUE_PATTERN, value) is None:
             problems.append(f"{name}'s value {value!r} is not label-safe")
-        if name in OWN_LABELS:
+        if name in reserved:
             problems.append(f"{name!r} is one of the installation's own labels")
     if lease_date_label:
         if re.fullmatch(LABEL_KEY_PATTERN, lease_date_label) is None:
@@ -569,7 +572,7 @@ def check_labels(policy_labels: Mapping[str, str], lease_date_label: str | None)
         if lease_date_label in policy_labels:
             problems.append(f"{lease_date_label!r} is both the lease's date label and a fixed "
                             "policy label")
-        if lease_date_label in OWN_LABELS:
+        if lease_date_label in reserved:
             problems.append(f"{lease_date_label!r} would write a date over an installation label")
     if problems:
         return Finding("labels", False, "; ".join(problems),

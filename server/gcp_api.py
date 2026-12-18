@@ -325,6 +325,7 @@ class GcpClient:
     def request(
         self, method: str, url: str, body: Any = None, *, idempotent: bool = True,
         timeout: float | None = None, verify_delete: VerifiedRead | None = None,
+        single_attempt: bool = False,
     ) -> Response:
         """One Google API call, retried on throttling, a front end that answered nothing, and a
         gateway.
@@ -348,15 +349,16 @@ class GcpClient:
 
         `verify_delete` rechecks ownership on every send, including transport and token retries.
         A direct 404 ends the delete without sending it; otherwise use the fresh resource's etag.
-        A non-idempotent DELETE without this check leaves *all* retries to the caller: even a
-        401 or 429 can outlive the resource it verified.
+        A DELETE without this check and any `single_attempt` mutation leave *all* retries
+        to the caller: even a 401 or 429 can outlive the resource it verified.
         """
 
         data = json.dumps(body).encode() if body is not None else None
         if timeout is None:
             timeout = READ_TIMEOUT_SECONDS if method == "GET" else WRITE_TIMEOUT_SECONDS
-        if method == "DELETE" and not idempotent and verify_delete is None:
-            last = self._attempts(method, url, data, idempotent=False, timeout=timeout, attempts=1)
+        if single_attempt or (method == "DELETE" and verify_delete is None):
+            last = self._attempts(method, url, data, idempotent=False, timeout=timeout,
+                                  verify_delete=verify_delete, attempts=1)
             if last.status == 401:
                 self._token = None
             return last
@@ -523,7 +525,7 @@ class GcpClient:
             # Non-idempotent writes retry only explicit throttles and authentication refusals.
             raise GcpError(f"{what} was refused: {code or response.status}: {message}",
                            status=response.status, code=code,
-                           write_refused=not idempotent and response.status in (400, 403))
+                           write_refused=not idempotent and response.status in (400, 401, 403, 429))
         return response.body
 
     # Long-running operations -----------------------------------------------------------------
@@ -1068,7 +1070,8 @@ class GcpClient:
         operation = str(current.get("operation") or "")
         if not operation:
             raise GcpError(f"batch {batch} names no operation to cancel")
-        response = self.request("POST", f"{DATAPROC}/{operation}:cancel", {}, idempotent=False)
+        response = self.request("POST", f"{DATAPROC}/{operation}:cancel", {},
+                                idempotent=False, single_attempt=True)
         if response.status in (200, 404):
             return response.status == 200
         code, message = _error_of(response.body)

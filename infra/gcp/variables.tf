@@ -112,6 +112,17 @@ variable "lease_date_label" {
   }
 }
 
+# Variable validation also runs on destroy, when older installations still supply this key.
+# A null output checks normal plans without adding a value to state or blocking teardown.
+output "copy_contract_label_guard" {
+  value = null
+
+  precondition {
+    condition     = !contains(keys(var.policy_labels), "anti-demo-contract") && var.lease_date_label != "anti-demo-contract"
+    error_message = "anti-demo-contract is reserved for recovery copies. Choose another policy or lease date label."
+  }
+}
+
 variable "operator_cidr" {
   description = "Explicit public IPv4 /32 authorized on every AlloyDB instance's public address. No broader CIDR is accepted."
   type        = string

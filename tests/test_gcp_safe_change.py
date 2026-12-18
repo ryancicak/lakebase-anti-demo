@@ -470,6 +470,35 @@ async def test_inspect_reads_absent_owned_and_not_owned_copies() -> None:
     assert elsewhere.owner == "" and elsewhere.gcp_project_id == "someone-elses"
 
 
+@pytest.mark.parametrize(("settings", "value"), [
+    ({"policy_labels": {"anti-demo-contract": "legacy"}}, "legacy"),
+    ({"policy_labels": {"anti-demo-contract": ""}}, ""),
+    ({"lease_date_label": "anti-demo-contract"}, "2030-01-01"),
+])
+async def test_round_two_requires_the_exact_contract_written_by_a_legacy_seal(settings, value):
+    from test_gcp_manifest import manifest as gcp_section
+
+    from server.gcp_manifest import GcpManifest
+
+    sealed = GcpManifest.model_validate(gcp_section(**settings))
+    api = FakeAlloyDb()
+    lane = adapter(api, config=config_from_manifest(sealed, "r2", database="postgres"))
+    artifact = await lane.create_isolated(PLAN, Reports())
+    assert artifact.owner == SCOPE.owner
+    for resource in (api.clusters[COPY], api.instances[(COPY, f"{COPY}-primary")]):
+        labels = resource["labels"]
+        assert labels.pop("anti-demo-contract") == value
+        assert (await lane.inspect_artifact(PLAN)).owner == ""
+        labels["anti-demo-contract"] = "recovery-v1"
+        with pytest.raises(SafeChangeLiveConfigurationError, match="does not own"):
+            await lane.delete_isolated(PLAN, artifact, Reports())
+        await lane.abandon_isolated(PLAN)
+        assert not api.delete_force
+        labels["anti-demo-contract"] = value
+    await lane.delete_isolated(PLAN, artifact, Reports())
+    assert api.delete_force == [True] and COPY not in api.clusters
+
+
 @pytest.mark.parametrize("number", ["123", "456"])
 async def test_project_number_aliases_are_verified_on_both_resources(number):
     primary = instance(COPY, labels=OWN_LABELS)
