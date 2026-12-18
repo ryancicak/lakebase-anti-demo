@@ -484,6 +484,8 @@ describe('replayTape', () => {
     expect(tape.metrics.map((metric) => metric.laneId)).toEqual(['lakebase'])
     expect(tape.calls[0].text).toMatch(/This install has no AWS lane/)
     expect(tape.calls.map((call) => call.text).join(' ')).toMatch(/no AWS clock and nothing to compare/)
+    expect(tape.calls.find((call) => call.who === 'Meanwhile')?.text).toContain('committed on Lakebase')
+    expect(tape.calls.map((call) => call.text).join(' ')).not.toContain('on each side')
     expect(tape.finalCall).toMatch(/nothing to compare it to/)
   })
 
@@ -514,7 +516,7 @@ describe('replayTape', () => {
     ['no-result recovery', noResultRecovery(), 'no-result', /^No result\./],
     ['one exact Round 5 setup', partialRoundFive(), 'partial', /no winner and no margin/],
     ['Round 4 errored lane', roundFourErroredLane(), 'partial', /never delivered it, so there is a result but no margin/],
-    ['Round 6 errored lane', roundSixErroredLane(), 'partial', /never delivered it, so there is a result but no margin/],
+    ['Round 6 errored lane', roundSixErroredLane(), 'partial', /^No result\..*1\.23s.*no confirmed Delta read.*No winner or margin/],
   ] as const)('adapts %s without claiming completed proof', (_name, session, state, copy) => {
     const tape = replayTape(session)
     expect(tape.state).toBe(state)
@@ -535,6 +537,43 @@ describe('replayTape', () => {
 })
 
 describe('InstantReplay', () => {
+  it('does not reuse stale checkout success text after both lanes fail', () => {
+    const session = verifiedSession('analyze_live_orders_without_slowing_checkout')
+    session.state = 'failed'
+    session.comparison = null
+    for (const lane of Object.values(session.lanes)) {
+      lane.state = 'failed'
+      lane.elapsed_ms = null
+      lane.evidence = { checkout_guardrail_failed: true }
+    }
+    render(<InstantReplay session={session} roundNumber={6} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Play-by-play')).toHaveTextContent(/No result\./)
+    expect(document.body).not.toHaveTextContent(/second checkout committed|separate checkout committed|LAKEBASE WINS/i)
+  })
+
+  it('names only the participating checkout source in a single-lane replay', () => {
+    render(<InstantReplay session={roundSixWithoutAwsLane()} roundNumber={6} onClose={() => undefined} />)
+    expect(document.body).toHaveTextContent('A second checkout committed on Lakebase')
+    expect(document.body).not.toHaveTextContent(/both sources|both Delta histories|on each side/)
+  })
+
+  it.each(['failed', 'towelled'] as const)('keeps both Round 6 clocks but no checkout claim when %s', (state) => {
+    const session = verifiedSession('analyze_live_orders_without_slowing_checkout')
+    session.state = state
+    session.comparison = { kind: 'not_comparable' }
+    if (state === 'towelled') {
+      session.towel = { state: 'ready', requested_at: session.updated_at, restore_started: false, cleanup_failure: null }
+    }
+    // Both statuses and the previous verdict still contain stale success words.
+    session.lanes.competitor.evidence!.checkout_guardrail_read_ms = null
+    render(<InstantReplay session={session} roundNumber={6} onClose={() => undefined} />)
+    expect(screen.getByLabelText('Primary measured result')).toHaveTextContent(/1\.23s.*74\.10s/)
+    expect(screen.getByLabelText('Play-by-play')).toHaveTextContent(/No result\..*not confirmed/)
+    fireEvent.click(screen.getByText(/view full evidence/i))
+    expect(screen.getByLabelText('Required proof sequence · Incomplete')).toBeVisible()
+    expect(document.body).not.toHaveTextContent(/second checkout committed|separate checkout committed|LAKEBASE WINS/i)
+  })
+
   it.each([
     ['make_schema_change_safely', 'competitor', 'lakebase'],
     ['recover_deleted_order', 'lakebase', 'competitor'],

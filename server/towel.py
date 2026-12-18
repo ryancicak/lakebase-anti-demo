@@ -18,6 +18,7 @@ from .models import (
     RoundFiveSetupState,
     RoundId,
     competitor_cloud,
+    round_six_checkouts_verified,
 )
 
 _ACTIVE_STATES = {LaneState.CONNECTING, LaneState.VERIFYING}
@@ -368,12 +369,30 @@ def adjudicate_towel(
 
     frozen = {lane_id: lane.model_copy(deep=True) for lane_id, lane in lanes.items()}
     censored: dict[str, float] = {}
+    resolved_bound = (
+        normal_comparison
+        if round_id in _INTEGRATION_ROUNDS
+        and normal_comparison is not None
+        and normal_comparison.kind == ComparisonKind.ADJUDICATED_STOPPAGE
+        else None
+    )
     for lane_id, lane in tuple(frozen.items()):
         if lane.state in _ACTIVE_STATES:
             frozen[lane_id] = _censor_active_lane(lane, cutoff_ms)
+            if (
+                round_id in _INTEGRATION_ROUNDS
+                and ("bell_at" in lane.evidence or "checkout_guardrail_order_id" in lane.evidence)
+            ):
+                # Preserve the committed change and separate checkout proof.
+                # The floor is for delivery only.
+                stopped = frozen[lane_id]
+                stopped.evidence = {**lane.evidence, **stopped.evidence}
             censored[lane_id] = cutoff_ms
         elif (
-            round_id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}
+            (
+                round_id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}
+                or resolved_bound is not None
+            )
             and lane.state == LaneState.FAILED
             and lane.error is None
             and (floor := lane.censored_floor_ms) is not None
@@ -394,6 +413,30 @@ def adjudicate_towel(
 
     verified = [lane_id for lane_id, lane in lanes.items() if lane.state == LaneState.VERIFIED]
     cutoff = _cutoff_display(cutoff_ms)
+
+    # A history read does not prove that either source still serves checkouts.
+    # An explicit refusal also supersedes any inference from an unfinished lane.
+    missing_checkout = (
+        round_id == RoundId.ANALYZE_LIVE_ORDERS and not round_six_checkouts_verified(frozen)
+    )
+    refused = (
+        round_id in _INTEGRATION_ROUNDS and normal_comparison is not None
+        and normal_comparison.kind == ComparisonKind.NOT_COMPARABLE
+    )
+    if verified and (missing_checkout or refused):
+        detail = (
+            "The separate checkout was not confirmed on every participating source."
+            if missing_checkout else normal_comparison.detail
+        )
+        return TowelAdjudication(
+            cutoff_ms=cutoff_ms,
+            lanes=frozen,
+            censored_lower_bounds_ms=censored,
+            comparison=ComparisonSnapshot(kind=ComparisonKind.NOT_COMPARABLE, detail=detail),
+            public_result=(
+                "Toweled · Comparison incomplete · No declared winner · Margin N/A"
+            ),
+        )
 
     if len(verified) == 2:
         # In R4/6 both callbacks can precede the engine's interval comparison
@@ -462,7 +505,9 @@ def adjudicate_towel(
         winner = verified[0]
         opponent = "competitor" if winner == "lakebase" else "lakebase"
         # Neither a towel nor time-to-error proves the other lane ran out its bound.
-        if opponent not in censored:
+        if opponent not in censored or (
+            resolved_bound is not None and resolved_bound.winner_lane_id != winner
+        ):
             detail = (
                 f"{lanes[winner].name} verified; {lanes[opponent].name} did not finish."
             )
@@ -481,11 +526,10 @@ def adjudicate_towel(
             f"{lanes[winner].name.upper()} WINS · TOWEL THROWN AT "
             f"{cutoff.removeprefix('>')} · MARGIN IS A LOWER BOUND"
         )
-        return TowelAdjudication(
-            cutoff_ms=cutoff_ms,
-            lanes=frozen,
-            censored_lower_bounds_ms=censored,
-            comparison=ComparisonSnapshot(
+        if resolved_bound is not None:
+            comparison = resolved_bound.model_copy(deep=True)
+        else:
+            comparison = ComparisonSnapshot(
                 kind=ComparisonKind.ADJUDICATED_STOPPAGE,
                 winner_lane_id=winner,
                 margin=None,
@@ -494,7 +538,12 @@ def adjudicate_towel(
                     f"{floor_display}. "
                     "No speed margin was calculated."
                 ),
-            ),
+            )
+        return TowelAdjudication(
+            cutoff_ms=cutoff_ms,
+            lanes=frozen,
+            censored_lower_bounds_ms=censored,
+            comparison=comparison,
             public_result=public_result,
         )
 

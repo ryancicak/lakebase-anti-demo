@@ -274,6 +274,8 @@ function verifiedSession(
       total_display: '$84.50',
       proof_nonce: 'r6-bout-0123456789abcdef',
       checkout_guardrail_order_id: 'order-43',
+      checkout_guardrail_commit_ms: 12,
+      checkout_guardrail_read_ms: 4,
     }
     session.lanes.lakebase.evidence = { ...order, history_lsn: 42 }
     session.lanes.competitor.evidence = { ...order, glue_run: 'jr_fixture' }
@@ -1192,7 +1194,7 @@ describe('one generic evidence classifier with six round contracts', () => {
       "The same checkout hit both databases at the bell. Lakebase's built-in change feed, which is always on, had it in the lakehouse in 1.23s. AWS DMS + Glue from Aurora Serverless v2, started cold at the bell, took 1.30s. A second checkout committed on each side meanwhile as a sanity check. Throughput and p99 weren't tested.",
     )
     expect(buildRingsideResult(roundSixPartial)).toBe(
-      "The same checkout hit both databases at the bell. Lakebase built-in change feed had it in the lakehouse in 1.23s. AWS DMS + Glue from Aurora Serverless v2 never delivered it, so there is a result but no margin. Throughput and p99 weren't tested.",
+      'No result. Lakebase built-in change feed delivered the order to Delta in 1.23s. AWS DMS + Glue from Aurora Serverless v2 had no confirmed Delta read. No winner or margin was declared.',
     )
     expect(buildRingsideResult(roundSixWithoutAwsLane())).toBe(
       "The checkout hit the database at the bell. Lakebase's built-in change feed had it in the lakehouse in 1.23s. This install has no AWS lane, so there is nothing to compare it to. A second checkout committed meanwhile as a sanity check. Throughput and p99 weren't tested.",
@@ -1202,6 +1204,60 @@ describe('one generic evidence classifier with six round contracts', () => {
       .map((session) => buildRingsideResult(session))
       .join(' ')
     expect(copy).not.toMatch(/Lakebase[^.]*cold|warm/i)
+  })
+
+  it.each(['lakebase', 'competitor'] as const)(
+    'requires the %s checkout even when a late towel kept two exact Delta reads',
+    (laneId) => {
+      const session = verifiedSession('analyze_live_orders_without_slowing_checkout')
+      session.state = 'towelled'
+      session.towel = {
+        state: 'ready', requested_at: session.updated_at, retains_normal_result: true,
+        restore_started: false, cleanup_failure: null,
+      }
+      expect(classifyOutcome(session).formalWinner).toBe('lakebase')
+      expect(linkedInReceipt(session, 6)).toContain('separate checkout order-43 committed')
+      session.lanes[laneId].evidence!.checkout_guardrail_failed = true
+      const before = structuredClone(session)
+      expect(classifyOutcome(session)).toMatchObject({
+        formalWinner: null, marginMs: null, contractComplete: false, shareable: false,
+      })
+      const briefing = buildRingsideBriefing(session, 'application_owner', ['performance'])
+      expect(briefing.declared).toBe(false)
+      expect(briefing.result).toMatch(/^No result\..*1\.23s.*5\.68s.*not confirmed/)
+      expect(`${briefing.result} ${briefing.why}`).not.toMatch(/second checkout (?:went through|committed)/i)
+      expect(replayTape(session).finalCall).toBe(briefing.result)
+      expect(receiptPresentation(session, 'round').winner).toBeNull()
+      expect(linkedInReceipt(session, 6)).toContain('not shareable')
+      expect(scorecardEntry(session)).toMatchObject({ formal_winner: null, margin_ms: null })
+      expect(session).toEqual(before)
+    },
+  )
+
+  it('accepts a genuine one-sided Round 6 stoppage but not an inferred or unguarded one', () => {
+    const session = roundSixStoppage()
+    session.state = 'towelled'
+    session.lanes.competitor.state = 'towelled'
+    session.towel = {
+      state: 'ready', requested_at: session.updated_at, cutoff_ms: 20_000,
+      censored_lower_bounds_ms: { competitor: 20_000 }, restore_started: false, cleanup_failure: null,
+    }
+    expect(classifyOutcome(session)).toMatchObject({ formalWinner: 'lakebase', marginMs: null })
+    expect(classifyOutcome({ ...session, comparison: null }).formalWinner).toBeNull()
+    delete session.lanes.competitor.evidence!.checkout_guardrail_read_ms
+    expect(classifyOutcome(session)).toMatchObject({ formalWinner: null, shareable: false })
+    expect(buildRingsideResult(session)).not.toMatch(/there is a result|never delivered|checkout committed/)
+  })
+
+  it('keeps the single-source checkout mandatory without fabricating the opponent', () => {
+    const session = roundSixWithoutAwsLane()
+    expect(linkedInReceipt(session, 6)).toContain('separate checkout order-43 committed')
+    session.metrics!.find((metric) => metric.spec_id === 'checkout_verified')!.value = false
+    expect(classifyOutcome(session)).toMatchObject({ formalWinner: null, shareable: false })
+    const receipt = receiptPresentation(session, 'round')
+    expect(receipt.integrityDetail).not.toContain('COMMITTED')
+    expect(receipt.verdict).toContain('NO DECLARED WINNER')
+    expect(buildRingsideResult(session)).not.toMatch(/both databases|second checkout committed|AWS DMS/)
   })
 
   it('classifies the generic evidence shapes before applying a round contract', () => {

@@ -288,6 +288,18 @@ class Round4RaceResult:
     resolution: Resolution
 
 
+@dataclass
+class Round4Readings:
+    """Per-bell facts available to a towel before ``run`` returns a ruling."""
+
+    arm_id: str
+    update: ModelScoreUpdate
+    bell: Bell
+    commit: DeltaCommit | None = None
+    outcomes: dict[str, LaneOutcome] = field(default_factory=dict)
+    protocol: str = PROTOCOL
+
+
 def resolve(outcomes: Mapping[str, LaneOutcome]) -> Resolution:
     """Decide a bout from its lanes' evidence alone. Pure, so it is tested exhaustively.
 
@@ -381,6 +393,7 @@ class Round4RaceEngine:
         self._clock_ns = clock_ns
         self._now = now
         self._sleep = sleep
+        self.readings: Round4Readings | None = None
         self._used_arms: set[str] = set()
         self._owned_rows: dict[str, ModelScoreRow] = {}
         # Work the bell issued that cancellation cannot prove did not happen: a start request or
@@ -562,6 +575,7 @@ class Round4RaceEngine:
             source_table_id=arm.source_table_id,
             source_version=arm.source_version,
         )
+        readings = self.readings = Round4Readings(arm.arm_id, update, bell)
         starts = {lane.lane_id: self._track(lane.start(bell)) for lane in self.lanes}
         commit_ack: dict[str, float] = {}
 
@@ -575,12 +589,14 @@ class Round4RaceEngine:
                 on_acknowledged=acknowledged,
             )
         )
+
         # A source that cannot say when its MERGE returned is acknowledged when it finishes.
-        commit.add_done_callback(
-            lambda future: (
-                acknowledged() if not future.cancelled() and future.exception() is None else None
-            )
-        )
+        def committed_row(future: asyncio.Future[DeltaCommit]) -> None:
+            if not future.cancelled() and future.exception() is None:
+                readings.commit = future.result()
+                acknowledged()
+
+        commit.add_done_callback(committed_row)
         for lane in self.lanes:
             progress.emit(lane.lane_id, Round4Phase.STARTING, f"Starting {lane.label}", 0.0)
         pollers = {
@@ -594,6 +610,7 @@ class Round4RaceEngine:
                     commit,
                     commit_ack,
                     progress.emit,
+                    readings,
                 ),
                 name=f"round4-verify-{lane.lane_id}",
             )
@@ -612,17 +629,18 @@ class Round4RaceEngine:
             raise
         finally:
             await self._close_readers(readers)
-        outcomes = {outcome.lane_id: outcome for outcome in outcomes_list}
         # Guardrails and diagnostics, after the race and off its clock.
         enriched: dict[str, LaneOutcome] = {}
-        for lane in self.lanes:
-            outcome = outcomes[lane.lane_id]
+        for lane, outcome in zip(self.lanes, outcomes_list, strict=True):
             try:
                 evidence = dict(await lane.evidence(committed, bell))
             except Exception as exc:  # noqa: BLE001 - diagnostics never change a verdict
                 LOGGER.warning("Round 4 %s evidence could not be read", lane.lane_id, exc_info=True)
                 evidence = {"evidence_error": type(exc).__name__}
-            enriched[lane.lane_id] = replace(outcome, evidence={**outcome.evidence, **evidence})
+            enriched[lane.lane_id] = replace(
+                outcome, evidence={**outcome.evidence, **evidence}
+            )
+            readings.outcomes[lane.lane_id] = enriched[lane.lane_id]
         return Round4RaceResult(
             protocol=PROTOCOL,
             arm_id=arm.arm_id,
@@ -676,6 +694,7 @@ class Round4RaceEngine:
         commit: asyncio.Future[Any],
         commit_ack: Mapping[str, float],
         report: Callable[[str, Round4Phase, str, float | None], None],
+        readings: Round4Readings,
     ) -> LaneOutcome:
         reads = 0
         last_negative_start_ns: int | None = None
@@ -703,7 +722,7 @@ class Round4RaceEngine:
                 if ack is not None or negative is not None
                 else None
             )
-            return LaneOutcome(
+            vote = LaneOutcome(
                 lane_id=lane.lane_id,
                 verified=verified,
                 elapsed_ms=clock.elapsed_ms(at_ns) if verified and at_ns is not None else None,
@@ -714,6 +733,12 @@ class Round4RaceEngine:
                 timed_out=timed_out,
                 bound_ms=self.lane_timeout_seconds * 1000 if timed_out else None,
             )
+            # The relay is asynchronous and fallible. Freeze the actual vote
+            # before even the watcher's teardown can yield to a towel.
+            readings.outcomes[lane.lane_id] = vote
+            if not verified:
+                report(lane.lane_id, Round4Phase.FAILED, failure or "Could not be measured", None)
+            return vote
 
         try:
             while True:

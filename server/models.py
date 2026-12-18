@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -482,6 +483,36 @@ class LaneSnapshot(BaseModel):
         ):
             return float(value)
         return None
+
+
+def round_six_checkouts_verified(lanes: Mapping[str, LaneSnapshot]) -> bool:
+    """Every installed source must have committed and read back the same separate order."""
+    if set(lanes) != {"lakebase", "competitor"}:
+        return False
+    orders: set[tuple[str, str]] = set()
+    for lane_id, lane in lanes.items():
+        if lane_id != lane.id:
+            return False
+        if lane_id == "competitor" and lane.state == LaneState.NOT_SUPPORTED:
+            continue
+        evidence = lane.evidence
+        if evidence.get("checkout_guardrail_failed"):
+            return False
+        order = evidence.get("order_id")
+        guard = evidence.get("checkout_guardrail_order_id")
+        if not isinstance(order, str) or not order or not isinstance(guard, str) or not guard:
+            return False
+        if order == guard:
+            return False
+        orders.add((order, guard))
+        for key in ("checkout_guardrail_commit_ms", "checkout_guardrail_read_ms"):
+            value = evidence.get(key)
+            if (
+                not isinstance(value, int | float) or isinstance(value, bool)
+                or not math.isfinite(value) or value < 0
+            ):
+                return False
+    return len(orders) == 1
 
 
 class RoundFiveSetupEvidenceSnapshot(BaseModel):

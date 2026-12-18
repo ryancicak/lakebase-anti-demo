@@ -125,10 +125,11 @@ import {
   type RoundFiveLaneVerification,
 } from './round5'
 import {
-  ROUND_SIX_CONDITION,
+  confirmedRoundSixCheckout,
   isRoundSix,
   liveOrderEvidence,
   roundSixCondition,
+  roundSixDisplayLane,
   roundSixLaneLabel,
   roundSixStackLabel,
   roundSixUnsupportedReason,
@@ -1357,7 +1358,7 @@ function receiptLaneValue(classified: ClassifiedSessionOutcome, laneId: LaneId):
 function receiptLaneStatus(session: DemoSession, classified: ClassifiedSessionOutcome, laneId: LaneId): string {
   const lane = classified.evidence[laneId]
   if (lane.lowerBoundMs !== null && lane.exactMs === null) return 'UNVERIFIED WHEN STOPPED · LOWER BOUND'
-  if (!session.towel) return session.lanes[laneId].status
+  if (!session.towel) return roundSixDisplayLane(session, laneId).status
   if (lane.notSupported) return 'NOT SUPPORTED · N/A'
   return lane.exactMs === null ? 'NO EXACT RESULT' : 'EXACT VERIFIED'
 }
@@ -1865,7 +1866,7 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
         : `🔵 ${session.competitor.short_name} · ${cloudOf(session)} lane not installed · not timed`,
       '',
       `ROUND ${roundNumber} · ${session.round.title}`,
-      fairnessCopy(session.round.id, false, session.competitor.id),
+      fairnessCopy(session),
       `Integrity · ${evidence.primaryKey} · risk score ${scoreText(evidence.score)} · model ${evidence.modelVersion} · Delta ${evidence.deltaVersion} · nonce ${evidence.proofNonce}`,
       `Receipt ${receiptId(session)} · One live run, not a benchmark.`,
       '',
@@ -1877,6 +1878,7 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
   }
   if (isRoundSix(session)) {
     const evidence = liveOrderEvidence(session.lanes.lakebase)
+    const checkout = confirmedRoundSixCheckout(session)
     const awsLane = session.lanes.competitor.state !== 'not_supported'
     const lines = [
       linkedInHook(session, classified),
@@ -1887,8 +1889,9 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
         : `🔵 ${session.competitor.short_name} · ${cloudOf(session)} lane not installed · not timed`,
       '',
       `ROUND ${roundNumber} · ${session.round.title}`,
-      fairnessCopy(session.round.id, false, session.competitor.id),
-      `Integrity · order ${evidence.orderId} · ${evidence.totalDisplay} · nonce ${evidence.proofNonce} · separate checkout ${evidence.guardrailOrderId} committed`,
+      fairnessCopy(session),
+      `Integrity · order ${evidence.orderId} · ${evidence.totalDisplay} · nonce ${evidence.proofNonce}`
+        + (checkout ? ` · separate checkout ${checkout} committed` : ''),
       `Receipt ${receiptId(session)} · No throughput or p99 claim · One live run, not a benchmark.`,
       '',
       "Don't trust this post. Ring the bell yourself.",
@@ -1906,7 +1909,7 @@ export function linkedInReceipt(session: DemoSession, roundNumber: number): stri
     `🔴 Lakebase · ${receiptLaneValue(classified, 'lakebase')}`,
     `🔵 ${session.competitor.short_name} · ${competitorReceiptValue(session, classified)}`,
     '',
-    fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id),
+    fairnessCopy(session),
     `Receipt ${receiptId(session)} · One live run, not a benchmark.`,
     '',
     "Don't trust this post. Ring the bell yourself.",
@@ -2364,7 +2367,7 @@ function receiptPresentationBase(
       competitorCapabilityGap: classified.evidence.shape === 'capability_gap',
       verdictLabel: 'TOWEL RESULT · THIS ROUND',
       verdict: classified.headline,
-      fairness: fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id),
+      fairness: fairnessCopy(session),
       measuredAt: session.towel.requested_at,
       verifiedStamp: 'TOWELED LIVE',
       receiptLabel: 'BOUT RECEIPT',
@@ -2419,7 +2422,7 @@ function receiptPresentationBase(
       ? 'RESULT DECLARED · THIS ROUND'
       : 'NO RESULT DECLARED · THIS ROUND',
     verdict: classified.headline,
-    fairness: fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id),
+    fairness: fairnessCopy(session),
     measuredAt: measuredAt(session),
     verifiedStamp: classified.contractComplete ? 'VERIFIED LIVE' : 'NOT DECLARED',
     receiptLabel: 'BOUT RECEIPT',
@@ -2440,10 +2443,12 @@ function receiptPresentationBase(
     // the checkout into Delta, so each lane is named by its stack, and the order both
     // lanes had to deliver travels with the receipt, with its separate checkout.
     const evidence = liveOrderEvidence(session.lanes.lakebase)
+    const checkout = confirmedRoundSixCheckout(session)
     return {
       ...receipt,
       ...stackLaneLabels(session),
-      integrityDetail: `INTEGRITY · ORDER ${evidence.orderId} · ${evidence.totalDisplay} · NONCE ${evidence.proofNonce} · SEPARATE CHECKOUT ${evidence.guardrailOrderId} COMMITTED`,
+      integrityDetail: `INTEGRITY · ORDER ${evidence.orderId} · ${evidence.totalDisplay} · NONCE ${evidence.proofNonce}`
+        + (checkout ? ` · SEPARATE CHECKOUT ${checkout} COMMITTED` : ' · SEPARATE CHECKOUT NOT CONFIRMED'),
     }
   }
   return receipt
@@ -3628,7 +3633,7 @@ function finaleLatestProof(session: DemoSession): string {
   if (session.lanes.competitor.state !== 'not_supported') {
     clocks.push(`${roundSixLaneLabel(session, 'competitor')} ${finaleLaneTime(session, 'competitor')}`)
   }
-  const verdict = session.remembered_result?.trim()
+  const verdict = classifyOutcome(session).headline
   return verdict ? `${clocks.join(' · ')} · ${verdict}` : clocks.join(' · ')
 }
 
@@ -4001,7 +4006,7 @@ async function renderFinaleCard(
 
   // The verdict banner: the latest live proof, as the server declared it. Round 6
   // races two lanes now, so one lane's clock alone would be half the result.
-  const verdict = session.remembered_result?.trim()
+  const verdict = classifyOutcome(session).headline
   context.fillStyle = RED
   context.fillRect(46, 470, 1108, 54)
   context.fillStyle = YELLOW
@@ -7385,7 +7390,7 @@ export function Proof({
       </header>
       <div className="proof-lanes">
         <Lane
-          lane={session.lanes.lakebase}
+          lane={roundSixDisplayLane(session, 'lakebase')}
           fallbackLabel="Lakebase"
           fighterLabel="LB"
           corner="red"
@@ -7398,7 +7403,7 @@ export function Proof({
         />
         <div className="lane-rule" aria-hidden="true"><span>VS</span></div>
         <Lane
-          lane={session.lanes.competitor}
+          lane={roundSixDisplayLane(session, 'competitor')}
           fallbackLabel={competitor}
           fighterLabel={fighterLabelForName(competitor)}
           corner="blue"
@@ -8142,16 +8147,20 @@ function replaySteps(session: DemoSession): ReplayStep[] {
     const lakebase = session.lanes.lakebase
     const competitor = session.lanes.competitor
     const order = liveOrderEvidence(lakebase)
+    const checkout = confirmedRoundSixCheckout(session)
     const exactRead = (lane: LaneSnapshot, history: string): ReplayCall => ({
       label: lane.state === 'verified' ? 'Exact order read' : 'Exact order not read',
       code: `${order.orderId} · ${order.totalDisplay} · nonce ${order.proofNonce}`,
       note: `${laneEvidenceText(lane, 'reads')} reads of ${history} · largest gap between reads ${replayMsText(lane, 'max_read_gap_ms')}`,
     })
-    const guardrail = (lane: LaneSnapshot): ReplayCall => ({
+    const guardrail = (lane: LaneSnapshot): ReplayCall => checkout ? {
       label: 'Separate checkout',
       code: `commit ${replayMsText(lane, 'checkout_guardrail_commit_ms')} · read back ${replayMsText(lane, 'checkout_guardrail_read_ms')}`,
-      note: `Order ${laneEvidenceText(lane, 'checkout_guardrail_order_id')}, a second order the source had to commit and return exactly while the first was carried.`,
-    })
+      note: `Order ${checkout}, a second order the source had to commit and return exactly while the first was carried.`,
+    } : {
+      label: 'Separate checkout',
+      code: 'Not confirmed across participating sources',
+    }
     const untimedOpponent: ReplayCall[] = [
       {
         label: 'No call by design',
@@ -8167,7 +8176,9 @@ function replaySteps(session: DemoSession): ReplayStep[] {
     const gcp = byCompetitor(session.competitor.id, { aurora: false, rds: false, azure: false, alloydb: true })
     return [
       {
-        summary: `Before the bell ${gcp ? 'the Datastream stream' : azure ? 'Azure’s data flow' : 'AWS’s pipeline'} was confirmed parked, Lakebase’s change feed was confirmed streaming, and both sources read the baseline order, so each clock could only measure this bout’s checkout.`,
+        summary: awsLane
+          ? `Before the bell ${gcp ? 'the Datastream stream' : azure ? 'Azure’s data flow' : 'AWS’s pipeline'} was confirmed parked, Lakebase’s change feed was confirmed streaming, and both sources read the baseline order, so each clock could only measure this bout’s checkout.`
+          : 'Before the bell Lakebase’s change feed was confirmed streaming and its source read the baseline order.',
         shared: [
           { label: 'Application API', code: 'POST /api/sessions/<session>/run' },
           { label: 'Live result stream', code: 'GET /api/sessions/<session>/events?after=<sequence>  (SSE)' },
@@ -8194,15 +8205,17 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           : untimedOpponent,
       },
       {
-        summary: gcp
+        summary: !awsLane
+          ? 'The bell committed the checkout on Lakebase. Only its clock started.'
+          : gcp
           ? 'One bell committed the same checkout on both sources, requested a Datastream resume and immediately submitted the Spark batch. Both clocks start here.'
           : azure
           ? 'One bell committed the same checkout on both sources and cold started Azure’s Data Factory data flow. Both clocks start here.'
           : 'One bell committed the same checkout on both sources and cold started AWS’s DMS task and Glue job. Both clocks start here.',
-        shared: [
+        shared: awsLane ? [
           { label: 'Bell', code: gcp ? 'INSERT the checkout on every source + request Datastream resume, then immediately submit Spark' : azure ? 'INSERT the checkout on every source + start the Data Factory data flow' : 'INSERT the checkout on every source + start AWS DMS and Glue' },
           { label: 'Commit skew', code: metricDisplay(session, 'commit_skew_ms'), note: 'How far apart the sources acknowledged the checkout. Recorded, never scored: each clock contains its own commit.' },
-        ],
+        ] : [{ label: 'Bell', code: 'INSERT the checkout on Lakebase' }],
         lakebase: [
           { label: 'commit', code: `Commit order ${order.orderId} (${order.totalDisplay})`, note: `Acknowledged at ${replayMsText(lakebase, 'commit_ack_ms')}` },
         ],
@@ -8224,7 +8237,10 @@ function replaySteps(session: DemoSession): ReplayStep[] {
           : untimedOpponent,
       },
       {
-        summary: 'One verifier read both Delta histories every second, on the same SQL warehouse. Each clock stopped at that lane’s first read of the exact order as one insert, and each source also committed a separate checkout.',
+        summary: (awsLane
+          ? 'One verifier read both Delta histories every second, on the same SQL warehouse. Each clock stopped at that lane’s first read of the exact order as one insert.'
+          : 'Lakebase’s clock stopped at the first exact read of the order in Delta.')
+          + (checkout ? ' Each participating source also committed a separate checkout.' : ''),
         shared: [
           { label: 'Stop rule', code: 'First read that returns the exact order id and proof nonce as exactly one insert' },
         ],
@@ -8358,7 +8374,7 @@ export function InstantReplay({ session, roundNumber, onClose }: { session: Demo
               {(['lakebase', 'competitor'] as LaneId[]).map((laneId) => {
                 const lane = isRoundFive(session)
                   ? roundFiveArenaLane(session, laneId)
-                  : session.lanes[laneId]
+                  : roundSixDisplayLane(session, laneId)
                 return (
                   <article key={laneId} data-corner={laneId === 'lakebase' ? 'red' : 'blue'} data-state={lane.state}>
                     <strong>{lane.name}</strong>
@@ -8398,7 +8414,7 @@ export function InstantReplay({ session, roundNumber, onClose }: { session: Demo
             )}
             <CapacityDisclosure session={session} embedded />
             <dl className="replay-facts">
-              <div><dt>Fair start</dt><dd>{fairnessCopy(session.round.id, roundFiveUsesFanIn(session), session.competitor.id)}</dd></div>
+              <div><dt>Fair start</dt><dd>{fairnessCopy(session)}</dd></div>
               {untimedOpponent
                 ? (
                   <div><dt>Opponent lane</dt><dd>Not timed<small>{roundFourUnsupportedReason(session.lanes.competitor)}</small></dd></div>
@@ -10324,12 +10340,16 @@ function stateLabel(state: DemoSession['state']): string {
   return state
 }
 
-function fairnessCopy(roundId: RoundId, fanInRoundFive = false, competitorId?: CompetitorId): string {
+function fairnessCopy(session: DemoSession): string {
+  const roundId = session.round.id
   if (roundId === 'put_model_score_in_app') {
     return 'Both integrations cold start at the bell · One Delta change · Each clock stops at its own first exact app read'
   }
   if (roundId === 'analyze_live_orders_without_slowing_checkout') {
-    const condition = competitorId ? roundSixCondition(competitorId) : ROUND_SIX_CONDITION
+    if (session.lanes.competitor.state === 'not_supported') {
+      return 'Lakebase built-in change feed · One source · First exact Delta read stops the clock'
+    }
+    const condition = roundSixCondition(session.competitor.id)
     return `${condition} · One checkout on both sources · Each clock stops at its own first exact Delta read`
   }
   if (roundId === 'wake_idle_app') {
@@ -10342,7 +10362,7 @@ function fairnessCopy(roundId: RoundId, fanInRoundFive = false, competitorId?: C
     return 'Same exact row · One deletion barrier · Eligibility + recovery + verified read timed · Source remains deleted'
   }
   if (roundId === 'survive_connection_spike') {
-    return fanInRoundFive
+    return roundFiveUsesFanIn(session)
       ? 'One server bell starts both independent physical lanes · exactly 10,000 authenticated clients each · 30-second hold, held-connection checks, multiplexing, fairness, telemetry, and cleanup are exact gates'
       : 'Legacy Round 5 scorecard decoded · current 10,000-client fan-in contract not recorded'
   }

@@ -5,6 +5,7 @@ import { FALLBACK_CATALOG } from './catalog'
 import { reconcileRunEventSession, selectRound4Session } from './round4'
 import {
   ROUND_SIX_CONDITION,
+  confirmedRoundSixCheckout,
   isRoundSix,
   laneMetricValue,
   liveOrderEvidence,
@@ -81,6 +82,33 @@ describe('Round 6 lanes', () => {
     expect(laneMetricValue(session, 'bell_to_exact_history_ms', 'competitor')?.value).toBe(74_100)
     expect(laneMetricValue(session, 'bell_to_exact_history_ms', 'lakebase')?.value).toBe(11_520)
     expect(laneMetricValue(session, 'commit_skew_ms', 'lakebase')).toBeUndefined()
+  })
+
+  it('requires matching distinct checkout IDs and both finite observations per source', () => {
+    const evidence = {
+      order_id: 'order', checkout_guardrail_order_id: 'check',
+      checkout_guardrail_commit_ms: 0, checkout_guardrail_read_ms: 3,
+    }
+    const lanes = {
+      lakebase: lane(evidence),
+      competitor: { ...lane(evidence), id: 'competitor' as const },
+    }
+    expect(confirmedRoundSixCheckout({ lanes })).toBe('check')
+    for (const invalid of [
+      { order_id: 'other' }, { checkout_guardrail_order_id: 'other' },
+      { checkout_guardrail_order_id: null }, { checkout_guardrail_order_id: '' },
+      { checkout_guardrail_commit_ms: false }, { checkout_guardrail_commit_ms: Number.NaN },
+      { checkout_guardrail_read_ms: '3' }, { checkout_guardrail_read_ms: -1 },
+      { checkout_guardrail_read_ms: Infinity }, { checkout_guardrail_failed: true },
+    ]) {
+      const competitor = { ...lanes.competitor, evidence: { ...evidence, ...invalid } }
+      expect(confirmedRoundSixCheckout({ lanes: { ...lanes, competitor } })).toBeNull()
+    }
+    const alone = { ...lanes, competitor: awsLane('not_supported', 'Not installed') }
+    expect(confirmedRoundSixCheckout({ lanes: alone })).toBe('check')
+    expect(confirmedRoundSixCheckout({
+      lanes: { ...alone, lakebase: lane({ ...evidence, checkout_guardrail_order_id: 'order' }) },
+    })).toBeNull()
   })
 
   it('says why an AWS lane is not installed, from the server’s own reason', () => {

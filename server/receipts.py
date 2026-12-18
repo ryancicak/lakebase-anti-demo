@@ -60,12 +60,14 @@ from .coordination import (
 from .manifest import load_manifest
 from .models import (
     ComparisonKind,
+    ComparisonSnapshot,
     LaneState,
     RoundFiveRuntimeLaneSnapshot,
     RoundId,
     SessionSnapshot,
     SessionState,
     TowelState,
+    round_six_checkouts_verified,
 )
 from .process_registry import state_dir_from_environ
 
@@ -385,6 +387,9 @@ def derive_receipt(
     # A towel censors only unfinished clocks. It cannot erase an observed
     # gate or promote a setup stop into a verified hold.
     censored = snapshot.towel.censored_lower_bounds_ms if snapshot.towel else {}
+    integration = snapshot.round.id in {
+        RoundId.PUT_MODEL_SCORE_IN_APP, RoundId.ANALYZE_LIVE_ORDERS,
+    }
 
     def lane_receipt(lane_id: str, elapsed: float | None) -> LaneReceipt:
         lane = snapshot.lanes.get(lane_id)
@@ -407,7 +412,7 @@ def derive_receipt(
             bound = None
         if state != "verified" and (
             snapshot.round.id in {RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER}
-            or (failed_clock and snapshot.towel is not None)
+            or (failed_clock and (snapshot.towel is not None or integration))
         ):
             elapsed = None
         if elapsed is None and bound is not None:
@@ -482,6 +487,26 @@ def derive_receipt(
         }
     ):
         comparison = None
+    # A legacy reader can infer a capability win from one exact clock and
+    # an uninstalled lane, even after a towel. State the missing proof explicitly.
+    failure = snapshot.failure
+    remembered = snapshot.remembered_result
+    missing_checkout = (
+        snapshot.round.id == RoundId.ANALYZE_LIVE_ORDERS
+        and snapshot.state in {SessionState.VERIFIED, SessionState.TOWELLED}
+        and "verified" in {lakebase.state, opponent.state}
+        and not round_six_checkouts_verified(snapshot.lanes)
+    )
+    if missing_checkout or (integration and outcome == "declared" and comparison is None):
+        outcome = "stopped_short"
+        if comparison is None or comparison.kind != ComparisonKind.NOT_COMPARABLE:
+            remembered = None
+        comparison = ComparisonSnapshot(kind=ComparisonKind.NOT_COMPARABLE)
+        failure = failure or (
+            "Round 6's separate checkout was not confirmed on every source."
+            if missing_checkout else "The race engine did not report a ruling."
+        )
+
     margin_ms: float | None = None
     if outcome == "declared" and exact_pair:
         if comparison is None:
@@ -508,8 +533,8 @@ def derive_receipt(
         margin_ms=margin_ms,
         start_skew_ms=start_skew_ms,
         sealed_at=snapshot.updated_at,
-        remembered_result=snapshot.remembered_result,
-        failure=snapshot.failure,
+        remembered_result=remembered,
+        failure=failure,
         cleanup_failure=_cleanup_failure(snapshot),
     )
 

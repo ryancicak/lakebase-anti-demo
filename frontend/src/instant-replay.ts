@@ -2,7 +2,14 @@ import type { DemoSession, LaneId, RoundId } from './api/types'
 import { byCompetitor, competitorCloud } from './competitor-kind'
 import { buildRingsideResult, classifyOutcome } from './ringside-cues'
 import { modelScoreEvidence, roundFourLaneLabel, roundFourStackLabel } from './round4'
-import { liveOrderEvidence, roundSixLaneLabel, roundSixStackLabel } from './round6'
+import {
+  confirmedRoundSixCheckout,
+  isRoundSix,
+  liveOrderEvidence,
+  roundSixDisplayLane,
+  roundSixLaneLabel,
+  roundSixStackLabel,
+} from './round6'
 import {
   ROUND_FIVE_ALLOYDB_START,
   ROUND_FIVE_BELL_PROTOCOL,
@@ -169,7 +176,7 @@ function laneCall(session: DemoSession, laneId: LaneId, atMs: number | null, tex
  * reason, or a towel floor. Null for a lane that has nothing to say yet.
  */
 function laneFinish(session: DemoSession, laneId: LaneId, verifiedText: string): ReplayCall | null {
-  const lane = session.lanes[laneId]
+  const lane = roundSixDisplayLane(session, laneId)
   const evidence = classifyOutcome(session).evidence[laneId]
   if (lane.state === 'verified' && evidence.exactMs !== null) {
     return laneCall(session, laneId, evidence.exactMs, `${verifiedText} Clock stops.`)
@@ -216,7 +223,9 @@ function cleanupCall(session: DemoSession): ReplayCall | null {
     atMs: null,
     lane: 'shared',
     who: 'After the bell',
-    text: `Cleanup failed at ${gate}. The result above stands, and sharing stays blocked until the cleanup succeeds.`,
+    text: isRoundSix(session) && !outcome.contractComplete
+      ? `Cleanup failed at ${gate}. No result was declared.`
+      : `Cleanup failed at ${gate}. The result above stands, and sharing stays blocked until the cleanup succeeds.`,
   }
 }
 
@@ -536,6 +545,8 @@ function roundFiveTape(session: DemoSession): ReplayTape {
 }
 
 function roundSixTape(session: DemoSession): ReplayTape {
+  const complete = classifyOutcome(session).contractComplete
+  const checked = confirmedRoundSixCheckout(session) !== null
   const total = liveOrderEvidence(session.lanes.lakebase).totalDisplay
   const checkout = total === '—' ? 'The same checkout' : `The same ${total} checkout`
   const awsLane = session.lanes.competitor.state !== 'not_supported'
@@ -556,15 +567,20 @@ function roundSixTape(session: DemoSession): ReplayTape {
   )
   const skew = finite(session.metrics?.find((metric) => metric.spec_id === 'commit_skew_ms')?.value)
   const skewNote = skew === null || !awsLane ? '' : ` The two commits landed ${Math.round(skew)} ms apart.`
+  const check = awsLane
+    ? 'A second checkout committed on each side as a sanity check, not a load test.'
+    : 'A second checkout committed on Lakebase as a sanity check, not a load test.'
   return finish(session, metrics, [
-    bell(awsLane
-      ? `Bell. ${checkout} commits on both databases. ${coldStack}; Lakebase's feed is already on.${skewNote}`
-      : `Bell. ${checkout} commits on Lakebase, whose feed is already on. This install has no ${cloud} lane.`),
+    bell(!complete
+      ? 'The clock tracks a checkout from the bell to its exact read in Delta.'
+      : awsLane
+        ? `Bell. ${checkout} commits on both databases. ${coldStack}; Lakebase's feed is already on.${skewNote}`
+        : `Bell. ${checkout} commits on Lakebase, whose feed is already on. This install has no ${cloud} lane.`),
     laneFinish(session, 'lakebase', 'The order shows up in the lakehouse.'),
     awsLane
       ? laneFinish(session, 'competitor', 'The order shows up in the lakehouse.')
       : laneCall(session, 'competitor', null, `Not installed here, so there is no ${cloud} clock and nothing to compare.`),
-    { atMs: null, lane: 'shared', who: 'Meanwhile', text: 'A second checkout committed on each side as a sanity check, not a load test.' },
+    complete && checked ? { atMs: null, lane: 'shared', who: 'Meanwhile', text: check } : null,
   ])
 }
 

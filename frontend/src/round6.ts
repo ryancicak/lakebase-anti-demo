@@ -78,6 +78,40 @@ export function laneMetricValue(
   return session.metrics?.find((metric) => metric.spec_id === specId && metric.lane_id === laneId)
 }
 
+/** Mirror round_six_checkouts_verified: the Delta read is not the separate checkout. */
+export function confirmedRoundSixCheckout(session: Pick<DemoSession, 'lanes' | 'metrics'>): string | null {
+  const { lakebase, competitor } = session.lanes
+  if (lakebase.id !== 'lakebase' || competitor.id !== 'competitor') return null
+  const order = lakebase.evidence?.order_id
+  const checkout = lakebase.evidence?.checkout_guardrail_order_id
+  if (typeof order !== 'string' || !order.trim() || typeof checkout !== 'string'
+    || !checkout.trim() || checkout === order) return null
+
+  const participants = competitor.state === 'not_supported' ? [lakebase] : [lakebase, competitor]
+  for (const lane of participants) {
+    const evidence = lane.evidence
+    if (evidence?.order_id !== order || evidence.checkout_guardrail_order_id !== checkout
+      || evidence.checkout_guardrail_failed) return null
+    for (const time of [evidence.checkout_guardrail_commit_ms, evidence.checkout_guardrail_read_ms]) {
+      if (typeof time !== 'number' || !Number.isFinite(time) || time < 0) return null
+    }
+    if (session.metrics?.some((metric) => metric.spec_id === 'checkout_verified'
+      && metric.lane_id === lane.id && metric.value !== true)) return null
+  }
+  return checkout
+}
+
+/** Never use a cached lane's success wording as proof of the separate checkout. */
+export function roundSixDisplayLane(session: DemoSession, laneId: LaneId): LaneSnapshot {
+  const lane = session.lanes[laneId]
+  if (!isRoundSix(session) || confirmedRoundSixCheckout(session)) return lane
+  if (lane.state === 'verified') return { ...lane, status: 'The exact order is in the lakehouse' }
+  if (lane.state === 'failed' || lane.state === 'towelled') {
+    return { ...lane, status: 'No exact Delta read was confirmed' }
+  }
+  return lane
+}
+
 /**
  * The checkout a Round 6 bout committed on every source, as a lane's evidence records it.
  *

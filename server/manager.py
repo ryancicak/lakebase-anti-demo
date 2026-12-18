@@ -103,6 +103,7 @@ from .models import (
     TowelState,
     aws_lane,
     competitor_cloud,
+    round_six_checkouts_verified,
 )
 from .posted_usage import PostedDatabricksUsage
 from .pricing import build_cost_receipt, update_terminal_cost_receipt
@@ -128,6 +129,7 @@ from .round4_race import (
     Round4RaceEngine,
     Round4RaceError,
     Round4RaceResult,
+    Round4Readings,
     Verdict,
 )
 from .round5_cleanup_owed import (
@@ -149,11 +151,13 @@ from .round5_warm import (
 )
 from .round6_race import LANE_TIMEOUT_SECONDS as ROUND6_LANE_TIMEOUT_SECONDS
 from .round6_race import (
+    Guardrail,
     Round6Arm,
     Round6Phase,
     Round6RaceEngine,
     Round6RaceError,
     Round6RaceResult,
+    Round6Readings,
     new_bout_orders,
 )
 from .round_availability import (
@@ -1502,9 +1506,10 @@ class SessionRecord:
     round5_terminal_published: bool = False
     towel_generation: int = 0
     towel_stop_event: asyncio.Event | None = None
-    # R4/6 can finish adjudication while the committed lease is still being
-    # released. Only a towel that wins that fence can use the ruling early.
-    race_towel_comparison: ComparisonSnapshot | None = None
+    # Latch the entire engine answer before terminal handoff, including a
+    # refusal. Its ruling stays private until the finish or towel wins the fence.
+    race_towel_result: Round4RaceResult | Round6RaceResult | None = None
+    race_towel_failure: str | None = None
     armed_at_monotonic: float | None = None
     armed_expiry_task: asyncio.Task[None] | None = None
     lease_heartbeat_task: asyncio.Task[None] | None = None
@@ -3386,9 +3391,15 @@ class RunManager:
         """
 
         snapshot = record.snapshot.model_copy(deep=True)
+        if snapshot.state == SessionState.RUNNING and snapshot.round.id in {
+            RoundId.PUT_MODEL_SCORE_IN_APP, RoundId.ANALYZE_LIVE_ORDERS,
+        }:
+            self._project_race_evidence(record, snapshot)
+            snapshot.comparison = None
+            snapshot.failure = None
         active_lane_ids = [
             lane_id
-            for lane_id, lane in record.snapshot.lanes.items()
+            for lane_id, lane in snapshot.lanes.items()
             if lane.state in {LaneState.CONNECTING, LaneState.VERIFYING}
         ]
         started_ns = record.run_started_monotonic_ns
@@ -4113,7 +4124,8 @@ class RunManager:
             record.live_orders_guardrail_order = None
             record.run_started_monotonic_ns = None
             record.towel_stop_event = None
-            record.race_towel_comparison = None
+            record.race_towel_result = None
+            record.race_towel_failure = None
             if is_connection_spike:
                 try:
                     await self._verify_round5_start_state(record)
@@ -4913,6 +4925,11 @@ class RunManager:
                 order, guardrail = new_bout_orders(record.live_orders_engine.baseline)
                 record.live_orders_pending_order = order
                 record.live_orders_guardrail_order = guardrail
+            if is_model_score or is_live_orders:
+                # PREPARE proved the baseline. It is never evidence for the bout's row.
+                for lane in record.snapshot.lanes.values():
+                    if lane.state != LaneState.NOT_SUPPORTED:
+                        lane.evidence = {}
             operation = (
                 self._run_safe_change(record)
                 if is_safe_change
@@ -5045,6 +5062,49 @@ class RunManager:
             self._schedule_connection_spike_cleanup_convergence(record)
             return snapshot
 
+    @staticmethod
+    def _project_race_evidence(record: SessionRecord, snapshot: SessionSnapshot) -> None:
+        """Copy this arm's authoritative votes, not the best-effort progress queue.
+
+        The pollers and this reader share an event loop. Do not yield between
+        reading the votes, guardrails and ruling and projecting the whole set.
+        """
+        # A progress callback alone is never authority for a stoppage.
+        snapshot.comparison = ComparisonSnapshot(
+            kind=ComparisonKind.NOT_COMPARABLE, detail="No matching race evidence at cutoff.",
+        )
+        if snapshot.round.id == RoundId.PUT_MODEL_SCORE_IN_APP:
+            arm = record.model_score_arm
+            proof = record.race_towel_result or getattr(record.model_score_engine, "readings", None)
+            if (
+                isinstance(proof, Round4Readings | Round4RaceResult)
+                and arm is not None and proof.arm_id == arm.arm_id
+                and proof.update == record.model_score_pending_update
+            ):
+                RunManager._apply_model_score_result(snapshot, proof)
+        elif snapshot.round.id == RoundId.ANALYZE_LIVE_ORDERS:
+            arm = record.live_orders_arm
+            proof = record.race_towel_result or getattr(record.live_orders_engine, "readings", None)
+            if (
+                isinstance(proof, Round6Readings | Round6RaceResult)
+                and arm is not None and proof.arm_id == arm.arm_id
+                and proof.order == record.live_orders_pending_order
+                and proof.guardrail_order == record.live_orders_guardrail_order
+            ):
+                RunManager._apply_live_orders_result(snapshot, proof)
+                if isinstance(proof, Round6Readings) and proof.failed_guardrails:
+                    snapshot.failure = "Round 6's separate checkout failed."
+        if record.race_towel_failure:
+            snapshot.failure = record.race_towel_failure
+            snapshot.comparison = ComparisonSnapshot(
+                kind=ComparisonKind.NOT_COMPARABLE, detail=record.race_towel_failure,
+            )
+        elif (
+            record.race_towel_result is not None and snapshot.comparison is not None
+            and snapshot.comparison.kind == ComparisonKind.NOT_COMPARABLE
+        ):
+            snapshot.failure = snapshot.comparison.detail
+
     async def start_towel(
         self,
         session_id: str,
@@ -5174,6 +5234,15 @@ class RunManager:
                 else:
                     raise InvalidStateError("The live bout clock has not started")
 
+            # A poll or checkout can finish while the lease transition waits.
+            # Freeze the facts here, but publish none of them on a refused stop.
+            race = None
+            if record.snapshot.round.id in {
+                RoundId.PUT_MODEL_SCORE_IN_APP, RoundId.ANALYZE_LIVE_ORDERS,
+            }:
+                race = record.snapshot.model_copy(deep=True)
+                self._project_race_evidence(record, race)
+
             # Fence every callback before changing durable lease phase. Any callback
             # already waiting on this lock will observe the new generation and no-op.
             record.towel_generation += 1
@@ -5238,15 +5307,12 @@ class RunManager:
                         elapsed_at_cutoff_ms=round_five_elapsed_at_cutoff_ms,
                     )
             else:
+                frozen = race or record.snapshot
                 adjudication = adjudicate_towel(
-                    round_id=record.snapshot.round.id,
-                    lanes=record.snapshot.lanes,
+                    round_id=frozen.round.id,
+                    lanes=frozen.lanes,
                     cutoff_ms=cutoff_ms,
-                    normal_comparison=(
-                        record.snapshot.comparison
-                        or record.race_towel_comparison
-                        or record.snapshot.elapsed_comparison()
-                    ),
+                    normal_comparison=frozen.comparison or frozen.elapsed_comparison(),
                     competitor=record.snapshot.competitor.id,
                 )
             requested_at = datetime.now(UTC)
@@ -5300,7 +5366,9 @@ class RunManager:
                 else adjudication.comparison
             )
             record.snapshot.state = SessionState.TOWELLED
-            record.snapshot.failure = None
+            record.snapshot.failure = race.failure if race else None
+            if race is not None:
+                record.snapshot.metrics = race.metrics
             record.snapshot.remembered_result = adjudication.public_result
             if is_round_five and record.snapshot.round5_runtime is not None:
                 record.snapshot.metrics = []
@@ -10538,12 +10606,15 @@ class RunManager:
         except asyncio.CancelledError:
             raise
         except (LiveOrdersError, Round6RaceError) as exc:
-            await self._finish_live_orders_failure(record, str(exc))
+            record.race_towel_failure = str(exc)
+            await self._finish_live_orders_failure(record, record.race_towel_failure)
             return
         except Exception as exc:
             self._log_bout_refusal(record, exc, round_number=6)
-            await self._finish_live_orders_failure(record, "Round 6 failed unexpectedly.")
+            record.race_towel_failure = "Round 6 failed unexpectedly."
+            await self._finish_live_orders_failure(record, record.race_towel_failure)
             return
+        record.race_towel_result = result
         await self._finish_live_orders(record, result)
 
     async def _apply_live_orders_progress(
@@ -10570,7 +10641,10 @@ class RunManager:
             lane.state = phase_states.get(phase, lane.state)
             lane.status = status
             lane.activity = LaneActivity(phase=phase)
-            if elapsed_ms is not None:
+            if phase == Round6Phase.FAILED:
+                lane.elapsed_ms = None
+                lane.error = status
+            elif elapsed_ms is not None:
                 lane.elapsed_ms = (
                     elapsed_ms
                     if phase == Round6Phase.VERIFIED
@@ -10582,6 +10656,10 @@ class RunManager:
             activity = lane.activity.model_dump(mode="json")
             state = lane.state
             elapsed = lane.elapsed_ms
+            terminal = (
+                self._public_snapshot_locked(record).model_dump(mode="json")
+                if phase in {Round6Phase.VERIFIED, Round6Phase.FAILED} else None
+            )
         await record.event_log.publish(
             "lane_update",
             {
@@ -10590,6 +10668,7 @@ class RunManager:
                 "elapsed_ms": elapsed,
                 "status": status,
                 "activity": activity,
+                **({"session": terminal} if terminal is not None else {}),
             },
         )
 
@@ -10601,14 +10680,6 @@ class RunManager:
         async with record.lock:
             if record.snapshot.towel is not None or record.round5_terminal_published:
                 return
-            if (
-                result.resolution.verdict in {Verdict.WIN, Verdict.WITHIN_RESOLUTION}
-                and set(result.guardrails) == {LAKEBASE_LANE, COMPETITOR_LANE}
-            ):
-                record.race_towel_comparison, _ = _round_six_comparison(
-                    result, record.snapshot.lanes[COMPETITOR_LANE].name,
-                    has_competitor=True, competitor=record.snapshot.competitor.id,
-                )
             async with record.lease_lock:
                 terminal_lease = record.lease
         if await self._settle_terminal_release(record, terminal_lease) == "lost":
@@ -10653,7 +10724,9 @@ class RunManager:
         )
 
     @staticmethod
-    def _apply_live_orders_result(snapshot: SessionSnapshot, result: Round6RaceResult) -> bool:
+    def _apply_live_orders_result(
+        snapshot: SessionSnapshot, result: Round6RaceResult | Round6Readings,
+    ) -> bool:
         """Put a bout's lanes, metrics and verdict on the card. True when it measured something.
 
         The verdict is the engine's, from the lanes' own reads (``round4_race.resolve``);
@@ -10662,31 +10735,59 @@ class RunManager:
 
         order = result.order
         metrics: list[MetricValue] = []
-        for lane_id, outcome in result.outcomes.items():
-            lane = snapshot.lanes[lane_id]
+        participating = set()
+        for lane_id, lane in snapshot.lanes.items():
+            if lane.state == LaneState.NOT_SUPPORTED:
+                continue
+            participating.add(lane_id)
+            outcome = result.outcomes.get(lane_id)
             guardrail = result.guardrails.get(lane_id)
+            if not isinstance(guardrail, Guardrail):
+                guardrail = None
             lane.evidence = {
+                **(dict(outcome.evidence) if outcome else {}),
                 "order_id": order.order_id,
                 "total_cents": order.total_cents,
                 "total_display": f"${order.total_cents / 100:.2f}",
                 "proof_nonce": order.proof_nonce,
                 "commit_ack_ms": result.commit_ack_ms.get(lane_id),
                 "commit_skew_ms": result.commit_skew_ms,
-                "checkout_guardrail_order_id": result.guardrail_order.order_id,
+                "checkout_guardrail_order_id": (
+                    result.guardrail_order.order_id if guardrail else None
+                ),
                 "checkout_guardrail_commit_ms": guardrail.commit_ms if guardrail else None,
                 "checkout_guardrail_read_ms": guardrail.read_ms if guardrail else None,
-                "reads": outcome.reads,
-                "max_read_gap_ms": outcome.max_read_gap_ms,
-                "last_negative_ms": outcome.last_negative_ms,
                 "bell_at": result.rung_at,
                 "protocol": result.protocol,
-                **dict(outcome.evidence),
             }
+            if guardrail is not None:
+                metrics.append(
+                    MetricValue(
+                        spec_id="checkout_verified",
+                        lane_id=lane_id,
+                        value=True,
+                        display_value="SEPARATE CHECKOUT COMMITTED ✓",
+                    )
+                )
+            elif isinstance(result, Round6Readings) and lane_id in result.failed_guardrails:
+                lane.evidence["checkout_guardrail_failed"] = True
+                metrics.append(
+                    MetricValue(spec_id="checkout_verified", lane_id=lane_id, value=False)
+                )
+            if outcome is None:
+                continue
+            lane.evidence.update(
+                reads=outcome.reads,
+                max_read_gap_ms=outcome.max_read_gap_ms,
+                last_negative_ms=outcome.last_negative_ms,
+            )
             lane.attempts = outcome.reads
             if outcome.verified and outcome.elapsed_ms is not None:
                 lane.state = LaneState.VERIFIED
                 lane.elapsed_ms = outcome.elapsed_ms
-                lane.status = "The exact order is in the lakehouse · separate checkout committed"
+                lane.status = "The exact order is in the lakehouse"
+                if guardrail is not None:
+                    lane.status += " · separate checkout committed"
                 lane.error = None
                 lane.verified_at = lane.verified_at or datetime.now(UTC)
                 lane.activity = LaneActivity(phase=Round6Phase.VERIFIED)
@@ -10720,15 +10821,6 @@ class RunManager:
                     display_value="Verified" if outcome.verified else "Not verified",
                 )
             )
-            if guardrail is not None:
-                metrics.append(
-                    MetricValue(
-                        spec_id="checkout_verified",
-                        lane_id=lane_id,
-                        value=True,
-                        display_value="SEPARATE CHECKOUT COMMITTED ✓",
-                    )
-                )
         if result.commit_skew_ms is not None:
             metrics.append(
                 MetricValue(
@@ -10738,6 +10830,22 @@ class RunManager:
                 )
             )
         snapshot.metrics = metrics
+        if set(result.commit_ack_ms) != participating or not round_six_checkouts_verified(
+            snapshot.lanes
+        ):
+            snapshot.comparison = ComparisonSnapshot(
+                kind=ComparisonKind.NOT_COMPARABLE,
+                detail="Round 6's checkouts did not verify on every participating source.",
+            )
+            return False
+        if isinstance(result, Round6Readings):
+            snapshot.comparison = None  # Independent votes, not a race ruling.
+            return False
+        if set(result.outcomes) != participating:
+            snapshot.comparison = ComparisonSnapshot(
+                kind=ComparisonKind.NOT_COMPARABLE, detail="Missing final history vote.",
+            )
+            return False
         snapshot.comparison, measured = _round_six_comparison(
             result,
             snapshot.lanes[COMPETITOR_LANE].name,
@@ -10761,10 +10869,12 @@ class RunManager:
         async with record.lock:
             if record.snapshot.towel is not None:
                 return
+            self._project_race_evidence(record, record.snapshot)
             for lane in record.snapshot.lanes.values():
-                if lane.state in {LaneState.NOT_SUPPORTED, LaneState.VERIFIED}:
+                if lane.state in {LaneState.NOT_SUPPORTED, LaneState.VERIFIED, LaneState.FAILED}:
                     continue
                 lane.state = LaneState.FAILED
+                lane.elapsed_ms = None
                 lane.error = message
                 lane.status = "Round 6 could not be verified"
                 lane.activity = LaneActivity(phase=Round6Phase.FAILED)
@@ -10774,7 +10884,6 @@ class RunManager:
             # errors that carry the real reason and have no log of their own.
             self._log_lane_refusals(record, round_number=6)
             record.snapshot.remembered_result = None
-            record.snapshot.metrics = []
             record.snapshot.comparison = None
             record.snapshot.updated_at = datetime.now(UTC)
             record.armed_at_monotonic = None
@@ -13069,29 +13178,26 @@ class RunManager:
             statement_failure = statement_execution_failure(exc)
             if statement_failure is not None:
                 self._log_bout_refusal(record, exc, round_number=4)
+            record.race_towel_failure = (
+                "Round 4 failed a backstage data check. The operator log has the "
+                "provider diagnosis."
+                if statement_failure is not None
+                else str(exc)
+            )
             await self._await_model_score_terminal(
                 record,
-                self._finish_model_score_failure(
-                    record,
-                    (
-                        "Round 4 failed a backstage data check. The operator log has the "
-                        "provider diagnosis."
-                        if statement_failure is not None
-                        else str(exc)
-                    ),
-                ),
+                self._finish_model_score_failure(record, record.race_towel_failure),
             )
             return
         except Exception as exc:
             self._log_bout_refusal(record, exc, round_number=4)
+            record.race_towel_failure = "Round 4 failed unexpectedly."
             await self._await_model_score_terminal(
                 record,
-                self._finish_model_score_failure(
-                    record,
-                    "Round 4 failed unexpectedly.",
-                ),
+                self._finish_model_score_failure(record, record.race_towel_failure),
             )
             return
+        record.race_towel_result = result
         await self._await_model_score_terminal(
             record,
             self._finish_model_score(record, result),
@@ -13121,7 +13227,10 @@ class RunManager:
             lane.state = phase_states.get(phase, lane.state)
             lane.status = status
             lane.activity = LaneActivity(phase=phase)
-            if elapsed_ms is not None:
+            if phase == Round4Phase.FAILED:
+                lane.elapsed_ms = None
+                lane.error = status
+            elif elapsed_ms is not None:
                 lane.elapsed_ms = (
                     elapsed_ms
                     if phase == Round4Phase.VERIFIED
@@ -13133,6 +13242,10 @@ class RunManager:
             activity = lane.activity.model_dump(mode="json")
             state = lane.state
             elapsed = lane.elapsed_ms
+            terminal = (
+                self._public_snapshot_locked(record).model_dump(mode="json")
+                if phase in {Round4Phase.VERIFIED, Round4Phase.FAILED} else None
+            )
         await record.event_log.publish(
             "lane_update",
             {
@@ -13141,6 +13254,7 @@ class RunManager:
                 "elapsed_ms": elapsed,
                 "status": status,
                 "activity": activity,
+                **({"session": terminal} if terminal is not None else {}),
             },
         )
 
@@ -13152,11 +13266,6 @@ class RunManager:
         async with record.lock:
             if record.snapshot.towel is not None:
                 return
-            if result.resolution.verdict in {Verdict.WIN, Verdict.WITHIN_RESOLUTION}:
-                record.race_towel_comparison, _ = _round_four_comparison(
-                    result, record.snapshot.lanes[COMPETITOR_LANE].name,
-                    has_competitor=True, competitor=record.snapshot.competitor.id,
-                )
         lease_outcome = await self._settle_model_score_terminal_lease(record)
         if lease_outcome == "lost":
             await self._finish_model_score_lease_loss(record)
@@ -13219,10 +13328,12 @@ class RunManager:
             if record.model_score_terminal_published or record.snapshot.towel is not None:
                 return
             failed_at = datetime.now(UTC)
+            self._project_race_evidence(record, record.snapshot)
             for lane in record.snapshot.lanes.values():
-                if lane.state in {LaneState.NOT_SUPPORTED, LaneState.VERIFIED}:
+                if lane.state in {LaneState.NOT_SUPPORTED, LaneState.VERIFIED, LaneState.FAILED}:
                     continue
                 lane.state = LaneState.FAILED
+                lane.elapsed_ms = None
                 lane.error = message
                 lane.status = "Round 4 could not be verified"
                 lane.activity = LaneActivity(phase=Round4Phase.FAILED)
@@ -13234,6 +13345,7 @@ class RunManager:
             # typed errors that carry the real reason and have no log of their own.
             self._log_lane_refusals(record, round_number=4)
             record.snapshot.remembered_result = None
+            record.snapshot.comparison = None
             record.snapshot.redo = None
             record.snapshot.updated_at = failed_at
             record.armed_at_monotonic = None
@@ -13297,7 +13409,7 @@ class RunManager:
     @staticmethod
     def _apply_model_score_result(
         snapshot: SessionSnapshot,
-        result: Round4RaceResult,
+        result: Round4RaceResult | Round4Readings,
     ) -> bool:
         """Put a bout's lanes, metrics and verdict on the card. True when it measured something.
 
@@ -13307,23 +13419,32 @@ class RunManager:
 
         update = result.update
         metrics: list[MetricValue] = []
-        for lane_id, outcome in result.outcomes.items():
-            lane = snapshot.lanes[lane_id]
-            evidence: dict[str, Any] = {
+        for lane_id, lane in snapshot.lanes.items():
+            if lane.state == LaneState.NOT_SUPPORTED:
+                continue
+            outcome = result.outcomes.get(lane_id)
+            if outcome is None and result.commit is None:
+                continue
+            # The committed change identifies both lanes even if only the
+            # competitor has read it. Only the verifier's vote stops a clock.
+            lane.evidence = {
+                **(dict(outcome.evidence) if outcome else {}),
                 "primary_key": update.entity_id,
                 "score": update.score,
                 "model_version": update.model_version,
                 "proof_nonce": update.proof_nonce,
-                "delta_version": result.commit.version,
-                "delta_commit_time": result.commit.committed_at,
-                "reads": outcome.reads,
-                "max_read_gap_ms": outcome.max_read_gap_ms,
-                "last_negative_ms": outcome.last_negative_ms,
+                "delta_version": result.commit.version if result.commit else None,
+                "delta_commit_time": result.commit.committed_at if result.commit else None,
                 "bell_at": result.bell.rung_at,
                 "protocol": result.protocol,
-                **dict(outcome.evidence),
             }
-            lane.evidence = evidence
+            if outcome is None:
+                continue
+            lane.evidence.update(
+                reads=outcome.reads,
+                max_read_gap_ms=outcome.max_read_gap_ms,
+                last_negative_ms=outcome.last_negative_ms,
+            )
             lane.attempts = outcome.reads
             if outcome.verified and outcome.elapsed_ms is not None:
                 lane.state = LaneState.VERIFIED
@@ -13362,7 +13483,8 @@ class RunManager:
                     display_value="Verified" if outcome.verified else "Not verified",
                 )
             )
-        sync_ms = result.outcomes[LAKEBASE_LANE].evidence.get("managed_availability_ms")
+        lakebase = result.outcomes.get(LAKEBASE_LANE)
+        sync_ms = lakebase.evidence.get("managed_availability_ms") if lakebase else None
         if isinstance(sync_ms, int | float):
             metrics.append(
                 MetricValue(
@@ -13372,14 +13494,23 @@ class RunManager:
                     display_value=f"{float(sync_ms) / 1000:.2f} s",
                 )
             )
-        metrics.append(
-            MetricValue(
-                spec_id="delta_commit_version",
-                value=result.commit.version,
-                display_value=str(result.commit.version),
+        if result.commit is not None:
+            metrics.append(
+                MetricValue(
+                    spec_id="delta_commit_version",
+                    value=result.commit.version,
+                    display_value=str(result.commit.version),
+                )
             )
-        )
         snapshot.metrics = metrics
+        if result.commit is None:
+            snapshot.comparison = ComparisonSnapshot(
+                kind=ComparisonKind.NOT_COMPARABLE, detail="Delta commit not confirmed.",
+            )
+            return False
+        if isinstance(result, Round4Readings):
+            snapshot.comparison = None
+            return False  # Never infer interval resolution from progress clocks.
         snapshot.comparison, measured = _round_four_comparison(
             result,
             snapshot.lanes[COMPETITOR_LANE].name,

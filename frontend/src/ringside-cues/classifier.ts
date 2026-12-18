@@ -1,7 +1,7 @@
 import type { CustomerCorner, DemoSession, LaneId, PersonaId } from '../api/types'
 import { byCompetitor, competitorCloud, scalesToZero } from '../competitor-kind'
 import { modelScoreEvidence, roundFourStackLabel } from '../round4'
-import { roundSixStackLabel } from '../round6'
+import { confirmedRoundSixCheckout, isRoundSix, roundSixStackLabel } from '../round6'
 import {
   roundFiveBellRuntime,
   roundFiveHasComparison,
@@ -141,12 +141,10 @@ function comparisonFor(session: DemoSession): ContractComparison | null {
   return null
 }
 
-function sessionEvidence(session: DemoSession) {
+function sessionEvidence(session: DemoSession, missingCheckout: boolean) {
   const roundFive = session.round.id === 'survive_connection_spike'
-  // Rounds 4 and 6 score each lane's own clock, bell to its exact read: a lane is only
-  // verified when its verifier read that exact row back, so it needs no guardrail
-  // here. Round 6's separate checkout is the server's to enforce, and a bout whose
-  // checkout did not read back fails there rather than reaching this screen verified.
+  // A Round 6 history read can finish before the independent checkout.
+  // Keep that clock even when the checkout cannot support a ruling.
   const lakebaseExactMs = roundFive
     ? roundFiveExactPrimaryMs(session, 'lakebase')
     : verifiedElapsed(session, 'lakebase')
@@ -173,7 +171,8 @@ function sessionEvidence(session: DemoSession) {
       notSupported: session.lanes.competitor.state === 'not_supported',
     },
     capabilityGap,
-    guardrailFailure: roundFiveGuardrailFailed,
+    guardrailFailure: roundFiveGuardrailFailed
+      || (missingCheckout && (lakebaseExactMs !== null || competitorExactMs !== null)),
     cleanupFailure: Boolean(
       session.towel?.cleanup_failure
       || session.round5_setup?.cleanup_failure
@@ -185,6 +184,12 @@ function sessionEvidence(session: DemoSession) {
 
 function sessionContractVerified(session: DemoSession): boolean {
   if (session.state === 'failed' && session.cooldown?.state !== 'failed') return false
+  if (isRoundSix(session) && session.state === 'towelled') {
+    if (!session.towel) return false
+    if (session.comparison?.kind === 'measured' || session.comparison?.kind === 'tie') {
+      return session.towel.retains_normal_result === true
+    }
+  }
   switch (session.round.id) {
     case 'wake_idle_app':
       return session.lanes.competitor.state === 'not_supported'
@@ -224,6 +229,9 @@ function outcomeIdFor(
   const timedTowel = towelCutoffMs(session) !== null
 
   if (decision.status === 'cleanup_failure') return 'cleanup_failed'
+  if (isRoundSix(session) && !decision.contractComplete && evidence.laneShape === 'both_exact_verified') {
+    return 'no_result'
+  }
 
   switch (session.round.id) {
     case 'wake_idle_app':
@@ -368,6 +376,7 @@ function outcomeHeadline(
       : 'NO DECLARED WINNER · COMPARISON INCOMPLETE · MARGIN N/A'
   }
   if (decision.status === 'guardrail_failure') {
+    if (isRoundSix(session)) return 'SECOND CHECKOUT UNCONFIRMED · NO DECLARED WINNER · MARGIN N/A'
     return 'PRIMARY PROOF OBSERVED · REQUIRED GUARDRAIL NOT VERIFIED · NO DECLARED WINNER · MARGIN N/A'
   }
   if (decision.status === 'no_verified_evidence') {
@@ -439,29 +448,55 @@ export interface ClassifiedSessionOutcome extends RoundContractDecision {
 }
 
 export function classifyOutcome(session: DemoSession): ClassifiedSessionOutcome {
-  const evidence = sessionEvidence(session)
+  const roundSix = isRoundSix(session)
+  const missingCheckout = roundSix && confirmedRoundSixCheckout(session) === null
+  const evidence = sessionEvidence(session, missingCheckout)
   const decision = resolveRoundContract({
     roundId: session.round.id,
     evidence,
     comparison: comparisonFor(session),
-    roundContractVerified: sessionContractVerified(session),
+    roundContractVerified: !missingCheckout && !(roundSix && session.failure)
+      && sessionContractVerified(session),
     terminal:
       session.state === 'verified'
       || session.state === 'failed'
       || session.state === 'towelled',
-    towelled: session.state === 'towelled' && Boolean(session.towel),
+    // A Round 6 towel needs the engine's ruling; a floor alone cannot award it.
+    towelled: session.state === 'towelled' && Boolean(session.towel)
+      && (!roundSix || session.comparison != null),
     recordNoEvidence: Boolean(session.towel),
   })
-  const outcome = getResultLine(
+  const line = getResultLine(
     session.round.id,
     outcomeIdFor(session, decision),
     session.competitor.id,
   )
   return {
     ...decision,
-    outcome,
+    outcome: roundSix && !decision.contractComplete && line.outcome_id !== 'towel_no_verified_lane'
+      ? { ...line, text: incompleteRoundSixResult(session, decision, missingCheckout) }
+      : line,
     headline: outcomeHeadline(session, decision),
   }
+}
+
+function incompleteRoundSixResult(
+  session: DemoSession,
+  decision: RoundContractDecision,
+  missingCheckout: boolean,
+): string {
+  const facts = ['No result.']
+  for (const id of ['lakebase', 'competitor'] as const) {
+    const lane = decision.evidence[id]
+    if (lane.notSupported) continue
+    const name = roundSixStackLabel(session, id)
+    facts.push(lane.exactMs === null
+      ? `${name} had no confirmed Delta read.`
+      : `${name} delivered the order to Delta in ${seconds(lane.exactMs)}.`)
+  }
+  if (missingCheckout) facts.push('The separate checkout was not confirmed on every participating source.')
+  if (decision.status === 'cleanup_failure') facts.push('Cleanup also failed.')
+  return [...facts, 'No winner or margin was declared.'].join(' ')
 }
 
 export function classifyRingsideOutcome(session: DemoSession): ResultLineRecord {
@@ -708,7 +743,9 @@ export function buildRingsideBriefing(
   }))
   return {
     result: resultLine(session, classified),
-    why: role.why,
+    why: isRoundSix(session) && !classified.contractComplete && personaId === 'application_owner'
+      ? 'The separate checkout tests whether the app can still take orders while analytics reads the data. It is not a load test.'
+      : role.why,
     lenses,
     ask: role.ask,
     outcomeId: classified.outcome.outcome_id,
