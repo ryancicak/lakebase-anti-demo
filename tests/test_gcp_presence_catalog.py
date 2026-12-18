@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -19,6 +24,8 @@ from server.reconcile import (
     PRESENCE_NEVER_CHECKED,
     PRESENCE_PRESENT,
     PRESENCE_UNVERIFIED,
+    InstallationPresence,
+    ReconciliationReport,
 )
 
 R1, R2, R3, R4, R5, R6 = RoundId
@@ -97,7 +104,6 @@ async def test_a_forced_recheck_does_not_reopen_round_three_while_waiting(monkey
     google = FakeGoogle(manifest)
     monkeypatch.setattr("server.gcp_runtime.app_gcp_client", lambda _: google)
     monkeypatch.setattr(lifecycle, "load_manifest", lambda: manifest)
-    monkeypatch.setattr(selfheal, "_OBSERVED", (0.0, None))
     lifecycle.reset_installation_presence_cache()
     assert (await selfheal.observe_presence())[0].state == PRESENCE_PRESENT
 
@@ -116,6 +122,167 @@ async def test_a_forced_recheck_does_not_reopen_round_three_while_waiting(monkey
     google.gone.clear()
     fresh, _age = await selfheal.observe_presence(force=True)
     assert fresh.state == PRESENCE_PRESENT and api._catalog_presence("gcp") is fresh
+
+
+@asynccontextmanager
+async def _delayed_sweep(monkeypatch):
+    """Hold the first worker after it has read the inventory, before it can publish."""
+    measured = threading.Event()
+    release = threading.Event()
+    sweep = lifecycle._observe_installation_presence
+
+    def hold_first(manifest):
+        result = sweep(manifest)
+        if not measured.is_set():
+            measured.set()
+            assert release.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(lifecycle, "_observe_installation_presence", hold_first)
+    pending = asyncio.create_task(lifecycle.installation_presence_async())
+    try:
+        assert await asyncio.to_thread(measured.wait, 5)
+        yield pending
+    finally:
+        release.set()
+        await pending
+
+
+@pytest.mark.parametrize("force", [False, True])
+async def test_a_late_healthy_sweep_cannot_reopen_a_newer_loss(monkeypatch, force) -> None:
+    manifest = _installation()
+    google = FakeGoogle(manifest)
+    monkeypatch.setattr("server.gcp_runtime.app_gcp_client", lambda _: google)
+    monkeypatch.setattr(lifecycle, "load_manifest", lambda: manifest)
+    lifecycle.reset_installation_presence_cache()
+
+    async with _delayed_sweep(monkeypatch) as pending:
+        google.gone.add("r3-src")
+        loss, _ = await selfheal.observe_presence(force=force)
+        assert loss.affected_rounds == {R3}
+
+    assert pending.result() is loss
+    assert api._catalog_presence("gcp") is loss
+    assert (await selfheal.observe_presence())[0] is loss
+    assert not selfheal.build_offer(loss, selfheal.ManifestState(exists=True)).offered
+    async with _client() as client:
+        assert (await _catalog(client))[R3]["availability"] == "unavailable"
+
+
+async def test_a_late_worker_cannot_clear_or_renew_a_retained_loss(monkeypatch) -> None:
+    manifest = _installation()
+    google = FakeGoogle(manifest, gone=("r3-src",))
+    monkeypatch.setattr("server.gcp_runtime.app_gcp_client", lambda _: google)
+    monkeypatch.setattr(lifecycle, "load_manifest", lambda: manifest)
+    lifecycle.reset_installation_presence_cache()
+    loss = lifecycle.installation_presence()
+    assert loss.affected_rounds == {R3}
+
+    google.gone.clear()
+    lifecycle.reset_installation_presence_cache(rechecking=True)
+    async with _delayed_sweep(monkeypatch) as pending:
+        lifecycle.reset_installation_presence_cache(rechecking=True)
+
+    assert pending.result() is loss
+    assert api._catalog_presence("gcp") is loss
+    assert (await selfheal.observe_presence())[0].state == PRESENCE_PRESENT
+
+
+@pytest.mark.parametrize("rechecking", [False, True])
+async def test_reset_without_a_verdict_discards_the_pending_report(monkeypatch, rechecking) -> None:
+    report = ReconciliationReport(run_id="old")
+    monkeypatch.setattr(lifecycle, "load_manifest", lambda: SimpleNamespace(cloud="aws"))
+    monkeypatch.setattr(lifecycle, "reconcile_live", lambda *_: report)
+    lifecycle.reset_installation_presence_cache()
+    async with _delayed_sweep(monkeypatch) as pending:
+        lifecycle.reset_installation_presence_cache(rechecking=rechecking)
+
+    assert pending.result().state == PRESENCE_NEVER_CHECKED
+    assert lifecycle.last_installation_presence() is None
+    assert lifecycle.cached_installation_report() is None
+
+
+async def test_a_superseded_sweep_cannot_borrow_another_clouds_verdict(monkeypatch) -> None:
+    manifest = _installation()
+    google = FakeGoogle(manifest, gone=("r3-src",))
+    monkeypatch.setattr("server.gcp_runtime.app_gcp_client", lambda _: google)
+    monkeypatch.setattr(lifecycle, "load_manifest", lambda: manifest)
+    report = ReconciliationReport(run_id="new")
+    monkeypatch.setattr(lifecycle, "reconcile_live", lambda *_: report)
+    lifecycle.reset_installation_presence_cache()
+
+    async with _delayed_sweep(monkeypatch) as pending:
+        current = await lifecycle.installation_presence_async(manifest=SimpleNamespace(cloud="aws"))
+    assert pending.result() == InstallationPresence(PRESENCE_NEVER_CHECKED, cloud="gcp")
+    assert lifecycle.last_installation_presence() is current
+    assert lifecycle.cached_installation_report() is report
+    assert lifecycle.installation_presence(manifest=manifest).affected_rounds == {R3}
+    assert lifecycle.cached_installation_report() is None
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_a_late_banner_cannot_republish_an_invalidated_recovery_offer(
+    monkeypatch, replace
+) -> None:
+    """The worker finished before the reset; its coroutine resumes only afterwards."""
+    missing = InstallationPresence(PRESENCE_MISSING, sealed=1, absent=1)
+    present = InstallationPresence(PRESENCE_PRESENT, sealed=1)
+    answers = iter((missing, present))
+    monkeypatch.setattr(
+        lifecycle,
+        "_observe_installation_presence",
+        lambda _: (next(answers), None, lifecycle.INSTALLATION_PRESENCE_TTL_SECONDS),
+    )
+    measured, release = asyncio.Event(), asyncio.Event()
+    real = selfheal.installation_presence_async
+
+    async def delay_first():
+        result = await real()
+        if not measured.is_set():
+            measured.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(selfheal, "installation_presence_async", delay_first)
+    pending = asyncio.create_task(selfheal.observe_presence(force=True))
+    try:
+        await asyncio.wait_for(measured.wait(), timeout=5)
+        if replace:
+            assert (await selfheal.observe_presence(force=True))[0] is present
+        else:
+            lifecycle.reset_installation_presence_cache()
+    finally:
+        release.set()
+        late, _ = await pending
+
+    assert late.state == (PRESENCE_PRESENT if replace else PRESENCE_NEVER_CHECKED)
+    assert not selfheal.build_offer(late, selfheal.ManifestState(exists=True)).offered
+    assert (await selfheal.observe_presence())[0] is present
+
+
+async def test_banner_uses_the_sweeps_age_and_both_expiries(monkeypatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(lifecycle, "time", SimpleNamespace(monotonic=lambda: now))
+    manifest = _installation()
+    google = FakeGoogle(manifest, refused="get_bucket")
+    monkeypatch.setattr("server.gcp_runtime.app_gcp_client", lambda _: google)
+    monkeypatch.setattr(lifecycle, "load_manifest", lambda: manifest)
+    lifecycle.reset_installation_presence_cache()
+
+    failed = lifecycle.installation_presence()
+    assert failed.state == PRESENCE_UNVERIFIED
+    google.refused = None
+    google.gone.add("r3-src")
+    now += lifecycle.INSTALLATION_PRESENCE_FAILURE_TTL_SECONDS - 1
+    assert await selfheal.observe_presence() == (failed, now - 100.0)
+    now += 1
+    loss, _ = await selfheal.observe_presence()
+    assert loss.affected_rounds == {R3}
+    google.gone.clear()
+    now += lifecycle.INSTALLATION_PRESENCE_TTL_SECONDS - 1
+    assert (await selfheal.observe_presence())[0] is loss
+    now += 1
+    assert (await selfheal.observe_presence())[0].state == PRESENCE_PRESENT
 
 
 @pytest.mark.parametrize(

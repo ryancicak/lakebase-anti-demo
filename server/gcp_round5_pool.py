@@ -68,7 +68,7 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -321,6 +321,35 @@ async def _switch_answered(switch: asyncio.Future[Any]) -> bool:
     return True
 
 
+async def _drain_probes(*tasks: asyncio.Task[Any]) -> None:
+    """A further cancellation must not detach a worker or interrupt sibling cleanup."""
+
+    drain = asyncio.gather(*tasks, return_exceptions=True)
+    cancelled = None
+    while not drain.done():
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+
+
+async def run_probe[T](probe: Callable[[threading.Event], T]) -> T:
+    """Stop a superseded probe's waits, then join any in-flight provider call."""
+
+    cancel = threading.Event()
+    worker = asyncio.create_task(asyncio.to_thread(probe, cancel))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Cancelling to_thread alone cannot stop its worker. A submitted metadata
+        # write, in particular, must finish under the VM lock before handoff.
+        cancel.set()
+        await _drain_probes(worker)
+        raise
+
+
 class AlloyDbPool:
     """The r5 instance's managed pool: switched on at the bell, proved off between bouts."""
 
@@ -376,17 +405,15 @@ class AlloyDbPool:
     async def _ask_gate(self) -> dict[str, Any]:
         """The runner's one exact transaction through the pool, or its refusal."""
 
-        cancel = threading.Event()
         args = self._channel, self._runner, self._spec.as_request()
-        try:
+
+        def probe(cancel: threading.Event) -> dict[str, Any]:
             if self._gate is not None:
-                return await asyncio.to_thread(self._gate, *args)
-            return await asyncio.to_thread(runner_gate, *args, cancel_event=cancel)
-        except asyncio.CancelledError:
-            # Cancelling to_thread doesn't stop its worker. An obsolete refresh
-            # must not keep the VM's request lock while the timed gate queues.
-            cancel.set()
-            raise
+                return self._gate(*args)
+            return runner_gate(*args, cancel_event=cancel)
+
+        try:
+            return await run_probe(probe)
         except RunnerInstallError as exc:
             raise PoolSetupError(f"the competitor runner's gate did not answer: {exc}") from exc
 
@@ -1075,11 +1102,43 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
                 # AWS's "temporarily absent from SSM": retried, never a configuration fault.
                 raise ConnectionSpikeLiveTransientError(
                     f"Round 5's {lane} runner VM is not running with its watcher ready")
+        return await self._prove_warm(
+            clients, cleaned_bout_id, allow_reset=self._warm_context is None)
+
+    async def refresh_with_dispatch(
+        self, generation: int, refresh_lane: Callable[[str], Coroutine[Any, Any, datetime]],
+        *, cleaned_bout_id: str | None,
+    ) -> tuple[GcpWarmSetupContext, dict[str, datetime]]:
+        """Each lane's dispatch preflight checks its watcher for this refresh only."""
+
+        async def check_instance() -> GcpSetupClients:
+            clients = await self._assumed_clients(f"warm-{generation}")
+            self._require_sealed_instance(await run_probe(lambda _: self._pool.read_instance()))
+            return clients
+
+        instance = asyncio.create_task(check_instance())
+        lanes = {lane: asyncio.create_task(refresh_lane(lane))
+                 for lane in self.config.runner_vm_names}
+        checks = (instance, *lanes.values())
+        try:
+            await asyncio.gather(*(asyncio.shield(task) for task in checks))
+        except BaseException:
+            # gather alone leaves siblings running after the first failure. Cancel
+            # once, drain them all and preserve the exact error for the provider.
+            for task in checks:
+                task.cancel()
+            await _drain_probes(*checks)
+            raise
+        # No gate or context change until both live watcher checks have succeeded.
+        context = await self._prove_warm(instance.result(), cleaned_bout_id, allow_reset=False)
+        return context, {lane: task.result() for lane, task in lanes.items()}
+
+    async def _prove_warm(self, clients: GcpSetupClients, cleaned_bout_id: str | None, *,
+                          allow_reset: bool) -> GcpWarmSetupContext:
         # A refresh on an already warm engine can overlap a claim of the old capsule.
         # Only an initial warm or a fenced cleanup can safely switch the pool off.
         await self._discover_orphaned_addons(clients, "", include_legacy=False,
-                                             bout_id=cleaned_bout_id,
-                                             allow_reset=self._warm_context is None)
+                                             bout_id=cleaned_bout_id, allow_reset=allow_reset)
         context = GcpWarmSetupContext(clients=clients, observed_at=self._clock())
         self._warm_context = context  # type: ignore[assignment]
         return context
@@ -1453,5 +1512,6 @@ __all__ = [
     "PooledPathStart",
     "PooledPathTimings",
     "pool_state",
+    "run_probe",
     "wake_failure",
 ]

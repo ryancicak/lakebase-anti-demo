@@ -34,6 +34,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -73,6 +74,7 @@ from .gcp_round5_pool import (
     LakebaseWake,
     LakebaseWakeError,
     PoolGateSpec,
+    run_probe,
 )
 from .gcp_round5_runner import (
     GCP_RUNNER_PATH,
@@ -375,13 +377,17 @@ class GcpConnectionSpikeAdapter(LiveConnectionSpikeAdapter):
             expires_at=self._clock() + timedelta(seconds=CAPSULE_LIFETIME_SECONDS))
 
     async def _preflight_runner(self, clients: Any) -> None:
-        ready = await asyncio.to_thread(self._channel.watcher_ready,
-                                        self.config.runner_instance_id)
-        if ready is None:
+        vm = self.config.runner_instance_id
+
+        def check(cancel: threading.Event) -> str | None:
+            if isinstance(self._channel, RunnerChannel):
+                return self._channel.watcher_ready(vm, cancel_event=cancel)
+            return self._channel.watcher_ready(vm)
+
+        if await run_probe(check) is None:
             # AWS's "temporarily absent from SSM": retried, never a configuration fault.
             raise ConnectionSpikeLiveTransientError(
-                f"Round 5's runner VM {self.config.runner_instance_id} is not running with its "
-                "watcher ready")
+                f"Round 5's runner VM {vm} is not running with its watcher ready")
 
     async def _preflight_targets(self, rds: Any, *,
                                  targets: Sequence[ConnectionSpikeTarget] | None = None) -> None:
@@ -572,10 +578,10 @@ class GcpRound5WarmProvider(LiveRound5WarmProvider):
 
     #: How long before a READY capsule's launch-margin cliff the coordinator's keep-alive starts
     #: refreshing it (AWS and Azure state nothing and get the 60 s
-    #: `round5_warm.RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS`). Google's refresh is the setup
-    #: orchestrator's warm, whose database-only proof asks the competitor runner's gate, beside
-    #: each lane's runner check, all through the runners' metadata request channel, one request
-    #: at a time per VM. It took about 66 to 70 s on the live installation (FINDINGS 64), so a
+    #: `round5_warm.RUNNER_CREDENTIAL_REFRESH_LEAD_SECONDS`). Google's refresh checks each
+    #: lane's watcher, then asks the competitor runner's gate for the database-only proof.
+    #: They share a guest-read budget per VM. A refresh took about 66 to 70 s on the live
+    #: installation before the watcher checks were shared (FINDINGS 64), so a
     #: 60 s lead lets the capsule pass its cliff 6 to 10 s before the new one is published. 240 s
     #: is about three and a half times that refresh, and still far inside a capsule's launchable
     #: life (its control context's 3600 s less the 1860 s launch margin: 29 minutes), so a

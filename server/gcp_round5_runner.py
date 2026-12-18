@@ -746,9 +746,9 @@ def _request_lock(zone: str, vm: str) -> threading.Lock:
         return _REQUEST_LOCKS.setdefault((zone, vm), threading.Lock())
 
 
-def _check_gate_cancelled(cancel_event: threading.Event | None) -> None:
+def _check_probe_cancelled(cancel_event: threading.Event | None) -> None:
     if cancel_event is not None and cancel_event.is_set():
-        raise CancelledError("Round 5 runner gate superseded")
+        raise CancelledError("Round 5 runner probe superseded")
 
 
 class _GuestReadExpired(Exception):
@@ -838,8 +838,10 @@ class RunnerChannel:
     def zone(self) -> str:
         return self._zone
 
-    def attributes(self, vm: str) -> dict[str, str]:
-        for values in self._reads(vm, bound_seconds=WATCHER_ATTESTATION_BOUND_SECONDS):
+    def attributes(self, vm: str, *,
+                   cancel_event: threading.Event | None = None) -> dict[str, str]:
+        for values in self._reads(vm, bound_seconds=WATCHER_ATTESTATION_BOUND_SECONDS,
+                                  cancel_event=cancel_event):
             if values is not None:
                 return values
         raise RunnerTimeoutError(f"Round 5 runner {vm}'s guest attributes did not answer")
@@ -855,7 +857,7 @@ class RunnerChannel:
         def before_send() -> float:
             nonlocal admitted
             while True:
-                _check_gate_cancelled(cancel_event)
+                _check_probe_cancelled(cancel_event)
                 now = self._clock()
                 if now >= deadline:
                     raise _GuestReadExpired
@@ -864,7 +866,7 @@ class RunnerChannel:
                     admitted = True
                     return deadline - now
                 # Another channel may take the slot while we wait. Never hold the budget
-                # lock here. A cancelled gate must wake even during a long Retry-After.
+                # lock here. A cancelled probe must wake even during a long Retry-After.
                 pause = min(delay, deadline - now)
                 if cancel_event is not None and self._sleep is time.sleep:
                     cancel_event.wait(pause)
@@ -872,7 +874,7 @@ class RunnerChannel:
                     self._sleep(pause)
 
         while self._clock() < deadline:
-            _check_gate_cancelled(cancel_event)
+            _check_probe_cancelled(cancel_event)
             admitted = False
             try:
                 if isinstance(self._api, GcpClient):
@@ -904,7 +906,7 @@ class RunnerChannel:
                             "(HTTP 429); still waiting within the original deadline")
                     yield None
                 continue
-            _check_gate_cancelled(cancel_event)
+            _check_probe_cancelled(cancel_event)
             if self._clock() > deadline:
                 return
             reminted = False
@@ -914,12 +916,14 @@ class RunnerChannel:
         instance = self._api.get_compute_instance(self._zone, vm)
         return instance is not None and str(instance.get("status") or "") == "RUNNING"
 
-    def watcher_ready(self, vm: str) -> str | None:
+    def watcher_ready(self, vm: str, *,
+                      cancel_event: threading.Event | None = None) -> str | None:
         """The watcher's boot and pid, or None while no watcher has attested on this VM."""
 
+        _check_probe_cancelled(cancel_event)
         if not self.vm_running(vm):
             return None
-        return self.attributes(vm).get(WATCHER_READY_KEY) or None
+        return self.attributes(vm, cancel_event=cancel_event).get(WATCHER_READY_KEY) or None
 
     def watcher_attested(self, vm: str, gcp_sha256: str, *, bound_seconds: float) -> str:
         """Wait for the watcher's attestation of the Google files `gcp_sha256` names, and return
@@ -1016,7 +1020,7 @@ class RunnerChannel:
         request_id = f"{kind}-{secrets.token_hex(6)}"
         lock = _request_lock(self._zone, vm)
         while True:
-            _check_gate_cancelled(cancel_event)
+            _check_probe_cancelled(cancel_event)
             if lock.acquire(timeout=0.1 if cancel_event is not None else -1):
                 break
         try:
@@ -1025,7 +1029,7 @@ class RunnerChannel:
             if kind == "gate":
                 request["reply_key"] = GATE_REPLY_KEY
             body = json.dumps(request, sort_keys=True, separators=(",", ":"))
-            _check_gate_cancelled(cancel_event)
+            _check_probe_cancelled(cancel_event)
             operation = self._api.set_metadata_item(self._zone, vm, REQUEST_KEY, body)
             _wait_compute(self._api, vm, operation, stage="request metadata",
                           bound_seconds=METADATA_OPERATION_BOUND_SECONDS)
@@ -1056,12 +1060,12 @@ def runner_gate(channel: RunnerChannel, vm_name: str, spec: Mapping[str, Any], *
     `concurrent.futures.CancelledError`; it never supplies a gate verdict.
     """
 
-    _check_gate_cancelled(cancel_event)
+    _check_probe_cancelled(cancel_event)
     options = ({"cancel_event": cancel_event}
                if cancel_event is not None and isinstance(channel, RunnerChannel) else {})
     reply = channel.request(vm_name, "gate", json.dumps(dict(spec), sort_keys=True),
                             bound_seconds=bound_seconds, **options)
-    _check_gate_cancelled(cancel_event)
+    _check_probe_cancelled(cancel_event)
     if reply.status != 0:
         raise RunnerInstallError(f"Round 5 runner {vm_name}'s gate request failed: "
                                  f"{reply.stderr[-160:]}")

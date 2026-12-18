@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -419,12 +420,16 @@ def config() -> GcpRound5SetupConfig:
 
 async def test_a_cancelled_refresh_releases_its_worker_from_the_guest_reply_wait(monkeypatch):
     loop = asyncio.get_running_loop()
-    entered, released = asyncio.Event(), asyncio.Event()
+    entered, stopping = asyncio.Event(), asyncio.Event()
+    finish, released = threading.Event(), threading.Event()
 
     def wait_on_guest(_channel, _vm, _spec, *, cancel_event):
         loop.call_soon_threadsafe(entered.set)
         if cancel_event.wait(3):
-            loop.call_soon_threadsafe(released.set)
+            loop.call_soon_threadsafe(stopping.set)
+            # A metadata write already submitted must finish under the VM lock.
+            if finish.wait(3):
+                released.set()
 
     monkeypatch.setattr(gcp_round5_pool, "runner_gate", wait_on_guest)
     gcp = FakeGcp()
@@ -435,9 +440,16 @@ async def test_a_cancelled_refresh_releases_its_worker_from_the_guest_reply_wait
     probe = asyncio.create_task(managed._ask_gate())
     await asyncio.wait_for(entered.wait(), 1)
     probe.cancel()
+    try:
+        await asyncio.wait_for(stopping.wait(), 1)
+        probe.cancel()  # A shutdown racing the original cancellation cannot detach the worker.
+        await asyncio.sleep(0)
+        assert not probe.done()
+    finally:
+        finish.set()
     with pytest.raises(asyncio.CancelledError):
         await probe
-    await asyncio.wait_for(released.wait(), 1)
+    assert released.is_set()
 
 
 def build(gcp: FakeGcp, journal: MemoryJournal | None = None,
@@ -1189,8 +1201,8 @@ def test_every_override_still_replaces_a_method_of_awss_orchestrator() -> None:
 
     overrides = {name for name, value in vars(GcpConnectionSpikeSetupOrchestrator).items()
                  if callable(value) and not name.startswith("__")}
-    gcp_only = {"_require_sealed_instance", "_observed", "_switch_on", "_inspect_pool",
-                "_reset_pool", "_validate"}
+    gcp_only = {"refresh_with_dispatch", "_prove_warm", "_require_sealed_instance",
+                "_observed", "_switch_on", "_inspect_pool", "_reset_pool", "_validate"}
     missing = sorted(name for name in overrides - gcp_only
                      if not hasattr(LiveConnectionSpikeSetupOrchestrator, name))
     assert missing == []

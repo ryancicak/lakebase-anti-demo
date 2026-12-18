@@ -88,6 +88,7 @@ from .posted_usage import PRICE_TABLE, USAGE_TABLE
 from .reconcile import (
     ORPHAN_EPHEMERAL,
     PRESENCE_MISSING,
+    PRESENCE_NEVER_CHECKED,
     PRESENCE_PRESENT,
     PRESENCE_UNVERIFIED,
     TAG_RUN_ID,
@@ -1311,14 +1312,53 @@ _INSTALLATION_PRESENCE: tuple[float, InstallationPresence | None, Reconciliation
     None,
     None,
 )
+# Order by start, not completion. A hung newer read need not hide an earlier answer,
+# but a published answer (or a reset) fences every older worker. Never lock over I/O.
+_PRESENCE_LOCK = threading.Lock()
+_PRESENCE_STARTED = 0
+_PRESENCE_PUBLISHED = 0
+_PRESENCE_CHECKED_AT = 0.0
 
 
 def reset_installation_presence_cache(*, rechecking: bool = False) -> None:
     """Expire the sweep. A recheck must not briefly reopen a round with a known GCP loss."""
-    global _INSTALLATION_PRESENCE
-    last = _INSTALLATION_PRESENCE[1]
-    retain = rechecking and last is not None and last.round_scoped
-    _INSTALLATION_PRESENCE = (0.0, last if retain else None, None)
+    global _INSTALLATION_PRESENCE, _PRESENCE_PUBLISHED
+    with _PRESENCE_LOCK:
+        _PRESENCE_PUBLISHED = _PRESENCE_STARTED
+        last = _INSTALLATION_PRESENCE[1]
+        retain = rechecking and last is not None and last.round_scoped
+        _INSTALLATION_PRESENCE = (0.0, last if retain else None, None)
+
+
+def _fresh_installation_presence(
+    manifest: DemoManifest | None, now: float
+) -> InstallationPresence | None:
+    expires_at, cached, _ = _INSTALLATION_PRESENCE
+    if cached is None or now >= expires_at:
+        return None
+    if manifest is not None and installation_cloud(manifest) != cached.cloud:
+        return None
+    return cached
+
+
+def installation_observation_after(
+    sweep: InstallationPresence,
+) -> tuple[InstallationPresence, float]:
+    """Recheck a worker's answer against the published verdict and its actual age.
+
+    A reset can leave no answer at all. Only GCP retains evidence during a recheck,
+    for round availability; an expired verdict must never authorize a paid recovery.
+    """
+    with _PRESENCE_LOCK:
+        expires_at, last, _ = _INSTALLATION_PRESENCE
+        now = time.monotonic()
+        if (
+            last is not None
+            and last.cloud == sweep.cloud
+            and (now < expires_at or last.round_scoped)
+        ):
+            return last, now - _PRESENCE_CHECKED_AT
+        return InstallationPresence(PRESENCE_NEVER_CHECKED, cloud=sweep.cloud), 0.0
 
 
 def _observe_installation_presence(
@@ -1510,19 +1550,28 @@ def installation_presence(*, manifest: DemoManifest | None = None) -> Installati
     """Whether the sealed residents are still in the installation's AWS account, Azure resource
     group or Google Cloud project.
 
-    Safe to call from anywhere, including a request path: at most one sweep per
-    `INSTALLATION_PRESENCE_TTL_SECONDS`, and it cannot raise. Reads only --
-    nothing here writes a manifest, deletes anything, or takes the generation
-    lock, so it stays inside the D9 boundary.
+    Cache misses can overlap, including a forced recheck during a slow readiness probe.
+    Reads only -- nothing here writes a manifest, deletes anything, or takes the
+    generation lock, so it stays inside the D9 boundary.
     """
-    global _INSTALLATION_PRESENCE
-    moment = time.monotonic()
-    expires_at, cached, _ = _INSTALLATION_PRESENCE
-    if moment < expires_at and cached is not None:
-        return cached
+    global _INSTALLATION_PRESENCE, _PRESENCE_CHECKED_AT, _PRESENCE_PUBLISHED, _PRESENCE_STARTED
+    with _PRESENCE_LOCK:
+        moment = time.monotonic()
+        cached = _fresh_installation_presence(manifest, moment)
+        if cached is not None:
+            return cached
+        _PRESENCE_STARTED += 1
+        generation = _PRESENCE_STARTED
+
     presence, report, ttl = _observe_installation_presence(manifest)
-    _INSTALLATION_PRESENCE = (moment + ttl, presence, report)
-    return presence
+
+    with _PRESENCE_LOCK:
+        if generation > _PRESENCE_PUBLISHED:
+            _PRESENCE_PUBLISHED = generation
+            _PRESENCE_CHECKED_AT = moment
+            _INSTALLATION_PRESENCE = (moment + ttl, presence, report)
+            return presence
+    return installation_observation_after(presence)[0]
 
 
 async def installation_presence_async(
@@ -1533,6 +1582,10 @@ async def installation_presence_async(
     The sweep is three paginated boto calls. Awaited inline it would stall every
     other request on this worker, including the SSE stream a live bout rides on.
     """
+    # Banner polls of a warm cache need neither a second cache nor a worker.
+    cached = _fresh_installation_presence(manifest, time.monotonic())
+    if cached is not None:
+        return cached
     return await asyncio.to_thread(installation_presence, manifest=manifest)
 
 

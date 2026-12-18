@@ -61,9 +61,8 @@ from .generation_lock import (
 )
 from .home_cloud import by_cloud, installation_cloud
 from .lifecycle import (
-    INSTALLATION_PRESENCE_TTL_SECONDS,
+    installation_observation_after,
     installation_presence_async,
-    last_installation_presence,
     reset_installation_presence_cache,
 )
 from .manifest import load_manifest, manifest_path
@@ -697,53 +696,29 @@ def latest_attempt(*, paths: RecoveryPaths | None = None) -> AttemptView | None:
 
 
 # --------------------------------------------------------------------------
-# Presence, with a timestamp this module can actually vouch for
+# Presence, shared with the readiness sweep and the catalog
 # --------------------------------------------------------------------------
-
-_OBSERVED: tuple[float, InstallationPresence | None] = (0.0, None)
 
 
 def reset_observation() -> None:
-    """Forget this module's timestamp. For tests."""
-    global _OBSERVED
-    _OBSERVED = (0.0, None)
+    """Forget the shared observation. For tests."""
+    reset_installation_presence_cache()
 
 
 async def observe_presence(*, force: bool = False) -> tuple[InstallationPresence, float]:
-    """The presence verdict and the monotonic moment it was taken.
+    """The shared verdict and its age in seconds.
 
-    `installation_presence` caches for `INSTALLATION_PRESENCE_TTL_SECONDS` and
-    exposes no timestamp, so a surface that reported "checked just now" off it
-    would be claiming freshness it had not established -- the exact defect this
-    feature exists to avoid. The stamp kept here is honest in the direction that
-    matters: if `/readyz` warmed the shared cache more recently than this module
-    last asked, the age reported here is *older* than the truth. Overstating
-    staleness costs a needless sweep; understating it would authorise a spend on
-    a stale verdict.
+    The worker may finish before a newer sweep or reset, yet resume here afterwards.
+    Read the published observation again instead of stamping a second cache on return.
+    This also respects the shorter lifetime of a failed read.
 
-    ``force=True`` expires the shared cache first, so the answer is a live read
-    taken now. That is what D9a's second condition means by "just confirmed",
-    and it is the only mode the spend path uses.
+    The spend path always forces a recheck: only a read started after that reset
+    can confirm a loss for recovery (D9a).
     """
-    global _OBSERVED
     if force:
         reset_installation_presence_cache(rechecking=True)
-        presence = await installation_presence_async()
-        _OBSERVED = (time.monotonic(), presence)
-        return presence, 0.0
-    stamped_at, cached = _OBSERVED
-    moment = time.monotonic()
-    if cached is not None and moment - stamped_at < INSTALLATION_PRESENCE_TTL_SECONDS:
-        if not cached.round_scoped:
-            return cached, moment - stamped_at
-        # The catalog may already have a newer verdict from /readyz. Retain the older
-        # timestamp rather than claiming that this request measured its age.
-        last = last_installation_presence()
-        if last is not None and last.cloud == cached.cloud:
-            return last, moment - stamped_at
     presence = await installation_presence_async()
-    _OBSERVED = (moment, presence)
-    return presence, 0.0
+    return installation_observation_after(presence)
 
 
 # --------------------------------------------------------------------------

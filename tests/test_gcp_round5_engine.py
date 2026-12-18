@@ -13,6 +13,7 @@ import base64
 import gzip
 import hashlib
 import json
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -660,6 +661,138 @@ async def warm_card(monkeypatch: pytest.MonkeyPatch):
         yield path, path.manager._records[card.id]
     finally:
         await path.close()
+
+
+@pytest.mark.parametrize("stop", ["timeout", "refusal", "cancel"])
+async def test_refresh_drains_setup_and_the_other_lane_before_reporting_failure(
+        warm_card, monkeypatch, stop) -> None:
+    path, _ = warm_card
+    coordinator = path.coordinator
+    held = coordinator.capsule
+    engine = held.variant_contexts[Round5Variant.ALLOYDB]
+    setup = engine._setup_orchestrator
+    old = setup._warm_context
+    siblings = []
+    started, stopping, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cancelled = []
+
+    async def hold(*_args, **_kwargs):
+        siblings.append(asyncio.current_task())
+        if len(siblings) == 2:
+            started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(asyncio.current_task())
+            if len(cancelled) == 2:
+                stopping.set()
+            await finish.wait()
+            raise
+
+    error = RunnerTimeoutError("no answer") if stop == "timeout" else RunnerInstallError("bad")
+
+    async def watcher(_clients):
+        await started.wait()
+        if stop == "cancel":
+            await asyncio.Event().wait()
+        raise error
+
+    monkeypatch.setattr(setup, "_assumed_clients", hold)
+    monkeypatch.setattr(engine._lane_adapters["competitor"], "_preflight_runner", hold)
+    monkeypatch.setattr(engine._lane_adapters["lakebase"], "_preflight_runner", watcher)
+    refresh = asyncio.create_task(
+        coordinator.provider.refresh_preparation(coordinator.last_slot, held))
+    refresh.add_done_callback(lambda _: stopping.set())
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            if stop == "cancel":
+                refresh.cancel()
+            await stopping.wait()
+            assert len(cancelled) == 2 and not refresh.done()
+            finish.set()
+            if stop == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await refresh
+            else:
+                retry = stop == "timeout"
+                with pytest.raises(RetryableWarmError if retry else BlockedWarmError) as caught:
+                    await refresh
+                assert caught.value.__cause__ is error
+                assert caught.value.code == (
+                    "credential_refresh_retryable" if retry else "credential_refresh_failed")
+            assert all(task.cancelled() for task in siblings)
+            assert setup._warm_context is old
+    finally:
+        finish.set()
+        for task in [refresh, *siblings]:
+            task.cancel()
+        await asyncio.gather(refresh, *siblings, return_exceptions=True)
+
+
+async def test_coordinator_retry_stops_a_paced_watcher_before_return(warm_card, monkeypatch):
+    path, _ = warm_card
+    coordinator = path.coordinator
+    held = coordinator.capsule
+    engine = held.variant_contexts[Round5Variant.ALLOYDB]
+    loop = asyncio.get_running_loop()
+    waiting, stopped = asyncio.Event(), threading.Event()
+
+    def paced_read(_vm, *, bound_seconds, cancel_event=None):
+        loop.call_soon_threadsafe(waiting.set)
+        if cancel_event is not None and cancel_event.wait(3):
+            stopped.set()
+        yield {}
+
+    async def timeout(_clients):
+        await waiting.wait()
+        raise RunnerTimeoutError("watcher timed out")
+
+    api = SimpleNamespace(get_compute_instance=lambda *_: {"status": "RUNNING"})
+    channel = RunnerChannel(api, zone="us-west1-b")  # type: ignore[arg-type]
+    monkeypatch.setattr(channel, "_reads", paced_read)
+    monkeypatch.setattr(engine._lane_adapters["competitor"], "_channel", channel)
+    monkeypatch.setattr(engine._lane_adapters["lakebase"], "_preflight_runner", timeout)
+    now = held.launch_margin_cliff() - timedelta(seconds=240)
+    monkeypatch.setattr(coordinator, "_clock", lambda: now)
+    path.google.requests.clear()
+    async with asyncio.timeout(2):
+        await coordinator.run_one_cycle()
+    assert stopped.is_set() and not path.google.requests
+    assert coordinator.capsule is held and coordinator.ring_ready
+    assert engine._setup_orchestrator._warm_context is held.lakebase_context
+
+
+async def test_each_refresh_checks_each_watcher_once_before_the_gate(warm_card, monkeypatch):
+    path, _ = warm_card
+    coordinator = path.coordinator
+    held = coordinator.capsule
+    engine = held.variant_contexts[Round5Variant.ALLOYDB]
+    observed = []
+    ready = path.google.watcher_ready
+
+    def observe(vm):
+        observed.append(vm)
+        return ready(vm)
+
+    monkeypatch.setattr(path.google, "watcher_ready", observe)
+    path.google.requests.clear()
+    for _ in range(2):
+        observed.clear()
+        renewed = await coordinator.provider.refresh_preparation(coordinator.last_slot, held)
+        assert sorted(observed) == [RUNNER_0, RUNNER_1]
+        assert renewed.capsule.lakebase_context is engine._setup_orchestrator._warm_context
+    old = engine._setup_orchestrator._warm_context
+
+    def missing(vm):
+        return None if vm == RUNNER_1 else ready(vm)
+
+    monkeypatch.setattr(path.google, "watcher_ready", missing)
+    with pytest.raises(RetryableWarmError) as caught:
+        await coordinator.provider.refresh_preparation(coordinator.last_slot, held)
+    assert caught.value.code == "credential_refresh_retryable"
+    assert engine._setup_orchestrator._warm_context is old
+    assert path.google.requests == [(RUNNER_1, "gate")] * 2
 
 
 @pytest.mark.parametrize("when", ["stage", "transition"])

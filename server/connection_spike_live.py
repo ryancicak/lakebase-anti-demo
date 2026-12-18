@@ -7874,16 +7874,25 @@ class LiveConnectionSpikeEngine:
         self._require_cleaned_bout_for_lineage()
         if self._setup_orchestrator is None or self._armed is None:
             raise ConnectionSpikeLiveOperationError("Round 5 cannot refresh before a complete warm")
-        setup_context, *dispatch_expirations = await asyncio.gather(
-            self._setup_orchestrator.warm(
-                generation,
-                cleaned_bout_id=self._cleanup_bout_id,
-            ),
-            *(
-                adapter.refresh_launch_context(f"warm-{generation}-{lane_id}-{uuid4().hex[:8]}")
-                for lane_id, adapter in self._lane_adapters.items()
-            ),
-        )
+
+        async def refresh_lane(lane_id: str) -> datetime:
+            return await self._lane_adapters[lane_id].refresh_launch_context(
+                f"warm-{generation}-{lane_id}-{uuid4().hex[:8]}"
+            )
+
+        # GCP's setup and dispatch share the same rate-limited watcher checks.
+        # Other providers keep their independent setup and credential rotation.
+        combined = getattr(self._setup_orchestrator, "refresh_with_dispatch", None)
+        if combined is not None:
+            setup_context, dispatch_expires_at = await combined(
+                generation, refresh_lane, cleaned_bout_id=self._cleanup_bout_id
+            )
+        else:
+            setup_context, *expirations = await asyncio.gather(
+                self._setup_orchestrator.warm(generation, cleaned_bout_id=self._cleanup_bout_id),
+                *(refresh_lane(lane_id) for lane_id in self._lane_adapters),
+            )
+            dispatch_expires_at = dict(zip(self._lane_adapters, expirations, strict=True))
         return LiveRound5WarmEngineReceipt(
             arm=self._armed,
             setup_context=setup_context,
@@ -7896,7 +7905,7 @@ class LiveConnectionSpikeEngine:
                 for lane_id, adapter in self._lane_adapters.items()
             },
             warm_attempt_token=self._warm_attempt_token,
-            dispatch_expires_at=dict(zip(self._lane_adapters, dispatch_expirations, strict=True)),
+            dispatch_expires_at=dispatch_expires_at,
         )
 
     async def retire_resident_generation(self) -> None:
