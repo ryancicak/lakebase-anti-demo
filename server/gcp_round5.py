@@ -34,7 +34,6 @@ import hashlib
 import json
 import logging
 import os
-import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -74,6 +73,8 @@ from .gcp_round5_pool import (
     LakebaseWake,
     LakebaseWakeError,
     PoolGateSpec,
+    check_watcher,
+    gather_warm,
     run_probe,
 )
 from .gcp_round5_runner import (
@@ -378,13 +379,7 @@ class GcpConnectionSpikeAdapter(LiveConnectionSpikeAdapter):
 
     async def _preflight_runner(self, clients: Any) -> None:
         vm = self.config.runner_instance_id
-
-        def check(cancel: threading.Event) -> str | None:
-            if isinstance(self._channel, RunnerChannel):
-                return self._channel.watcher_ready(vm, cancel_event=cancel)
-            return self._channel.watcher_ready(vm)
-
-        if await run_probe(check) is None:
+        if await check_watcher(self._channel, vm) is None:
             # AWS's "temporarily absent from SSM": retried, never a configuration fault.
             raise ConnectionSpikeLiveTransientError(
                 f"Round 5's runner VM {vm} is not running with its watcher ready")
@@ -413,9 +408,11 @@ class GcpConnectionSpikeAdapter(LiveConnectionSpikeAdapter):
                 json.dumps(request, sort_keys=True, separators=(",", ":")).encode(),
                 mtime=0)).decode()
             try:
-                status, output = await asyncio.to_thread(
-                    run_runner_request, self._channel, self.config.runner_instance_id,
-                    encoded=encoded)
+                # Withdraw queued work, but keep the dispatch lock until a submitted
+                # harness has drained, even if setup or the other lane failed.
+                status, output = await run_probe(lambda cancel: run_runner_request(
+                    self._channel, self.config.runner_instance_id, encoded=encoded,
+                    cancel_event=cancel))
             except RunnerTimeoutError as exc:
                 raise ConnectionSpikeLiveTransientError(str(exc)) from exc
             except RunnerInstallError as exc:
@@ -539,7 +536,7 @@ def build_gcp_connection_spike_engine(
         for lane in ("lakebase", "competitor")
     }
     return LiveConnectionSpikeEngine(adapters["lakebase"], lane_adapters=adapters,
-                                     setup_orchestrator=setup)
+                                     setup_orchestrator=setup, warm_gather=gather_warm)
 
 
 def build_gcp_round5_engine(manifest: DemoManifest, *, journal: Any, fence: Any,

@@ -21,7 +21,7 @@ from .models import (
 )
 
 _ACTIVE_STATES = {LaneState.CONNECTING, LaneState.VERIFYING}
-_CAPABILITY_ROUNDS = {
+_INTEGRATION_ROUNDS = {
     RoundId.PUT_MODEL_SCORE_IN_APP,
     RoundId.ANALYZE_LIVE_ORDERS,
 }
@@ -396,6 +396,25 @@ def adjudicate_towel(
     cutoff = _cutoff_display(cutoff_ms)
 
     if len(verified) == 2:
+        # In R4/6 both callbacks can precede the engine's interval comparison
+        # (and R6's checkout guardrail). Exact reads alone prove neither a win nor a tie.
+        if round_id in _INTEGRATION_ROUNDS and (
+            normal_comparison is None
+            or normal_comparison.kind not in {ComparisonKind.MEASURED, ComparisonKind.TIE}
+        ):
+            return TowelAdjudication(
+                cutoff_ms=cutoff_ms,
+                lanes=frozen,
+                censored_lower_bounds_ms=censored,
+                comparison=ComparisonSnapshot(
+                    kind=ComparisonKind.NOT_COMPARABLE,
+                    detail="Both exact reads were recorded, but the race had no ruling at cutoff.",
+                ),
+                public_result=(
+                    "Toweled · Both exact reads preserved · Comparison incomplete · "
+                    "No declared winner · Margin N/A"
+                ),
+            )
         comparison = _normal_two_lane_comparison(normal_comparison, set(lanes))
         return TowelAdjudication(
             cutoff_ms=cutoff_ms,
@@ -409,7 +428,7 @@ def adjudicate_towel(
         )
 
     lakebase_verified_with_unsupported_aws = (
-        round_id in _CAPABILITY_ROUNDS
+        round_id in _INTEGRATION_ROUNDS
         and lanes["lakebase"].state == LaneState.VERIFIED
         and lanes["competitor"].state == LaneState.NOT_SUPPORTED
     )

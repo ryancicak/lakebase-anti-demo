@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import json
 import threading
+from concurrent.futures import CancelledError
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ import pytest
 from test_azure_round5_setup import Fence, MemoryJournal
 from test_gcp_round5_pool import FakeLakebase, wake
 
+from server import gcp_round5_runner
 from server.connection_fanin import evaluate_capacity_preflight
 from server.connection_spike_live import (
     FANIN_PROTOCOL,
@@ -594,6 +596,122 @@ async def test_only_transient_preflight_faults_can_rewarm(
         assert ready is not None and ready.state == Round5WarmState.READY
         assert sorted(path.residents.preloaded) == ["competitor", "lakebase"]
     finally:
+        await path.close()
+
+
+@pytest.mark.parametrize("failure", ["setup", "lane"])
+async def test_failed_warm_cannot_dispatch_a_late_harness_after_retry_is_ready(
+        monkeypatch, failure) -> None:
+    path = ArmPath(coordinated=True)
+    coordinator = path.coordinator
+    assert coordinator is not None
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    delayed = []
+    check = GcpConnectionSpikeAdapter._preflight_runner
+
+    async def fail(*_args, **_kwargs):
+        await waiting.wait()
+        raise RunnerTimeoutError("watcher timed out")
+
+    async def preflight(adapter, clients):
+        if adapter.config.runner_instance_id == RUNNER_1:
+            delayed.append(asyncio.current_task())
+            waiting.set()
+            await resume.wait()
+        elif failure == "lane":
+            await fail()
+        await check(adapter, clients)
+
+    try:
+        await coordinator.store.initialize()
+        monkeypatch.setattr(coordinator._random, "uniform", lambda *_: 0.0)
+        async with asyncio.timeout(3):
+            with monkeypatch.context() as first:
+                first.setattr(GcpConnectionSpikeAdapter, "_preflight_runner", preflight)
+                if failure == "setup":
+                    first.setattr(GcpConnectionSpikeSetupOrchestrator, "warm", fail)
+                await coordinator.run_one_cycle()
+            assert coordinator.last_slot.last_error_code == "warm_provider_retryable"
+            assert not path.residents.preloaded
+            await coordinator.run_one_cycle()
+            assert coordinator.ring_ready
+            commands = list(path.google.requests)
+            resume.set()  # An orphaned first attempt would now dispatch against READY.
+            await asyncio.gather(*delayed, return_exceptions=True)
+            assert path.google.requests == commands
+            assert len(delayed) == 1 and delayed[0].cancelled()
+            assert commands.count((RUNNER_1, "harness")) == 1
+    finally:
+        resume.set()
+        await path.close()
+
+
+def test_cancelled_warm_withdraws_a_queued_harness_before_the_metadata_write(monkeypatch):
+    cancel, released = threading.Event(), threading.Event()
+
+    def acquire(*, timeout):
+        cancel.set()  # The warm failed while this request was waiting for the VM.
+        return True
+
+    lock = SimpleNamespace(acquire=acquire, release=released.set)
+    monkeypatch.setitem(gcp_round5_runner._REQUEST_LOCKS, ("us-west1-b", RUNNER_1), lock)
+    api = SimpleNamespace(set_metadata_item=lambda *_: pytest.fail("late harness write"))
+    channel = RunnerChannel(api, zone="us-west1-b")  # type: ignore[arg-type]
+    with pytest.raises(CancelledError):
+        gcp_round5_runner.run_runner_request(channel, RUNNER_1, encoded="QUJD", cancel_event=cancel)
+    assert released.is_set()
+
+
+@pytest.mark.parametrize("stop", ["failure", "cancel"])
+async def test_initial_warm_joins_a_submitted_harness_before_return(monkeypatch, stop):
+    path = ArmPath(coordinated=True)
+    coordinator = path.coordinator
+    assert coordinator is not None
+    loop = asyncio.get_running_loop()
+    submitted, draining = asyncio.Event(), asyncio.Event()
+    finish, settled = threading.Event(), threading.Event()
+
+    async def preflight(adapter, clients):
+        if adapter.config.runner_instance_id == RUNNER_0:
+            await submitted.wait()
+            if stop == "cancel":
+                await asyncio.Event().wait()
+            raise RunnerTimeoutError("other watcher timed out")
+
+    def harness(_channel, vm, *, encoded, cancel_event=None):
+        assert vm == RUNNER_1
+        loop.call_soon_threadsafe(submitted.set)
+        if cancel_event is not None and cancel_event.wait(4):
+            loop.call_soon_threadsafe(draining.set)
+        if finish.wait(4):
+            settled.set()
+        raise RunnerInstallError("a late failure must not replace the original error")
+
+    monkeypatch.setattr(GcpConnectionSpikeAdapter, "_preflight_runner", preflight)
+    monkeypatch.setattr("server.gcp_round5.run_runner_request", harness)
+    await coordinator.store.initialize()
+    cycle = asyncio.create_task(coordinator.run_one_cycle())
+    cycle.add_done_callback(lambda _: draining.set())
+    try:
+        async with asyncio.timeout(3):
+            await submitted.wait()
+            if stop == "cancel":
+                cycle.cancel()
+            await draining.wait()
+            assert not cycle.done()
+            assert path.engines[0]._lane_adapters["competitor"]._dispatch_lock.locked()
+            finish.set()
+            if stop == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await cycle
+            else:
+                await cycle
+                assert coordinator.last_slot.last_error_code == "warm_provider_retryable"
+            assert settled.is_set() and not path.residents.preloaded
+    finally:
+        finish.set()
+        cycle.cancel()
+        await asyncio.gather(cycle, return_exceptions=True)
         await path.close()
 
 

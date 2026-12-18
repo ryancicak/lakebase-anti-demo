@@ -335,6 +335,20 @@ async def _drain_probes(*tasks: asyncio.Task[Any]) -> None:
         raise cancelled
 
 
+async def gather_warm(*operations: Coroutine[Any, Any, Any]) -> list[Any]:
+    """Cancel and join siblings at each warm boundary, preserving the first error."""
+
+    tasks = [asyncio.create_task(operation) for operation in operations]
+    try:
+        # Own cancellation here so gather cannot cancel a child's cleanup twice.
+        return await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await _drain_probes(*tasks)
+        raise
+
+
 async def run_probe[T](probe: Callable[[threading.Event], T]) -> T:
     """Stop a superseded probe's waits, then join any in-flight provider call."""
 
@@ -348,6 +362,15 @@ async def run_probe[T](probe: Callable[[threading.Event], T]) -> T:
         cancel.set()
         await _drain_probes(worker)
         raise
+
+
+async def check_watcher(channel: RunnerChannel, vm: str) -> str | None:
+    def check(cancel: threading.Event) -> str | None:
+        if isinstance(channel, RunnerChannel):
+            return channel.watcher_ready(vm, cancel_event=cancel)
+        return channel.watcher_ready(vm)
+
+    return await run_probe(check)
 
 
 class AlloyDbPool:
@@ -1091,9 +1114,9 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
         """Every slow prerequisite before a session can claim, read over Google's APIs."""
 
         clients = await self._assumed_clients(f"warm-{generation}")
-        instance, *runners = await asyncio.gather(
-            asyncio.to_thread(self._pool.read_instance),
-            *(asyncio.to_thread(self._channel.watcher_ready, self.config.runner_vm_names[lane])
+        instance, *runners = await gather_warm(
+            run_probe(lambda _: self._pool.read_instance()),
+            *(check_watcher(self._channel, self.config.runner_vm_names[lane])
               for lane in ("lakebase", "competitor")),
         )
         self._require_sealed_instance(instance)
@@ -1116,22 +1139,12 @@ class GcpConnectionSpikeSetupOrchestrator(LiveConnectionSpikeSetupOrchestrator):
             self._require_sealed_instance(await run_probe(lambda _: self._pool.read_instance()))
             return clients
 
-        instance = asyncio.create_task(check_instance())
-        lanes = {lane: asyncio.create_task(refresh_lane(lane))
-                 for lane in self.config.runner_vm_names}
-        checks = (instance, *lanes.values())
-        try:
-            await asyncio.gather(*(asyncio.shield(task) for task in checks))
-        except BaseException:
-            # gather alone leaves siblings running after the first failure. Cancel
-            # once, drain them all and preserve the exact error for the provider.
-            for task in checks:
-                task.cancel()
-            await _drain_probes(*checks)
-            raise
+        lanes = tuple(self.config.runner_vm_names)
+        clients, *expirations = await gather_warm(
+            check_instance(), *(refresh_lane(lane) for lane in lanes))
         # No gate or context change until both live watcher checks have succeeded.
-        context = await self._prove_warm(instance.result(), cleaned_bout_id, allow_reset=False)
-        return context, {lane: task.result() for lane, task in lanes.items()}
+        context = await self._prove_warm(clients, cleaned_bout_id, allow_reset=False)
+        return context, dict(zip(lanes, expirations, strict=True))
 
     async def _prove_warm(self, clients: GcpSetupClients, cleaned_bout_id: str | None, *,
                           allow_reset: bool) -> GcpWarmSetupContext:
@@ -1511,6 +1524,8 @@ __all__ = [
     "PoolSetupError",
     "PooledPathStart",
     "PooledPathTimings",
+    "check_watcher",
+    "gather_warm",
     "pool_state",
     "run_probe",
     "wake_failure",

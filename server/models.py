@@ -1636,7 +1636,13 @@ class SessionSnapshot(BaseModel):
     )
 
     def elapsed_comparison(self) -> ComparisonSnapshot | None:
-        """The two-clock rule used at a normal finish and at a late towel."""
+        """Only Rounds 1–3 decide a normal result from two elapsed times."""
+        if self.round.id not in {
+            RoundId.WAKE_IDLE_APP,
+            RoundId.MAKE_SCHEMA_CHANGE_SAFELY,
+            RoundId.RECOVER_DELETED_ORDER,
+        }:
+            return None
         left, right = self.lanes.get("lakebase"), self.lanes.get("competitor")
         if not left or not right or any(
             lane.state != LaneState.VERIFIED

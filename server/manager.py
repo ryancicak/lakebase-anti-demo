@@ -1502,6 +1502,9 @@ class SessionRecord:
     round5_terminal_published: bool = False
     towel_generation: int = 0
     towel_stop_event: asyncio.Event | None = None
+    # R4/6 can finish adjudication while the committed lease is still being
+    # released. Only a towel that wins that fence can use the ruling early.
+    race_towel_comparison: ComparisonSnapshot | None = None
     armed_at_monotonic: float | None = None
     armed_expiry_task: asyncio.Task[None] | None = None
     lease_heartbeat_task: asyncio.Task[None] | None = None
@@ -4110,6 +4113,7 @@ class RunManager:
             record.live_orders_guardrail_order = None
             record.run_started_monotonic_ns = None
             record.towel_stop_event = None
+            record.race_towel_comparison = None
             if is_connection_spike:
                 try:
                     await self._verify_round5_start_state(record)
@@ -5239,7 +5243,9 @@ class RunManager:
                     lanes=record.snapshot.lanes,
                     cutoff_ms=cutoff_ms,
                     normal_comparison=(
-                        record.snapshot.comparison or record.snapshot.elapsed_comparison()
+                        record.snapshot.comparison
+                        or record.race_towel_comparison
+                        or record.snapshot.elapsed_comparison()
                     ),
                     competitor=record.snapshot.competitor.id,
                 )
@@ -10595,6 +10601,14 @@ class RunManager:
         async with record.lock:
             if record.snapshot.towel is not None or record.round5_terminal_published:
                 return
+            if (
+                result.resolution.verdict in {Verdict.WIN, Verdict.WITHIN_RESOLUTION}
+                and set(result.guardrails) == {LAKEBASE_LANE, COMPETITOR_LANE}
+            ):
+                record.race_towel_comparison, _ = _round_six_comparison(
+                    result, record.snapshot.lanes[COMPETITOR_LANE].name,
+                    has_competitor=True, competitor=record.snapshot.competitor.id,
+                )
             async with record.lease_lock:
                 terminal_lease = record.lease
         if await self._settle_terminal_release(record, terminal_lease) == "lost":
@@ -13138,6 +13152,11 @@ class RunManager:
         async with record.lock:
             if record.snapshot.towel is not None:
                 return
+            if result.resolution.verdict in {Verdict.WIN, Verdict.WITHIN_RESOLUTION}:
+                record.race_towel_comparison, _ = _round_four_comparison(
+                    result, record.snapshot.lanes[COMPETITOR_LANE].name,
+                    has_competitor=True, competitor=record.snapshot.competitor.id,
+                )
         lease_outcome = await self._settle_model_score_terminal_lease(record)
         if lease_outcome == "lost":
             await self._finish_model_score_lease_loss(record)

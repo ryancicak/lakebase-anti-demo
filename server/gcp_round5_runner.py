@@ -1009,14 +1009,15 @@ class RunnerChannel:
         once to the competitor's runner (the engine gathers the setup's database-only proof, which
         asks the pool's gate, with the lane's capacity preflight, a harness request), and either
         could cost the other its answer: replaced before the watcher read it, or cleared when the
-        watcher took the next one. Only the ID-bound gate can be superseded. Once a metadata
-        write has started, finish its Compute operation under the lock even if the gate expires.
+        watcher took the next one. A cancelled warm can withdraw a queued harness. Once the
+        metadata write starts, finish its Compute operation under the lock and drain the
+        harness's reply. Only an ID-bound gate may abandon its reply.
         """
 
         if kind not in ("harness", "gate", "ping"):
             raise ValueError("not a request kind")
-        if kind != "gate":
-            cancel_event = None  # a submitted harness must drain, even if its caller has gone
+        if kind == "ping":
+            cancel_event = None
         request_id = f"{kind}-{secrets.token_hex(6)}"
         lock = _request_lock(self._zone, vm)
         while True:
@@ -1034,18 +1035,22 @@ class RunnerChannel:
             _wait_compute(self._api, vm, operation, stage="request metadata",
                           bound_seconds=METADATA_OPERATION_BOUND_SECONDS)
             return self.reply(vm, request_id, bound_seconds=bound_seconds,
-                              cancel_event=cancel_event)
+                              cancel_event=cancel_event if kind == "gate" else None)
         finally:
             lock.release()
 
 
 def run_runner_request(channel: RunnerChannel, vm_name: str, *, encoded: str,
-                       bound_seconds: float = RUNNER_REQUEST_BOUND_SECONDS) -> tuple[int, str]:
+                       bound_seconds: float = RUNNER_REQUEST_BOUND_SECONDS,
+                       cancel_event: threading.Event | None = None) -> tuple[int, str]:
     """The harness's exit status and stdout for one request, through the watcher."""
 
     if re.fullmatch(r"[A-Za-z0-9+/=_-]{1,60000}", encoded) is None:
         raise ValueError("not an encoded runner request")
-    reply = channel.request(vm_name, "harness", encoded, bound_seconds=bound_seconds)
+    _check_probe_cancelled(cancel_event)
+    options = ({"cancel_event": cancel_event}
+               if cancel_event is not None and isinstance(channel, RunnerChannel) else {})
+    reply = channel.request(vm_name, "harness", encoded, bound_seconds=bound_seconds, **options)
     return reply.status, reply.stdout
 
 

@@ -7597,6 +7597,7 @@ class LiveConnectionSpikeEngine:
         lane_adapters: Mapping[str, LiveConnectionSpikeAdapter] | None = None,
         setup_orchestrator: LiveConnectionSpikeSetupOrchestrator | None = None,
         run_id_factory: Callable[[], str] = lambda: f"r5-{uuid4().hex}",
+        warm_gather: Callable[..., Awaitable[Sequence[Any]]] = asyncio.gather,
     ) -> None:
         self._adapter = adapter
         self._lane_adapters = dict(
@@ -7610,6 +7611,9 @@ class LiveConnectionSpikeEngine:
             raise ValueError("Round 5 requires one adapter per lane")
         self._setup_orchestrator = setup_orchestrator
         self._run_id_factory = run_id_factory
+        # GCP must settle the whole attempt before reusing the same runner VMs.
+        # AWS and Azure retain their existing gather timing.
+        self._warm_gather = warm_gather
         self._armed: FanInArm | None = None
         self._active_run_ids: dict[str, str] = {}
         self._setup_result: ConnectionSpikeSetupResult | None = None
@@ -7812,7 +7816,7 @@ class LiveConnectionSpikeEngine:
             )
         # Authority boundary: refuse before the credential/AWS setup mutation.
         await self._check_authority()
-        setup_context, arm = await asyncio.gather(
+        setup_context, arm = await self._warm_gather(
             self._setup_orchestrator.warm(
                 generation,
                 cleaned_bout_id=self._cleanup_bout_id,
@@ -7824,7 +7828,7 @@ class LiveConnectionSpikeEngine:
         targets_by_lane = {target.lane_id: target for target in self._adapter.config.targets}
         # Authority boundary: refuse before the runner STAGE/PRELOAD control dispatch.
         await self._check_authority()
-        await asyncio.gather(
+        await self._warm_gather(
             *(
                 adapter.stage_resident_generation(
                     generation=generation,
@@ -8420,7 +8424,7 @@ class LiveConnectionSpikeEngine:
         config_sha256 = fanin_config_sha256()
         generator_sha256 = fanin_generator_sha256()
         capacity_model_sha256 = fanin_capacity_model_sha256()
-        preflights = await asyncio.gather(
+        preflights = await self._warm_gather(
             *(
                 adapter.preflight_capacity(
                     self._run_id_factory(),
