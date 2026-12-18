@@ -516,6 +516,8 @@ def install_round5(setup: Any, manifest: DemoManifest, outputs: Mapping[str, Any
     if check:
         check()
     ensure_lakebase_size(manifest, echo)
+    if check:
+        check()
     ensure_app_wake_login(manifest, echo)
     return manifest
 

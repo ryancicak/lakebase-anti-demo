@@ -355,7 +355,8 @@ def _copy_has_primary(
         owned, primary = adapter.verify_copy(
             api, live, project=gcp.project_id, region=gcp.region, run_id=manifest.run_id,
             owner=manifest.owner, source=gcp.clusters[adapter.round_key].cluster,
-            primary_name=copy_instance_name(copy))
+            primary_name=copy_instance_name(copy),
+            sealed_labels=gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at))
     except GcpError as error:
         raise GcpSetupError(f"Cannot verify all instances of {copy}; not deleting") from error
     if not owned or (primary is not None and selected is not None
@@ -1142,9 +1143,9 @@ def _legacy_source_hashes(
 
 def _remove_app_source(
     workspace: Any, generation: Generation, manifest: DemoManifest, record: Mapping[str, Any],
-    source: str,
+    source: str, *, verify_only: bool = False, active: dict[str, Any] | None = None,
 ) -> bool:
-    """Remove only verified files, including after a previous attempt deleted just the App."""
+    """Before App deletion, verify and seal only. Once it is gone, recheck before each delete."""
 
     if not _source_present(workspace, source):
         return False
@@ -1158,7 +1159,13 @@ def _remove_app_source(
             # Setup cannot have synced a tree before its restore proof was recorded.
             if not _generation_file(generation.restore_proof):
                 raise GcpSetupError("Unverified App source before deployment; not deleting")
-            hashes = _legacy_source_hashes(workspace, source, manifest, files)
+            if active is not None:
+                # An interrupted v1.4.0 upgrade can already have a different checkout.
+                from .gcp_deploy import _snapshot_hashes
+
+                hashes = _snapshot_hashes(workspace, source, active, files)
+            else:
+                hashes = _legacy_source_hashes(workspace, source, manifest, files)
         else:
             saved = json.loads(receipt.read_text(encoding="utf-8"),
                                object_pairs_hook=_unique_object)
@@ -1182,12 +1189,24 @@ def _remove_app_source(
             if digest.hexdigest() != hashes[name]:
                 raise GcpSetupError("Databricks App source contents changed; not deleting")
 
-        # Seal the checked legacy tree before the first deletion. A retry may find only a
-        # subset (even the build stamp might have gone). Never bless a newly discovered file.
-        if legacy:
+        if legacy or verify_only:
             for name in files:
                 verify(name)
+        if verify_only and _source_tree(workspace, source) != (files, folders):
+            raise GcpSetupError("Databricks App source changed during verification")
+        if verify_only and active is not None:
+            # The comparison can take hundreds of downloads. Still the same App and snapshot?
+            current = _live_app(manifest.databricks.profile, record["name"])
+            if (not current or current["service_principal_client_id"] != record["client_id"]
+                    or current.get("pending_deployment") is not None
+                    or current.get("active_deployment") != active):
+                raise GcpSetupError("Databricks App changed during source verification")
+        if legacy:
+            # App deletion loses the snapshot. A retry must be safe even without the build stamp.
+            _generation_file(receipt.with_suffix(receipt.suffix + ".tmp"))
             gcp_lifecycle._private(receipt, json.dumps({**identity, "files": hashes}) + "\n")
+        if verify_only:
+            return True
         print(f"DELETE Databricks App source {source}", flush=True)
         for name in sorted(files):
             verify(name)
@@ -3192,8 +3211,7 @@ class GcpUninstall:
             print(line, flush=True)
         return True
 
-    @staticmethod
-    def _remove_app(workspace: Any, profile: str, name: str, client_id: str, *,
+    def _remove_app(self, workspace: Any, profile: str, name: str, client_id: str, *,
                     manifest: DemoManifest) -> bool:
         """Delete the App this installation made, once a read shows it is still that one. It is
         gone already only on the CLI's word that it isn't there (`_live_app`): a read that fails
@@ -3205,12 +3223,18 @@ class GcpUninstall:
         if live.get("service_principal_client_id") != client_id:
             raise GcpSetupError(f"the Databricks App {name} isn't the one this installation made: "
                                 "it is left alone")
-        for key in ("active_deployment", "pending_deployment"):
-            deployment = live.get(key)
-            if deployment and _value(deployment, "source_code_path") is not None:
-                if (_workspace_path(_value(deployment, "source_code_path"))
-                        != app_source_path(manifest, name)):
-                    raise GcpSetupError("Databricks App has a different deployment source")
+        active = live.get("active_deployment")
+        source = app_source_path(manifest, name)
+        if live.get("pending_deployment") is not None or (active is not None and (
+                not isinstance(active, dict) or active.get("mode") != "SNAPSHOT"
+                or _workspace_path(active.get("source_code_path")) != source)):
+            raise GcpSetupError("Databricks App has a pending deployment or a different source")
+        # A first create can predate both the restore proof and any source sync.
+        if (active is not None or _generation_file(self.generation.restore_proof)
+                or _generation_file(_source_record(self.generation))):
+            _remove_app_source(workspace, self.generation, manifest,
+                               {"name": name, "client_id": client_id}, source,
+                               verify_only=True, active=active)
         print(f"DELETE Databricks App {name}", flush=True)
         deleted = _databricks(profile, "apps", "delete", name)
         if deleted.returncode != 0:

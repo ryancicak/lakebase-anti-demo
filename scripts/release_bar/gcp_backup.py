@@ -29,8 +29,9 @@ label unique to this bout. The installation's run label lets ALL GONE find a bac
 ROUND is Round 2 (its source is the r2 cluster), Round 3 (r3) or Round 5 (the r5 cluster, whose
 primary's pool the bell switches on), as AWS backs up Round 5's sources too. Prints one summary line
 last and writes OUT_DIR/backup.json. Needs ANTI_DEMO_APP_URL, ANTI_DEMO_PROFILE and `gcloud auth
-login` as the operator. Exit 0 on a pass, 1 when the bout failed or the backup could not be
-deleted, 2 when Google would not take the backup or the bell missed it.
+login` as the operator. The App must be this installation's running snapshot, bound to its own
+manifest. Exit 0 on a pass, 1 when the bout failed or the backup could not be deleted, 2 when
+the target was unconfirmed, Google would not take the backup or the bell missed it.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ from urllib.parse import urlencode
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chaos  # noqa: E402
 from _common import gcp_client, gcp_generation  # noqa: E402
-from restart import bell_elapsed_ms, matches_card  # noqa: E402
+from restart import bell_elapsed_ms, matches_card, valid_clock_ms  # noqa: E402
 
 #: Each round this step backs up, and the cluster key of its source.
 ROUND_SOURCES = {
@@ -89,6 +90,10 @@ class SourceUnsettled(LookupError):
     """The source never read READY with nothing in flight, so no bout could start at rest."""
 
 
+class AppUnconfirmed(RuntimeError):
+    """Nothing should be sent to an App we can't tie to this checkout."""
+
+
 def log(message: str) -> None:
     print(f"{datetime.now(UTC):%H:%M:%SZ} {message}", flush=True)
 
@@ -104,6 +109,105 @@ def _error_of(body: Any) -> tuple[str, str]:
 
 def _identifier(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _app_origin(url: Any) -> str:
+    """Only an HTTPS DNS origin, optionally ending in one slash. Never echo the input."""
+
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if (not isinstance(url, str) or not re.fullmatch(rf"https://(?:{label}\.)+[a-z]{{2,63}}/?", url)
+            or len(url.removesuffix("/")) > len("https://") + 253):
+        raise AppUnconfirmed("expected a plain HTTPS App origin")
+    return url.removesuffix("/")
+
+
+def _binding(resources: Any, scope: str, key: str) -> bool:
+    """The single read-only resource installed by gcp_deploy.bind_resources."""
+
+    return (isinstance(resources, list) and len(resources) == 1
+            and isinstance(resources[0], Mapping) and resources[0].get("name") == key
+            and resources[0].get("secret") == {"scope": scope, "key": key, "permission": "READ"})
+
+
+def app_guard(generation: Path, manifest: Any) -> Callable[[], None]:
+    """Pin the original App and its running deployment. Read metadata, never secret values."""
+
+    from databricks.sdk import WorkspaceClient
+
+    from server import gcp_deploy, gcp_uninstall
+    from server.gcp_lifecycle import Generation
+
+    files = Generation(generation)
+    profile = manifest.databricks.profile
+    origin = _app_origin(os.environ.get("ANTI_DEMO_APP_URL"))
+    if not _identifier(profile) or os.environ.get("ANTI_DEMO_PROFILE") != profile:
+        raise AppUnconfirmed("ANTI_DEMO_PROFILE must match the saved installation profile")
+    # read_app_record also compares the client ID against both round seals.
+    record = gcp_uninstall.read_app_record(manifest, files)
+    if (manifest.status != "ready" or manifest.round4 is None or manifest.round6 is None
+            or record.get("created") is not True or not _identifier(manifest.run_id)):
+        raise AppUnconfirmed("missing confirmed app.json or the installation's App seals")
+    if gcp_uninstall._generation_file(files.provision_record):
+        provision = gcp_uninstall.read_provision_record(files)
+        if (provision.installation_id != manifest.installation_id
+                or provision.run_id != manifest.run_id
+                or provision.databricks_user != manifest.databricks.user
+                or (provision.databricks_profile and provision.databricks_profile != profile)
+                or (provision.project_id and provision.project_id != manifest.gcp.project_id)
+                or provision.principal != manifest.gcp.principal
+                or provision.region != manifest.gcp.region or provision.zone != manifest.gcp.zone):
+            raise AppUnconfirmed("provision.json disagrees with the installation")
+    name, client_id = record["name"], record["client_id"]
+    source = gcp_uninstall.app_source_path(manifest, name)
+    scope = gcp_deploy.secret_scope_name(name, manifest.run_id)
+    # Older deployments have no source receipt. Never ignore a conflicting one.
+    gcp_deploy._saved_hashes(generation / "app-source.json", {
+        "installation_id": manifest.installation_id, "run_id": manifest.run_id,
+        "name": name, "client_id": client_id, "path": source,
+    })
+    try:
+        workspace = WorkspaceClient(profile=profile)
+    except Exception as error:  # SDK configuration errors can include sensitive settings.
+        raise AppUnconfirmed(f"cannot open the saved profile ({type(error).__name__})") from error
+
+    def deployment() -> str:
+        if (os.environ.get("ANTI_DEMO_PROFILE") != profile
+                or _app_origin(os.environ.get("ANTI_DEMO_APP_URL")) != origin):
+            raise AppUnconfirmed("the App target changed during the backup test")
+        try:
+            app = workspace.apps.get(name)
+            live = app.as_dict() if hasattr(app, "as_dict") else app
+        except Exception as error:  # Do not include authentication or response bodies.
+            raise AppUnconfirmed(f"cannot read the App ({type(error).__name__})") from error
+        if (gcp_uninstall.app_client_id(name, live) != client_id or "error" in live
+                or _app_origin(live.get("url")) != origin):
+            raise AppUnconfirmed("live App URL or service principal disagrees with app.json")
+        for field in ("resources", "effective_resources"):
+            if field == "effective_resources" and field not in live:
+                continue
+            if not _binding(live.get(field), scope, gcp_deploy.MANIFEST_SECRET):
+                raise AppUnconfirmed("the App is not bound to this run's manifest")
+        active = live.get("active_deployment")
+        if live.get("pending_deployment") is not None or not isinstance(active, Mapping):
+            raise AppUnconfirmed("the App needs one active deployment and none pending")
+        deployment_id = active.get("deployment_id")
+        if (not _identifier(deployment_id)
+                or ("last_deployment_id" in live and live["last_deployment_id"] != deployment_id)
+                or active.get("mode") != "SNAPSHOT" or active.get("git_source") is not None
+                or gcp_uninstall._workspace_path(active.get("source_code_path")) != source
+                or gcp_uninstall._value(active.get("status"), "state") != "SUCCEEDED"
+                or gcp_uninstall._value(live.get("app_status"), "state") != "RUNNING"
+                or gcp_uninstall._value(live.get("compute_status"), "state") != "ACTIVE"):
+            raise AppUnconfirmed("no stable running deployment of this installation's App")
+        return deployment_id
+
+    original = deployment()
+
+    def check() -> None:
+        if deployment() != original:
+            raise AppUnconfirmed("the App deployment changed during the backup test")
+
+    return check
 
 
 def _cluster_state(found: Any) -> str:
@@ -215,6 +319,7 @@ class OnDemandBackup:
         cluster: str,
         backup_id: str,
         labels: Mapping[str, str],
+        check_app: Callable[[], None],
         project: str | None = None,
         recorder: Callable[..., Any] = Recorder,
         sleep: Callable[[float], None] = time.sleep,
@@ -240,6 +345,7 @@ class OnDemandBackup:
         self.url = f"{ALLOYDB}/{self.backup_path}"
         self.requested = False
         self.recorder: Any = None
+        self._check_app = check_app
         self._new_recorder = recorder
         self._sleep = sleep
         self._clock = clock
@@ -284,12 +390,15 @@ class OnDemandBackup:
         deadline = self._clock() + QUEUE_BOUND_SECONDS
         url = f"{self.collection}?backupId={self.backup_id}&requestId={self.request_id}"
         while True:
+            self._check_app()
             source = self.api.get_cluster(self.region, self.cluster)
             self.verify_source(source)
             if _cluster_state(source) != "READY" or source.get("reconciling"):
                 raise SourceUnsettled("the source no longer reads READY at rest")
             self.requested = True
-            accepted = self.api.request("POST", url, self.body(), idempotent=False)
+            # Even an auth/throttle retry would bypass both of the checks above.
+            accepted = self.api.request("POST", url, self.body(), idempotent=False,
+                                        single_attempt=True)
             if accepted.status == 200:
                 body = _operation(accepted)
                 if "error" in body:
@@ -297,7 +406,8 @@ class OnDemandBackup:
                     raise BackupRefused(f"Google refused the backup: {code}: {message[:200]}")
                 break
             code, message = _error_of(accepted.body)
-            queued = code == "ABORTED" or "unable to queue" in message.lower()
+            queued = accepted.status == 409 and (code == "ABORTED"
+                                                  or "unable to queue" in message.lower())
             if not queued or self._clock() >= deadline:
                 raise BackupRefused(f"Google refused the backup: {code or accepted.status}: "
                                     f"{message[:200]}")
@@ -395,14 +505,25 @@ class BackupHarness(chaos.Harness):
     """chaos.py's harness, with the backup asked for at the moment its one bout is armed, and when
     the arm was sent and the bell had rung kept."""
 
-    def __init__(self, evidence: Path, take_backup: Callable[[], None]) -> None:
+    def __init__(self, evidence: Path, take_backup: Callable[[], None], *,
+                 check_app: Callable[[], None]) -> None:
+        check_app()  # the source may have taken minutes to settle
         super().__init__(evidence)
+        self._check_app = check_app
         self._take_backup = take_backup
         #: Google's refusal of the backup, when it would not take one; the bout then never arms.
         self.refusal: str | None = None
         self.arm_sent_at: datetime | None = None
         self.bell_at: datetime | None = None
         self._run_session: str | None = None
+
+    def request(self, method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
+        # Including the card create and any retry settled by the parent harness.
+        if method == "POST":
+            self._check_app()
+            if path.endswith("/arm") and self.arm_sent_at is None:
+                self.arm_sent_at = datetime.now(UTC)
+        return super().request(method, path, **kwargs)
 
     def post(self, session_id: str, control: str, timeout: float = 300) -> dict[str, Any]:
         if control == "arm" and self.arm_sent_at is None:
@@ -412,7 +533,6 @@ class BackupHarness(chaos.Harness):
                 # Raised on into the harness, which fails the scenario and releases the card.
                 self.refusal = str(refusal)
                 raise
-            self.arm_sent_at = datetime.now(UTC)
         answer = super().post(session_id, control, timeout)
         if control == "run":
             self._run_session = session_id
@@ -499,6 +619,31 @@ def settle_source(
         sleep(POLL_SECONDS)
 
 
+def _full_proof(row: Mapping[str, Any]) -> bool:
+    """A verified session can be a stoppage: only two successful lanes prove this step."""
+
+    terminal = row.get("terminal")
+    if (row.get("passed") is not True or not isinstance(terminal, Mapping)
+            or terminal.get("state") != "verified" or terminal.get("failure") is not None):
+        return False
+    expected = {"lakebase", "competitor"}
+    lanes = terminal.get("lanes")
+    if (not isinstance(lanes, Mapping) or set(lanes) != expected
+            or any(not isinstance(lane, Mapping) or lane.get("state") != "verified"
+                   for lane in lanes.values())):
+        return False
+    if row.get("round") != "survive_connection_spike":
+        return row.get("round") in ("make_schema_change_safely", "recover_deleted_order")
+    runtime = terminal.get("round5_runtime")
+    if not isinstance(runtime, Mapping) or runtime.get("state") != "verified":
+        return False
+    clocks = runtime.get("lanes")
+    return (isinstance(clocks, Mapping) and set(clocks) == expected
+            and all(isinstance(lane, Mapping) and lane.get("phase") == "verified"
+                    and valid_clock_ms(lane.get("bell_to_10000_observed_ms"))
+                    for lane in clocks.values()))
+
+
 def judge(
     harness: Any, recorder: Any, row: Mapping[str, Any] | None, report: dict[str, Any]
 ) -> tuple[list[str], list[str]]:
@@ -508,11 +653,8 @@ def judge(
         return [], [harness.refusal]
     if row is None:
         return ["the bout left no result"], []
-    # chaos also accepts a towel in its other scenarios. Only a full proof counts here.
-    terminal = row.get("terminal")
     bout = {
-        "passed": (row.get("passed") is True and isinstance(terminal, Mapping)
-                   and terminal.get("state") == "verified"),
+        "passed": _full_proof(row),
         "started_at": row.get("started_at"),
         "arm_sent_at": harness.arm_sent_at.isoformat() if harness.arm_sent_at else None,
         "bell_at": harness.bell_at.isoformat() if harness.bell_at else None,
@@ -525,6 +667,8 @@ def judge(
     }
     report["bout"] = bout
     if not bout["passed"]:
+        if row.get("passed") is True:
+            return ["the bout failed: missing a verified result for both timed lanes"], []
         return [f"the bout failed: {bout['detail'] or 'see chaos/events.jsonl'}"], []
     if bout["isolation_failures"]:
         return [f"another round left READY during the bout ({bout['isolation_failures']} "
@@ -555,15 +699,27 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, str(checkout))
     from server.manifest import load_manifest
 
-    manifest = load_manifest(generation / "manifest.json")
-    if manifest.gcp is None:
-        print("not a GCP installation's manifest")
+    try:
+        path = generation / "manifest.json"
+        if generation.is_symlink() or path.is_symlink():
+            raise AppUnconfirmed("redirected installation record")
+        manifest = load_manifest(path)
+        if manifest.gcp is None:
+            raise AppUnconfirmed("not a GCP installation's manifest")
+        check_app = app_guard(generation, manifest)
+    except (OSError, RuntimeError, ValueError) as error:
+        reason = str(error) if isinstance(error, AppUnconfirmed) else (
+            f"cannot verify the saved App identity ({type(error).__name__})")
+        (out / "backup.json").write_text(json.dumps({"round": round_id, "result": reason}),
+                                         encoding="utf-8")
+        print(f"REFUSED {round_id}: {reason}", flush=True)
         return 2
     api = gcp_client(manifest.gcp.project_id)
     region = manifest.gcp.region
     cluster = source_cluster(manifest, round_id)
     key = ROUND_SOURCES[round_id]
     backup = OnDemandBackup(api, project=manifest.gcp.project_id, region=region, cluster=cluster,
+                            check_app=check_app,
                             backup_id=backup_id(key, datetime.now(UTC)),
                             labels={**backup_labels(manifest), "anti-demo-round": key})
     report: dict[str, Any] = {"round": round_id, "source": cluster, "backup": backup.backup_id}
@@ -574,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.update({"CHAOS_COMPETITOR": COMPETITOR, "CHAOS_QUIET": "1"})
         chaos.ROUNDS = (round_id,)
         chaos.SCENARIOS = ("full-proof",)
-        harness = BackupHarness(out / "chaos", backup.take)
+        harness = BackupHarness(out / "chaos", backup.take, check_app=check_app)
         harness.run()
         row = next((item for item in harness.results if item.get("round") == round_id), None)
         failures, inconclusive = judge(harness, backup.recorder, row, report)

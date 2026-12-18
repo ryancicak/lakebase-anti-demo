@@ -78,28 +78,39 @@ def matches_card(snapshot: Any, round_id: str, competitor: str) -> bool:
     )
 
 
-def bell_elapsed_ms(round_id: str, snapshot: dict[str, Any]) -> float | None:
+def valid_clock_ms(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value < math.inf
+
+
+def bell_elapsed_ms(
+    round_id: str, snapshot: dict[str, Any], *, active_only: bool = False
+) -> float | None:
     """A physical lane clock, shared with the GCP backup test. Zero is a real reading.
 
     RUNNING and run_started_at can both precede revalidation (2/3) or opening the
     verifier (4/6). Active lanes have a projected floor, finished lanes a stopped
-    time. Round 5's bell-relative clocks live on its runtime, not its setup card.
+    time. Both clocks can already be stopped while the session is RUNNING and
+    awaiting diagnostics. They prove launch, but leave no race to interrupt.
+    Round 5's bell-relative clocks live on its runtime, not its setup card.
     """
     state = snapshot.get("state")
     if (
         state not in ("running", "verified")
+        or (active_only and state != "running")
         or snapshot.get("failure") is not None
         or snapshot.get("towel") is not None
     ):
         return None
     runtime = snapshot.get("round5_runtime")
-    if runtime is not None and (
-        round_id != "survive_connection_spike"
-        or not isinstance(runtime, dict)
-        or runtime.get("state") != state
-        or not isinstance(runtime.get("bell_id"), str)
-        or not runtime["bell_id"].strip()
-    ):
+    if round_id == "survive_connection_spike":
+        if (
+            not isinstance(runtime, dict)
+            or runtime.get("state") != state
+            or not isinstance(runtime.get("bell_id"), str)
+            or not runtime["bell_id"].strip()
+        ):
+            return None
+    elif runtime is not None:
         return None
     lanes = (runtime or snapshot).get("lanes")
     if not isinstance(lanes, dict):
@@ -111,14 +122,11 @@ def bell_elapsed_ms(round_id: str, snapshot: dict[str, Any]) -> float | None:
         for lane in lanes.values()
     ):
         return None
-    wanted = ("connecting", "verifying") if state == "running" else ("verified",)
     for key in ("competitor", "lakebase"):
         lane = lanes.get(key)
         if lane is None:
             continue
         if runtime is None:
-            if lane.get("state") not in wanted:
-                continue
             activity = lane.get("activity")
             if isinstance(activity, dict) and activity.get("phase") in (
                 "armed",
@@ -127,11 +135,30 @@ def bell_elapsed_ms(round_id: str, snapshot: dict[str, Any]) -> float | None:
                 "preparing_incident",
             ):
                 continue
-        elif not lane.get("phase") or (lane["phase"] == "verified") != (state == "verified"):
-            continue
-        for field in ("elapsed_at_snapshot_ms", "elapsed_ms"):
-            value = lane.get(field)
-            if type(value) in (int, float) and 0 <= value < math.inf:
+            if lane.get("state") == "verified":
+                if not active_only and valid_clock_ms(lane.get("elapsed_ms")):
+                    return lane["elapsed_ms"]
+                continue
+            if state != "running" or lane.get("state") not in ("connecting", "verifying"):
+                continue
+            clocks = (lane.get("elapsed_at_snapshot_ms"), lane.get("elapsed_ms"))
+        else:
+            phase, stop = lane.get("phase"), lane.get("bell_to_10000_observed_ms")
+            if phase in ("verified", "holding") or stop is not None:
+                if not active_only and valid_clock_ms(stop):
+                    return stop
+                continue
+            if state != "running" or phase not in (
+                "dispatching",
+                "provisioning_proxy",
+                "verifying_proxy",
+                "verifying_path",
+                "ramping",
+            ):
+                continue
+            clocks = (lane.get("elapsed_at_snapshot_ms"),)
+        for value in clocks:
+            if valid_clock_ms(value):
                 return value
     return None
 
@@ -314,7 +341,7 @@ def main() -> int:
                 lanes=lanes,
                 elapsed_ms=elapsed,
             )
-            running |= snapshot["state"] == "running"
+            running |= bell_elapsed_ms(round_id, snapshot, active_only=True) is not None
         if args.stop_start and not running:
             raise LaunchError("no bout still running to interrupt")
 

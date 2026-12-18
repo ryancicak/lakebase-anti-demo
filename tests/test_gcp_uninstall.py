@@ -393,15 +393,39 @@ def test_a_copy_name_is_not_authority_to_delete_a_foreign_cluster(name, change):
     assert all(method == "GET" for method, *_ in transport.calls)
 
 
+@pytest.mark.parametrize("policy", [{}, {"anti-demo-contract": "foreign"}])
 @pytest.mark.parametrize("label", ["safe-change-source-id", "safe-change-provider",
                                    "anti-demo-contract"])
-def test_a_recovery_copy_with_a_conflicting_adapter_contract_is_not_deleted(label):
+def test_a_recovery_copy_with_a_conflicting_adapter_contract_is_not_deleted(label, policy):
     live = _restored(R3_COPY)
     live["labels"][label] = "foreign"
     api, transport, _ = client([("GET", f"/clusters/{R3_COPY}", ok(live))])
     with pytest.raises(GcpSetupError, match="ownership"):
-        delete_copies(api, gcp_manifest())
+        delete_copies(api, gcp_manifest(gcp=gcp_section(policy_labels=policy)))
     assert all(method == "GET" for method, *_ in transport.calls)
+
+
+@pytest.mark.parametrize(("settings", "value"), [
+    ({"policy_labels": {"anti-demo-contract": "legacy"}}, "legacy"),
+    ({"lease_date_label": "anti-demo-contract"}, "2026-11-12"),
+])
+def test_uninstall_recognizes_legacy_contract_values_only_on_round_two(settings, value):
+    manifest = gcp_manifest(gcp=gcp_section(**settings))
+    script = []
+    for copy, contract in ((R3_COPY, "recovery-v1"), (R2_COPY, value)):
+        live, primary = _restored(copy), _copy_primary(copy)
+        for row in (live, primary):
+            row["labels"]["anti-demo-contract"] = contract
+            row["labels"]["expires-at"] = str(int(manifest.expires_at.timestamp()))
+        path = f"/clusters/{copy}"
+        script.extend([
+            ("GET", path, ok(live)), ("GET", f"{path}/instances", ok({"instances": [primary]})),
+            ("DELETE", f"{path}?force=true", ok(operation("del", done=True, response={}))),
+            ("GET", path, Response(404, None, {})),
+        ])
+    api, transport, _ = client([*script, *_no_proofs()])
+    assert delete_copies(api, manifest) == [R3_COPY, R2_COPY]
+    assert not transport.script
 
 
 @pytest.mark.parametrize("change", ["owner", "name", "extra", "more"])

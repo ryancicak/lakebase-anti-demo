@@ -11,10 +11,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from test_gcp_api import client, error, ok
+from test_gcp_lane_apply_retry import inputs
 from test_gcp_round5_engine import seal
 from test_gcp_round5_runner import OUTPUTS
 from test_manifest_v9 import gcp_manifest
 
+from server import gcp_lifecycle
 from server import gcp_round5_setup as setup
 from server import gcp_runner_refresh as refresh
 from server.coordination import InMemoryBoutLeaseStore, LeaseLostError, round_ring_key
@@ -114,7 +116,7 @@ async def upgrade(tmp_path):
 @pytest.mark.parametrize("state", ["ACTIVE", "STOPPED"])
 @pytest.mark.parametrize("lost_ack", [True, False])
 async def test_old_warmer_is_excluded_through_deploy_and_all_leases_released(
-    upgrade, state, lost_ack,
+    upgrade, state, lost_ack, monkeypatch,
 ):
     u = upgrade
     u.apps.state = state
@@ -124,6 +126,11 @@ async def test_old_warmer_is_excluded_through_deploy_and_all_leases_released(
     assert url == "https://test.example.com"
     assert u.apps.events == (["STOPPED"] if state == "ACTIVE" else []) + [
         "install", "ACTIVE", "deploy"]
+    assert refresh.needs_refresh(u.manifest, u.generation)
+    ready = Mock(return_value={"round5_ring_ready": True})
+    monkeypatch.setattr(gcp_lifecycle, "verify_readyz", ready)
+    refresh.confirm_ready(u.generation, url, "test-profile")
+    ready.assert_called_once_with(url, "test-profile", require_runners=True)
     assert not refresh.needs_refresh(u.manifest, u.generation)
     assert not u.marker.exists()
     expected = {round_ring_key(u.manifest.installation_id, r.value) for r in RoundId}
@@ -197,7 +204,7 @@ async def test_setup_failure_after_vm_mutation_leaves_stopped_resumable_state(up
         client_id=CLIENT)
 
 
-async def test_failure_after_reseal_resumes_cutover_without_resetting_vms(upgrade):
+async def test_failure_after_reseal_resumes_cutover_without_resetting_vms(upgrade, monkeypatch):
     u = upgrade
     with pytest.raises(RuntimeError, match="sync"):
         await u.run(deploy=Mock(side_effect=RuntimeError("sync failed")))
@@ -214,7 +221,81 @@ async def test_failure_after_reseal_resumes_cutover_without_resetting_vms(upgrad
                            lambda check: u.manifest, deploy)
     deploy.assert_called_once()
     assert u.apps.events[-1] == "ACTIVE" and u.apps.events.count("install") == 1
+    monkeypatch.setattr(gcp_lifecycle, "verify_readyz",
+                        Mock(return_value={"round5_ring_ready": True}))
+    refresh.confirm_ready(u.generation, deploy.return_value, "test-profile")
     assert not u.marker.exists()
+
+
+async def test_unready_runner_never_allows_the_weaker_redeploy_on_retry(upgrade, monkeypatch):
+    u = upgrade
+    _, url = await u.run()
+    verify = Mock(side_effect=[GcpSetupError("timeout"), {"ring_ready": True},
+                               {"ring_ready": True, "round5_ring_ready": False},
+                               {"ring_ready": True, "round5_ring_ready": True}])
+    monkeypatch.setattr(gcp_lifecycle, "verify_readyz", verify)
+    for _ in range(3):
+        with pytest.raises(GcpSetupError):
+            refresh.confirm_ready(u.generation, url, "test-profile")
+        assert not setup.round5_stale(u.manifest)
+        assert refresh.needs_refresh(u.manifest, u.generation)
+    refresh.confirm_ready(u.generation, url, "test-profile")
+    assert not refresh.needs_refresh(u.manifest, u.generation)
+    assert all(call.kwargs["require_runners"] for call in verify.call_args_list)
+
+
+def test_expired_maintenance_fence_cannot_apply_a_prepared_plan(tmp_path, monkeypatch):
+    gen = Generation(tmp_path)
+    gen.admin_password.write_text("fixture")
+    terraform = gcp_lifecycle.Terraform(gen, inputs())
+    run = Mock(side_effect=[
+        SimpleNamespace(returncode=0), SimpleNamespace(returncode=2),
+        SimpleNamespace(returncode=0, stdout=json.dumps({
+            "complete": True, "applyable": True, "errored": False,
+            "resource_changes": [{"change": {"actions": ["update"]}}],
+        })),
+    ])
+    monkeypatch.setattr(terraform, "_terraform", run)
+    with pytest.raises(GcpSetupError, match="lost"):
+        terraform.apply(check=Mock(side_effect=GcpSetupError("lease lost")))
+    assert [call.args[0] for call in run.call_args_list] == ["init", "plan", "show"]
+
+
+def test_upgrade_path_neither_repairs_nor_grants_and_rechecks_after_fence_loss(
+    tmp_path, monkeypatch,
+):
+    import databricks.sdk
+    from test_gcp_lifecycle import sealed_round4
+    from test_gcp_manifest import datastream_lane, spark_lane
+    from test_manifest import _v7_round6
+
+    gen = Generation(tmp_path)
+    gen.restore_proof.write_text("{}")
+    gen.app_record.write_text(json.dumps(dict(name=NAME, created=True, client_id=CLIENT)))
+    manifest = sealed_round4(round4=spark_lane(), round6=datastream_lane())
+    manifest.round6 = _v7_round6(manifest.round_lakebase(6))
+    manifest.round5_gcp = seal(gcp_runner_sha256="0" * 64)
+    workspace = SimpleNamespace()
+    for key in ("DATABRICKS_APP_CLIENT_ID", "DATABRICKS_WAREHOUSE_ID",
+                gcp_lifecycle.lifecycle.ROUND4_CATALOG_ENV, "DATABRICKS_CDF_CATALOG"):
+        monkeypatch.setenv(key, "test")
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda profile: workspace)
+    monkeypatch.setattr(gcp_lifecycle.Terraform, "outputs", lambda self: OUTPUTS)
+    monkeypatch.setattr(gcp_lifecycle, "ensure_app", lambda *a: CLIENT)
+    monkeypatch.setattr(gcp_lifecycle, "gcp_client", lambda _: object())
+    monkeypatch.setattr(gcp_lifecycle, "_round4_source",
+                        lambda *a: SimpleNamespace(kind="EXTERNAL"))
+    monkeypatch.setattr(gcp_lifecycle, "unreadable_features", lambda *a: ())
+    monkeypatch.setattr(setup, "verify_refresh_targets", Mock())
+    forbidden = Mock(side_effect=AssertionError("unguarded mutation"))
+    for name in ("repair_round4_source", "grant_app_service_credential"):
+        monkeypatch.setattr(gcp_lifecycle, name, forbidden)
+    monkeypatch.setattr(setup, "install_round5", forbidden)
+    monkeypatch.setattr(refresh, "refresh_and_deploy",
+                        lambda *a: a[-1](Mock(side_effect=GcpSetupError("lease lost"))))
+    with pytest.raises(GcpSetupError, match="lease lost"):
+        gcp_lifecycle.GcpSetup(inputs(), gen)._rounds(manifest)
+    forbidden.assert_not_called()
 
 
 async def test_refresh_marker_cannot_retarget_another_installation(upgrade):

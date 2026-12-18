@@ -283,13 +283,25 @@ async def _cutover(
             if _deployment(current) == _deployment(original):
                 await fence.worker(lambda: power("STOPPED"))
             raise
-        record.unlink()
+        # Deployment acceptance does not prove the new warm coordinator can start.
+        # The caller must verify readiness *after* release before clearing the intent.
         return updated, url
     finally:
         if heartbeat is not None:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
         await fence.release()
+
+
+def confirm_ready(generation: Generation, url: str, profile: str) -> None:
+    from .gcp_lifecycle import verify_readyz
+
+    # A timeout, interrupted check or negative read must not allow a retry down
+    # the weaker same-build path simply because the VM digests already match.
+    ready = verify_readyz(url, profile, require_runners=True)
+    if ready.get("round5_ring_ready") is not True:
+        raise GcpSetupError("The upgraded runners are not ready; refresh still pending")
+    (generation.root / _RECORD).unlink()
 
 
 def refresh_and_deploy(

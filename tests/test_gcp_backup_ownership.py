@@ -1,4 +1,4 @@
-"""The release bar must prove both AlloyDB identities before deleting an on-demand backup."""
+"""The bar must prove the App, source cluster and backup belong to the same installation."""
 
 from __future__ import annotations
 
@@ -10,11 +10,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from test_gcp_api import PROJECT, REGION, client, error, ok, operation
-from test_gcp_release_bar import RUN, gcp_backup
+from test_gcp_release_bar import RUN, backup_install, gcp_backup
 from test_manifest_v9 import NOW, gcp_manifest
 
 from server.gcp_api import GcpError, Response
-from server.manifest import save_manifest
 
 HOME = f"projects/{PROJECT}/locations/{REGION}"
 SOURCE = {
@@ -38,10 +37,11 @@ class OneSample(gcp_backup.Recorder):
             self.sample()
 
 
-def _backup(api):
+def _backup(api, *, check_app=lambda: None, sleep=lambda _: None):
     return gcp_backup.OnDemandBackup(
         api, project=PROJECT, region=REGION, cluster="r2-src",
-        backup_id=gcp_backup.backup_id("r2", NOW), recorder=OneSample, sleep=lambda _: None,
+        backup_id=gcp_backup.backup_id("r2", NOW), recorder=OneSample, sleep=sleep,
+        check_app=check_app,
         labels={**gcp_backup.backup_labels(gcp_manifest()), "anti-demo-round": "r2",
                 "cost-center": "demo"})
 
@@ -82,6 +82,39 @@ def test_same_second_bouts_get_distinct_ids_and_queue_retries_reuse_the_nonce():
     assert backup.recorder.backup_uid == "backup-uid"
 
 
+def test_a_queue_retry_must_confirm_the_same_live_app_again(tmp_path, monkeypatch):
+    install = backup_install(monkeypatch, tmp_path)
+    check = gcp_backup.app_guard(install.root, install.manifest)
+    api, transport, _ = client([READ_SOURCE, (*POST, error(409, "ABORTED", "unable to queue"))])
+
+    def replaced(_seconds):
+        install.live["service_principal_client_id"] = "replacement"
+
+    backup = _backup(api, check_app=check, sleep=replaced)
+    with pytest.raises(gcp_backup.AppUnconfirmed, match="principal"):
+        backup.take()
+    assert [method for method, _, _ in transport.calls] == ["GET", "POST"]
+    assert "no delete" in backup.delete()
+
+
+def test_each_authorized_create_is_a_single_transport_attempt(monkeypatch):
+    api, _, _ = client([])
+    events = []
+
+    def request(method, url, body=None, **options):
+        events.append(method)
+        if method == "GET":
+            return ok(SOURCE)
+        assert method == "POST" and options == {"idempotent": False, "single_attempt": True}
+        return error(409, "ABORTED", "busy") if events.count("POST") == 1 else DENIED
+
+    monkeypatch.setattr(api, "request", request)
+    backup = _backup(api, check_app=lambda: events.append("App"))
+    with pytest.raises(gcp_backup.BackupRefused, match="PERMISSION_DENIED"):
+        backup.take()
+    assert events == ["App", "GET", "POST"] * 2
+
+
 def test_a_normalized_run_id_or_colliding_policy_label_cannot_claim_a_backup():
     manifest = gcp_manifest()
     with pytest.raises(SystemExit, match="labels"):
@@ -93,6 +126,8 @@ def test_a_normalized_run_id_or_colliding_policy_label_cannot_claim_a_backup():
 
 @pytest.mark.parametrize("answer", [
     DENIED, error(409, "ALREADY_EXISTS", "taken"), OSError("lost reply"),
+    error(401, "UNAUTHENTICATED", "expired"), error(429, "RESOURCE_EXHAUSTED", "slow down"),
+    error(503, "UNAVAILABLE", "unable to queue"),
     ok(operation("create", done=True, error={"code": 6, "message": "taken"})),
     ok({}), ok({"name": f"{HOME}/clusters/r2-src"}),
 ])
@@ -135,9 +170,102 @@ def test_an_unverified_or_unreadable_source_blocks_the_create(answer):
     assert [method for method, _, _ in transport.calls] == ["GET"]
 
 
+def _refuse_before_use(tmp_path, monkeypatch):
+    monkeypatch.setattr(gcp_backup, "gcp_client", lambda _: pytest.fail("contacted Google"))
+    monkeypatch.setattr(gcp_backup.chaos, "AppClient", lambda: pytest.fail("contacted App"))
+    out = tmp_path / "report"
+    assert gcp_backup.main([str(tmp_path), "make_schema_change_safely", str(out)]) == 2
+    assert not (out / "chaos").exists()
+    return json.loads((out / "backup.json").read_text())["result"]
+
+
+@pytest.mark.parametrize("url", [
+    "", "http://app.example.invalid", "https://", "https://actor@app.example.invalid",
+    "https://app.example.invalid:8443", "https://app.example.invalid/other",
+    "https://app.example.invalid?private", "https://app.example.invalid/#private",
+    "https://app.example.invalid\\other", "https://app.example.invalid\n", "https://127.0.0.1",
+])
+def test_unsafe_origin_is_refused_even_if_the_sdk_would_echo_it(tmp_path, monkeypatch, url):
+    install = backup_install(monkeypatch, tmp_path)
+    install.live["url"] = url
+    monkeypatch.setenv("ANTI_DEMO_APP_URL", url)
+    assert "HTTPS" in _refuse_before_use(tmp_path, monkeypatch)
+    assert not install.reads
+
+
+def test_sdk_failure_is_not_an_identity_or_a_reason_to_echo_configuration(
+    tmp_path, monkeypatch, capsys,
+):
+    backup_install(monkeypatch, tmp_path)
+
+    def unavailable(_name):
+        raise RuntimeError("private configuration detail")
+
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient",
+                        lambda **kw: SimpleNamespace(apps=SimpleNamespace(get=unavailable)))
+    result = _refuse_before_use(tmp_path, monkeypatch)
+    assert "RuntimeError" in result
+    assert "private configuration detail" not in result + capsys.readouterr().out
+
+
+@pytest.mark.parametrize("where,change", [
+    ("app", {"name": "another-app"}), ("app", {"service_principal_client_id": "another"}),
+    ("app", {"url": "https://other.example.invalid"}), ("app", {"url": None}),
+    ("app", {"resources": []}), ("app", {"effective_resources": [{"name": "other"}]}),
+    ("binding", {"name": "other"}), ("secret", {"scope": "test-app-different-run"}),
+    ("secret", {"key": "other"}), ("secret", {"permission": "WRITE"}),
+    ("app", {"pending_deployment": {}}), ("app", {"active_deployment": None}),
+    ("app", {"app_status": {"state": "CRASHED"}}), ("app", {"compute_status": None}),
+    ("app", {"last_deployment_id": "newer"}), ("active", {"deployment_id": ""}),
+    ("active", {"mode": "AUTO_SYNC"}), ("active", {"status": {"state": "FAILED"}}),
+    ("active", {"status": None}), ("active", {"source_code_path": "/Users/example/test-app"}),
+])
+def test_app_evidence_must_be_complete_and_agree_before_google_or_a_card(
+    tmp_path, monkeypatch, where, change,
+):
+    install = backup_install(monkeypatch, tmp_path)
+    live = install.live
+    binding = live["resources"][0]
+    parts = {"app": live, "binding": binding, "secret": binding["secret"],
+             "active": live["active_deployment"]}
+    parts[where].update(change)
+    _refuse_before_use(tmp_path, monkeypatch)
+    assert install.reads == [(install.manifest.databricks.profile, "test-app")]
+
+
+@pytest.mark.parametrize("case", [
+    "wrong-profile", "wrong-provision", "missing-app", "unconfirmed-app", "wrong-seal",
+    "missing-seal", "wrong-source-receipt",
+])
+def test_app_identity_starts_from_the_saved_generation(tmp_path, monkeypatch, case):
+    install = backup_install(monkeypatch, tmp_path)
+    root = install.root
+    if case == "wrong-profile":
+        monkeypatch.setenv("ANTI_DEMO_PROFILE", "other")
+    elif case == "wrong-provision":
+        path = root / "provision.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "databricks_profile": "other"}))
+    elif case == "missing-app":
+        (root / "app.json").unlink()
+    elif case == "unconfirmed-app":
+        (root / "app.json").write_text('{"name":"test-app","creation_pending":true}')
+    elif case == "wrong-source-receipt":
+        (root / "app-source.json").write_text('{"run_id":"another"}')
+    else:
+        path = root / "manifest.json"
+        manifest = json.loads(path.read_text())
+        if case == "wrong-seal":
+            manifest["round4"]["app_service_principal_client_id"] = "different"
+        else:
+            del manifest["round6"]
+        path.write_text(json.dumps(manifest))
+    _refuse_before_use(tmp_path, monkeypatch)
+    assert not install.reads
+
+
 @pytest.mark.parametrize("queue", [False, True])
 def test_cli_rechecks_the_settled_uid_at_arm_and_on_queue_retries(tmp_path, monkeypatch, queue):
-    save_manifest(gcp_manifest(), tmp_path / ".anti-demo-gcp" / "manifest.json")
+    backup_install(monkeypatch, tmp_path)
     api, transport, _ = client([
         READ_SOURCE,
         *([READ_SOURCE, (*POST, error(409, "ABORTED", "busy"))] if queue else []),
@@ -145,7 +273,8 @@ def test_cli_rechecks_the_settled_uid_at_arm_and_on_queue_retries(tmp_path, monk
     ])
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setattr(gcp_backup, "gcp_client", lambda project: api)
-    monkeypatch.setattr(gcp_backup, "BackupHarness", lambda path, take: SimpleNamespace(run=take))
+    monkeypatch.setattr(gcp_backup, "BackupHarness",
+                        lambda path, take, *, check_app: SimpleNamespace(run=take))
     monkeypatch.setattr(gcp_backup.chaos, "ROUNDS", ())
     monkeypatch.setattr(gcp_backup.chaos, "SCENARIOS", ())
     monkeypatch.setenv("CHAOS_QUIET", "0")

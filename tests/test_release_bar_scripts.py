@@ -412,23 +412,26 @@ class FakeApp:
         if elapsed >= self.duration:
             session["state"] = "verified"
         finished = session["state"] == "verified"
+        measured = min(elapsed, self.duration) * 1000
+        session["lanes"] = {
+            key: {
+                "state": "verified" if finished else "connecting",
+                "elapsed_ms" if finished else "elapsed_at_snapshot_ms": measured,
+            }
+            for key in ("lakebase", "competitor")
+        }
         if session["round"]["id"] == "survive_connection_spike":
             session["round5_runtime"] = {
                 "state": session["state"],
                 "bell_id": "test-bell",
                 "lanes": {
-                    "competitor": {
-                        "elapsed_at_snapshot_ms": elapsed * 1000,
+                    key: {
+                        "elapsed_at_snapshot_ms": measured,
+                        "bell_to_10000_observed_ms": measured if finished else None,
                         "phase": "verified" if finished else "dispatching",
                     }
+                    for key in session["lanes"]
                 },
-            }
-        else:
-            session["lanes"] = {
-                "competitor": {
-                    "state": "verified" if finished else "connecting",
-                    "elapsed_ms" if finished else "elapsed_at_snapshot_ms": elapsed * 1000,
-                }
             }
 
     def call(self, method: str, path: str, body=None, timeout: float = 120):
@@ -827,6 +830,54 @@ def test_restart_waits_for_every_bell_and_accepts_a_fast_finish(tmp_path, monkey
         for line in (evidence / "events.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert events.index("restart_begin") < events.index("restart_done") < events.index("all_ready")
+
+
+@pytest.mark.parametrize("round_id", ["put_model_score_in_app", "survive_connection_spike"])
+@pytest.mark.parametrize("stop_start", [False, True])
+def test_stopped_lane_clocks_prove_launch_but_not_an_interruption(
+    tmp_path, monkeypatch, round_id, stop_start
+):
+    args = ["--stop-start"] if stop_start else []
+    restart, evidence, app, clock = _restart(
+        tmp_path, monkeypatch, *args, "--after-bell", "0", round_id
+    )
+    tick, advance = app._tick, clock.sleep
+
+    def diagnostics(session):
+        # Both measurements have stopped. The runner hasn't published its verdict yet.
+        if clock.seconds == 0:
+            advance(app.duration)
+        tick(session)
+        session["state"] = "running"
+        if "round5_runtime" in session:
+            session["round5_runtime"]["state"] = "running"
+
+    def redeploy(seconds):
+        if (evidence / "READY_FOR_RESTART").exists():
+            app.restarted = True
+        advance(seconds)
+
+    monkeypatch.setattr(app, "_tick", diagnostics)
+    monkeypatch.setattr(clock, "sleep", redeploy)
+    assert restart.main() == (2 if stop_start else 0)
+    assert (evidence / "READY_FOR_RESTART").exists() is not stop_start
+    assert app.restarted is not stop_start
+    assert '"kind": "bell_observed"' in (evidence / "events.jsonl").read_text()
+
+
+def test_restart_needs_a_live_clock_not_just_a_runtime_or_an_active_lane_state():
+    restart = _load("restart")
+    round_id = "survive_connection_spike"
+    stopped = {"phase": "holding", "bell_to_10000_observed_ms": 13, "elapsed_at_snapshot_ms": 13}
+    starting = {"phase": "dispatching"}
+    runtime = {"state": "running", "bell_id": "b", "lanes": {"lakebase": starting}}
+    snapshot = {"state": "running", "round5_runtime": runtime}
+    assert restart.bell_elapsed_ms(round_id, snapshot) is None
+    runtime["lanes"]["competitor"] = stopped
+    assert restart.bell_elapsed_ms(round_id, snapshot) == 13
+    assert restart.bell_elapsed_ms(round_id, snapshot, active_only=True) is None
+    starting["elapsed_at_snapshot_ms"] = 0
+    assert restart.bell_elapsed_ms(round_id, snapshot, active_only=True) == 0
 
 
 @pytest.mark.parametrize(

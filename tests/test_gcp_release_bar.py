@@ -2,7 +2,7 @@
 and `alloydb_postgres` accepted wherever `azure_postgres` is.
 
 Every Google read goes through the scripted client the other GCP tests use, every Databricks read
-through a fake `databricks` CLI, and every app call through the release-bar tests' FakeApp. Nothing
+through a fake CLI or SDK, and every app call through the release-bar tests' FakeApp. Nothing
 reaches a cloud, nothing sleeps, and every identifier is a placeholder.
 """
 
@@ -307,6 +307,50 @@ BACKUP_SOURCE_READ = ("GET", "/clusters/r2-src", ok({
 }))
 
 
+def backup_install(monkeypatch, checkout: Path) -> Any:
+    """A sealed checkout and its deployed App. Only the SDK response model is real."""
+    from dataclasses import replace
+
+    from databricks.sdk.service.apps import App
+    from test_gcp_uninstall import _stopped_record, sealed_rounds_manifest
+
+    manifest = sealed_rounds_manifest()
+    root = _install(checkout, manifest)
+    record = {"name": "test-app", "created": True, "client_id": "app-client"}
+    (root / "app.json").write_text(json.dumps(record))
+    provision = replace(
+        _stopped_record(), run_id=manifest.run_id, installation_id=manifest.installation_id,
+        project_id=manifest.gcp.project_id, databricks_profile=manifest.databricks.profile,
+        region=manifest.gcp.region, zone=manifest.gcp.zone, principal=manifest.gcp.principal,
+        databricks_user=manifest.databricks.user)
+    provision.write(root / "provision.json")
+    key = "anti-demo-manifest-json"
+    live = {
+        "name": "test-app", "service_principal_client_id": "app-client",
+        "url": "https://test-app.example.invalid",
+        "app_status": {"state": "RUNNING"}, "compute_status": {"state": "ACTIVE"},
+        "resources": [{"name": key, "secret": {
+            "key": key, "scope": f"test-app-{manifest.run_id}", "permission": "READ"}}],
+        "active_deployment": {
+            "deployment_id": "original", "status": {"state": "SUCCEEDED"}, "mode": "SNAPSHOT",
+            "source_code_path": f"/Users/{manifest.databricks.user}/test-app"},
+    }
+    reads = []
+
+    def workspace(*, profile):
+        def get(name):
+            reads.append((profile, name))
+            return App.from_dict(live)
+
+        return SimpleNamespace(apps=SimpleNamespace(get=get))
+
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setenv("ANTI_DEMO_PROFILE", manifest.databricks.profile)
+    monkeypatch.setenv("ANTI_DEMO_APP_URL", live["url"] + "/")
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", workspace)
+    return SimpleNamespace(root=root, manifest=manifest, live=live, reads=reads)
+
+
 class FakeRecorder:
     def __init__(self, *args: Any) -> None:
         self.args = args
@@ -319,7 +363,7 @@ class FakeRecorder:
 def _backup(api: Any, **options: Any) -> Any:
     return gcp_backup.OnDemandBackup(api, region="us-west1", cluster="r2-src",
                                      backup_id=BACKUP_ID, labels={"anti-demo-run-id": RUN},
-                                     recorder=FakeRecorder, **options)
+                                     recorder=FakeRecorder, check_app=lambda: None, **options)
 
 
 def _request_id(url: str) -> str:
@@ -478,7 +522,8 @@ def test_overlap_requires_a_fresh_sample_after_the_bell() -> None:
 
 
 def _harness(monkeypatch, tmp_path: Path, take: Any,
-             round_id: str = "make_schema_change_safely") -> tuple[Any, FakeApp]:
+             round_id: str = "make_schema_change_safely", *,
+             check_app=lambda: None) -> tuple[Any, FakeApp]:
     chaos = gcp_backup.chaos
     clock = FakeClock()
     app = FakeApp(chaos)
@@ -491,7 +536,7 @@ def _harness(monkeypatch, tmp_path: Path, take: Any,
     monkeypatch.setattr(chaos, "SCENARIOS", ("full-proof",))
     monkeypatch.setenv("CHAOS_QUIET", "1")
     monkeypatch.setenv("CHAOS_COMPETITOR", "alloydb_postgres")
-    return gcp_backup.BackupHarness(tmp_path / "chaos", take), app
+    return gcp_backup.BackupHarness(tmp_path / "chaos", take, check_app=check_app), app
 
 
 def test_the_backup_is_asked_for_between_the_fight_card_and_its_arm(monkeypatch, tmp_path) -> None:
@@ -535,9 +580,11 @@ def _recorder(*samples: tuple[datetime, str], error_text: str | None = None) -> 
 
 
 def _bout(passed: bool = True, **fields: Any) -> dict[str, Any]:
+    state = "verified" if passed else "failed"
     return {"round": "make_schema_change_safely", "passed": passed,
             "started_at": NOW.isoformat(),
-            "terminal": {"state": "verified" if passed else "failed"}, **fields}
+            "terminal": {"state": state, "lanes": {
+                "lakebase": {"state": state}, "competitor": {"state": state}}}, **fields}
 
 
 @pytest.mark.parametrize("round_id", ["make_schema_change_safely", "recover_deleted_order"])
@@ -570,7 +617,8 @@ def test_a_verified_session_without_a_real_clock_cannot_prove_overlap(
 
     def no_timer(session):
         session.update(state="verified",
-                       lanes={"competitor": {"state": "verified", "elapsed_ms": elapsed}})
+                       lanes={key: {"state": "verified", "elapsed_ms": elapsed}
+                              for key in ("lakebase", "competitor")})
 
     monkeypatch.setattr(app, "_tick", no_timer)
     assert harness.run() == 0  # a verified chaos bout, not evidence that it raced a backup
@@ -588,6 +636,41 @@ def test_round_five_already_has_a_bell_relative_clock_in_the_run_answer(monkeypa
     answer = harness.post(session_id, "run")
     assert answer["round5_runtime"]["lanes"]["competitor"]["elapsed_at_snapshot_ms"] == 0
     assert harness.bell_at == NOW
+
+
+@pytest.mark.parametrize("round_id", list(gcp_backup.ROUND_SOURCES))
+def test_a_verified_stoppage_is_not_a_full_backup_proof(monkeypatch, tmp_path, round_id):
+    harness, _ = _harness(monkeypatch, tmp_path, lambda: None, round_id)
+    assert harness.run() == 0
+    row, = harness.results
+    recorder = _recorder((NOW + timedelta(seconds=1), "InProgress"))
+    assert gcp_backup.judge(harness, recorder, row, {}) == ([], [])
+    terminal = row["terminal"]
+    for lane in ("lakebase", "competitor"):
+        terminal["lanes"][lane]["state"] = "failed"
+        assert gcp_backup.judge(harness, recorder, row, {})[0]
+        terminal["lanes"][lane]["state"] = "verified"
+    if round_id == "survive_connection_spike":
+        for clock in terminal["round5_runtime"]["lanes"].values():
+            observed = clock["bell_to_10000_observed_ms"]
+            for invalid in (None, False, -1, float("inf")):
+                clock["bell_to_10000_observed_ms"] = invalid
+                assert gcp_backup.judge(harness, recorder, row, {})[0]
+            clock["bell_to_10000_observed_ms"] = observed
+    del terminal["lanes"]["lakebase"]
+    assert gcp_backup.judge(harness, recorder, row, {})[0]
+
+
+def test_a_changed_deployment_blocks_the_card_before_any_post(monkeypatch, tmp_path):
+    install = backup_install(monkeypatch, tmp_path)
+    check_app = gcp_backup.app_guard(install.root, install.manifest)
+    harness, app = _harness(monkeypatch, tmp_path, lambda: pytest.fail("created a backup"),
+                            check_app=check_app)
+    install.live["active_deployment"]["deployment_id"] = "replacement"
+    assert harness.run() == 1
+    assert "deployment changed" in harness.results[0]["detail"]
+    assert all(method == "GET" for method, _ in app.calls)
+    assert install.reads == [(install.manifest.databricks.profile, "test-app")] * 3
 
 
 @pytest.mark.parametrize(("harness", "recorder", "row", "expected"), [
@@ -661,15 +744,16 @@ def _main(monkeypatch, tmp_path: Path, *, run=None, settle=None, delete_error=No
     """gcp_backup.main over a saved manifest, with the cloud and the harness faked."""
 
     checkout = tmp_path / "checkout"
-    _install(checkout, gcp_manifest())
+    backup_install(monkeypatch, checkout)
     out = tmp_path / "out"
     harnesses: list[Any] = []
     FakeBackup.made = []
 
     class FakeHarness:
-        def __init__(self, evidence: Path, take: Any) -> None:
+        def __init__(self, evidence: Path, take: Any, *, check_app) -> None:
             import os
 
+            check_app()
             self.competitor = os.environ.get("CHAOS_COMPETITOR")
             self.refusal, self.isolation_failures = refusal, []
             self.arm_sent_at, self.bell_at = NOW, NOW + timedelta(seconds=2)

@@ -637,7 +637,7 @@ class Terraform:
         if result.returncode != 0:
             raise GcpSetupError(f"terraform init failed: {_tail(result)}")
 
-    def apply(self) -> None:
+    def apply(self, *, check: Callable[[], None] | None = None) -> None:
         """Apply, asked again only when every error is a refusal a second run gets past.
 
         Planned first: state that already matches its configuration is left alone, so a resumed
@@ -660,6 +660,8 @@ class Terraform:
                     raise GcpSetupError(f"terraform plan failed: {_tail(plan)}")
                 shown = self._terraform("show", "-json", saved, timeout=600)
                 self._require_safe_plan(shown)
+                if check:
+                    check()
                 self._echo(f"APPLY infra/gcp (attempt {attempt} of {TERRAFORM_ATTEMPTS})")
                 result = self._terraform("apply", "-input=false", "-no-color", saved,
                                          timeout=5400)
@@ -1862,7 +1864,11 @@ def verify_readyz(
                 and payload.get("installation_state") == PRESENCE_PRESENT):
             print("OK    the App reports its ring ready and its GCP resources present", flush=True)
             return dict(payload)
-        last = f"HTTP {status}: {str(payload)[:200]}"
+        last = f"HTTP {status}"
+        if isinstance(payload, Mapping):
+            last += (f", ring_ready={payload.get('ring_ready')}, "
+                     f"installation_state={payload.get('installation_state')}, "
+                     f"round5_ring_ready={payload.get('round5_ring_ready')}")
         if clock() - started + READYZ_RETRY_SECONDS >= bound_seconds:
             raise GcpSetupError(f"the App at {url} did not report ring_ready and verified_present "
                                 f"within {bound_seconds:.0f}s; the last answer was {last}")
@@ -2200,16 +2206,29 @@ class GcpSetup:
         if gcp_runner_refresh.needs_refresh(manifest, self.generation):
             # Refuse changed VMs and stale Google access before taking a working
             # App down. Recheck the actual targets immediately before reinstall.
-            from .gcp_round5_setup import plain_outputs, verify_refresh_targets
+            from .gcp_round5_setup import install_round5, plain_outputs, verify_refresh_targets
 
+            # A runner upgrade is not permission to repair other lanes. Check the
+            # old installation without any reset, UC grant, schema or pipeline writes.
+            if (not manifest.round4 or not manifest.round6 or not _gcp(manifest).round4
+                    or not _gcp(manifest).round6 or not self.generation.restore_proof.is_file()):
+                raise GcpSetupError("Finish the original installation before upgrading the runners")
+            names = lifecycle._round4_names(manifest)
+            _verify_round4_identity(manifest, names, self.inputs.warehouse_id)
+            source = _round4_source(manifest, workspace, names, outputs)
+            if (not source or source.kind != "EXTERNAL" or unreadable_features(
+                    profile, self.inputs.warehouse_id, names["source_table"])):
+                raise GcpSetupError("Reconcile Round 4's source before upgrading the runners")
             verify_refresh_targets(gcp_client(self.inputs), manifest, plain_outputs(outputs))
+
+            def refresh(check: Callable[[], None]) -> DemoManifest:
+                current = self._apply_pending(outputs, check=check)
+                check()
+                return install_round5(self, manifest, current, echo=print, check=check)
+
             manifest, url = gcp_runner_refresh.refresh_and_deploy(
-                workspace, manifest, self.generation, app_name, app_client_id,
-                lambda check: self._prepare_lanes(
-                    manifest, workspace, outputs, app_client_id, check=check))
-            # The replacement needs both the startup and warm leases. Never wait
-            # for its readiness while the installer itself still holds them.
-            verify_readyz(url, profile, require_runners=True)
+                workspace, manifest, self.generation, app_name, app_client_id, refresh)
+            gcp_runner_refresh.confirm_ready(self.generation, url, profile)
         else:
             # Fresh installs have no old warmer. A current-seal redeploy must still
             # work during live bouts, including the release bar's restart step.
@@ -2221,9 +2240,31 @@ class GcpSetup:
         print(f"DEPLOYED {app_name}: {url}", flush=True)
         return manifest
 
+    def _apply_pending(
+        self, outputs: Mapping[str, Any], *, check: Callable[[], None] | None = None,
+    ) -> Mapping[str, Any]:
+        """Re-plan on changed inputs or an interrupted prior apply, not every redeploy."""
+        if check:
+            check()
+        if infra_applied(self.generation):
+            return outputs
+        print("APPLY infra/gcp: its files or its variables changed since the last apply that "
+              "finished", flush=True)
+        terraform = Terraform(self.generation, self.inputs)
+        if check:
+            terraform.apply(check=check)
+            check()
+        else:
+            terraform.apply()
+        outputs = terraform.outputs()
+        if check:
+            check()
+        record_infra_applied(self.generation)
+        return outputs
+
     def _prepare_lanes(
         self, manifest: DemoManifest, workspace: Any, outputs: Mapping[str, Any],
-        app_client_id: str, *, check: Callable[[], None] | None = None,
+        app_client_id: str,
     ) -> DemoManifest:
         # Before Round 4 is prepared, because an installation sealed on a source the Spark lane
         # can't read (the first install's, run 7) would otherwise never be prepared again.
@@ -2248,15 +2289,7 @@ class GcpSetup:
         # the App's Pub/Sub editor roles. The variables are in it because the lanes' are merged
         # below before their apply runs: one that failed or was cut off leaves them merged, so
         # the merge changes nothing on the next run, and this applies them instead.
-        if not infra_applied(self.generation):
-            if check:
-                check()
-            print("APPLY infra/gcp: its files or its variables changed since the last apply that "
-                  "finished", flush=True)
-            terraform = Terraform(self.generation, self.inputs)
-            terraform.apply()
-            outputs = terraform.outputs()
-            record_infra_applied(self.generation)
+        outputs = self._apply_pending(outputs)
         if (_gcp(manifest).round4 is None or _gcp(manifest).round6 is None
                 or manifest.round5_gcp is None):
             wanted = gcp_lanes_setup.lanes_terraform_vars(gcp_client(self.inputs),
@@ -2277,8 +2310,7 @@ class GcpSetup:
         if outputs.get("round5_runners") or manifest.round5_gcp is not None:
             # Idempotent: reinstalls the runners only when their files changed (runner refresh),
             # and always republishes the resident logins through ensure_coordination.
-            manifest = gcp_round5_setup.install_round5(self, manifest, outputs,
-                                                      echo=print, check=check)
+            manifest = gcp_round5_setup.install_round5(self, manifest, outputs, echo=print)
         if not self.generation.restore_proof.exists():
             print("CHECK a point-in-time restore works (the first automated backup must have "
                   "run; this can take up to about an hour)", flush=True)

@@ -310,7 +310,10 @@ take no labels, and removal finds them by name.
 
 Run the [one command](#one-command) from the original Git checkout. Use Terraform 1.12
 or newer. Do not rename the App, reuse another installation's state or use the AWS
-`--deploy-only` path.
+`--deploy-only` path. Sign in as the original Google operator and use the same
+Databricks profile, project and warehouse. Keep the original owner, name prefix and
+NAT address count. Setup checks a saved plan before applying it and refuses deletes
+and replacements. Resolve a mismatch against the original records before retrying.
 
 When the runner files change, wait for all bouts and cleanup to finish. The App's
 background preflights share a metadata channel with setup even while the board is idle.
@@ -320,9 +323,14 @@ the runners. Databricks requires running compute to deploy, so setup starts it a
 before changing the App's resource bindings. A redeploy with current runners and no
 pending upgrade does not stop compute first.
 
+Finish the original setup before upgrading. A runner refresh requires the existing
+Round 4 and 6 seals, a compatible external source and the recorded restore proof.
+It does not reset other lanes or reissue their Unity Catalog grants.
+
 An interrupted upgrade may leave compute stopped. Keep `.anti-demo-gcp/` intact and
 rerun the same command when the reported problem is resolved. `runner-refresh.json`
-records a pending cutover even if the new runner seal is already on disk.
+records a pending cutover even if the new runner seal is already on disk. It stays
+pending until the replacement reports Round 5 ready.
 `app-source.json` records the files the installer owns in the workspace. The first
 upgrade from v1.4.0 verifies the old files against the active deployment snapshot.
 An edited file, different service principal or ambiguous resource lookup requires
