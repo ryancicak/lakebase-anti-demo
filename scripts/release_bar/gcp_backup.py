@@ -23,10 +23,9 @@ lost answers settled from the session, the isolation poller, the cooldown, the w
 The source cluster's state and the backup operation's status are read every 2 s. The step passes
 only when the bout passed with no isolation failure and the backup was still in progress once the
 bell had rung. A bout that passed after the backup had ended proves nothing about one, so that is
-inconclusive, not a pass. Then whatever backup of that name exists is deleted, whatever happened
-before. It carries the installation's labels, run ID included, with `managed-by = release-bar`, so a
-backup a failed delete leaves behind is still found by ALL GONE, which searches backups by the
-run's label.
+inconclusive, not a pass. Cleanup deletes only the backup whose UID Google returned for this
+create, after checking its source, type and labels again. The request ID makes the name and a
+label unique to this bout. The installation's run label lets ALL GONE find a backup left behind.
 
 ROUND is Round 2 (its source is the r2 cluster), Round 3 (r3) or Round 5 (the r5 cluster, whose
 primary's pool the bell switches on), as AWS backs up Round 5's sources too. Prints one summary line
@@ -40,14 +39,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chaos  # noqa: E402
@@ -75,6 +77,8 @@ BACKUP_SETTLE_SECONDS = 1800.0
 BELL_TOLERANCE_SECONDS = 5.0
 IN_PROGRESS = "InProgress"
 ENDED = frozenset({"Succeeded", "Failed"})
+BACKUP_LABELS = {"managed-by": "release-bar", "anti-demo-purpose": "release-bar-backup"}
+NONCE_LABEL = "anti-demo-backup-nonce"
 
 
 class BackupRefused(LookupError):
@@ -98,6 +102,44 @@ def _error_of(body: Any) -> tuple[str, str]:
     return str(error.get("status") or error.get("code") or ""), str(error.get("message") or "")
 
 
+def _identifier(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _cluster_state(found: Any) -> str:
+    if found is None:
+        return "absent"
+    if (not isinstance(found, Mapping) or "error" in found or not _identifier(found.get("state"))
+            or not isinstance(found.get("reconciling", False), bool)):
+        raise RuntimeError("malformed source cluster read")
+    return found["state"]
+
+
+def _operation(response: Any, url: str | None = None) -> Mapping[str, Any]:
+    """A missing `done` is normal for an operation in progress. A missing operation isn't."""
+
+    if response.status != 200:
+        raise RuntimeError(f"backup operation could not be read: HTTP {response.status}")
+    body = response.body
+    if (not isinstance(body, Mapping) or not _identifier(body.get("name"))
+            or (url and not url.endswith(f"/{body['name']}"))
+            or not isinstance(body.get("done", False), bool)
+            or (not body.get("done") and ("error" in body or "response" in body))
+            or ("response" in body and (not isinstance(body["response"], Mapping)
+                                        or "error" in body["response"]))
+            or ("error" in body and (not isinstance(body["error"], Mapping)
+                                     or not body["error"] or "response" in body))):
+        raise RuntimeError("malformed backup operation")
+    return body
+
+
+def _created_uid(body: Mapping[str, Any]) -> str:
+    uid = body.get("response", {}).get("uid")
+    if not _identifier(uid):
+        raise RuntimeError("the create operation returned no usable backup UID")
+    return uid
+
+
 class Recorder(threading.Thread):
     """The source cluster's state and the backup operation's status every POLL_SECONDS."""
 
@@ -112,33 +154,36 @@ class Recorder(threading.Thread):
         self.stopped = threading.Event()
         #: Google's own error for a backup operation that ended in failure, "code: message".
         self.error: str | None = None
+        self.read_error: str | None = None
+        self.backup_uid: str | None = None
 
     def sample(self) -> None:
         at = datetime.now(UTC)
         try:
-            found = self.api.get_cluster(self.region, self.cluster) or {}
-            state = str(found.get("state") or "absent") + (
-                " reconciling" if found.get("reconciling") else "")
-        except Exception as error:  # noqa: BLE001 - one unreadable sample is not a result
+            found = self.api.get_cluster(self.region, self.cluster)
+            state = _cluster_state(found)
+            if found and found.get("reconciling"):
+                state += " reconciling"
+        except Exception as error:  # noqa: BLE001 - surfaced by cleanup on the main thread
             state = f"unreadable: {type(error).__name__}"
+            self.read_error = f"{type(error).__name__}: {error}"
         operation = "ended"
         if not self.ended.is_set():
             try:
-                polled = self.api.request("GET", self.operation_url)
-                body = polled.body if isinstance(polled.body, dict) else {}
-                if polled.status != 200:
-                    operation = f"HTTP {polled.status}"
-                elif not body.get("done"):
+                body = _operation(self.api.request("GET", self.operation_url), self.operation_url)
+                if not body.get("done"):
                     operation = IN_PROGRESS
                 elif body.get("error"):
                     operation = "Failed"
-                    failure = body["error"] if isinstance(body["error"], Mapping) else {}
+                    failure = body["error"]
                     self.error = (f"{failure.get('code')}: "
                                   f"{str(failure.get('message') or '')[:200]}")
                 else:
+                    self.backup_uid = _created_uid(body)
                     operation = "Succeeded"
-            except Exception as error:  # noqa: BLE001
-                operation = f"unreadable: {type(error).__name__}"
+            except Exception as error:  # noqa: BLE001 - surfaced by cleanup on the main thread
+                self.read_error = f"{type(error).__name__}: {error}"
+                operation = "Failed"
             if operation in ENDED:
                 self.ended.set()
         self.samples.append((at, state, operation))
@@ -171,6 +216,7 @@ class OnDemandBackup:
         cluster: str,
         backup_id: str,
         labels: Mapping[str, str],
+        project: str | None = None,
         recorder: Callable[..., Any] = Recorder,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
@@ -180,13 +226,19 @@ class OnDemandBackup:
         self.api = api
         self.region = region
         self.cluster = cluster
-        self.backup_id = backup_id
-        self.labels = dict(labels)
+        self.project = project or api.project
+        self._project_number = cache(api.project_number)
+        self.source_path = api.cluster_path(region, cluster)
+        self.source_uid: str | None = None
+        # The same nonce across queue retries, never across bouts in the same second.
+        request = uuid.uuid4()
+        self.request_id = str(request)
+        self.backup_id = f"{backup_id}-{request.hex}"
+        self.labels = {**labels, **BACKUP_LABELS, NONCE_LABEL: request.hex}
+        self.backup_path = api.backup_path(region, self.backup_id)
         self.alloydb = ALLOYDB
         self.collection = f"{ALLOYDB}/{api.location_path(region)}/backups"
-        self.url = f"{self.collection}/{backup_id}"
-        #: One request ID for every attempt: AlloyDB ignores a create it has already acted on.
-        self.request_id = str(uuid.uuid4())
+        self.url = f"{ALLOYDB}/{self.backup_path}"
         self.requested = False
         self.recorder: Any = None
         self._new_recorder = recorder
@@ -194,8 +246,37 @@ class OnDemandBackup:
         self._clock = clock
 
     def body(self) -> dict[str, Any]:
-        return {"clusterName": self.api.cluster_path(self.region, self.cluster),
-                "type": "ON_DEMAND", "labels": dict(self.labels)}
+        return {"clusterName": self.source_path, "type": "ON_DEMAND", "labels": dict(self.labels)}
+
+    def _live_path(self, name: Any) -> Any:
+        """Only Google's independently resolved project number can stand in for the ID."""
+
+        if isinstance(name, str) and (match := re.match(r"projects/([0-9]+)/", name)):
+            if match[1] == self._project_number():
+                return f"projects/{self.project}/{name[match.end():]}"
+        return name
+
+    def _operation_url(self, body: Mapping[str, Any]) -> str:
+        prefix = f"{self.api.location_path(self.region)}/operations/"
+        name = self._live_path(body["name"])
+        if not name.startswith(prefix) or not re.fullmatch(r"[\w-]+", name[len(prefix):]):
+            raise RuntimeError("unverified backup operation name")
+        return f"{self.alloydb}/{body['name']}"
+
+    def verify_source(self, source: Any) -> None:
+        """Pin the cluster UID while settling, then recheck it immediately before every POST."""
+
+        labels = source.get("labels") if isinstance(source, Mapping) else None
+        keys = ("anti-demo-run-id", "owner", "anti-demo-round")
+        if (self.api.project != self.project or not isinstance(labels, Mapping)
+                or not _identifier(self.labels.get("anti-demo-run-id"))
+                or labels.get("managed-by") != "terraform" or "error" in source
+                or any(labels.get(k) != self.labels[k] for k in keys if k in self.labels)
+                or self._live_path(source.get("name")) != self.source_path
+                or not _identifier(source.get("uid"))
+                or (self.source_uid is not None and self.source_uid != source["uid"])):
+            raise RuntimeError("cannot verify ownership of the source cluster; not backing it up")
+        self.source_uid = source["uid"]
 
     def take(self) -> None:
         """Ask for the backup and start following it. Raises BackupRefused, in Google's words, when
@@ -204,10 +285,17 @@ class OnDemandBackup:
         deadline = self._clock() + QUEUE_BOUND_SECONDS
         url = f"{self.collection}?backupId={self.backup_id}&requestId={self.request_id}"
         while True:
+            source = self.api.get_cluster(self.region, self.cluster)
+            self.verify_source(source)
+            if _cluster_state(source) != "READY" or source.get("reconciling"):
+                raise SourceUnsettled("the source no longer reads READY at rest")
             self.requested = True
             accepted = self.api.request("POST", url, self.body(), idempotent=False)
-            body = accepted.body if isinstance(accepted.body, dict) else {}
-            if accepted.status == 200 and body.get("name"):
+            if accepted.status == 200:
+                body = _operation(accepted)
+                if "error" in body:
+                    code, message = _error_of(body)
+                    raise BackupRefused(f"Google refused the backup: {code}: {message[:200]}")
                 break
             code, message = _error_of(accepted.body)
             queued = code == "ABORTED" or "unable to queue" in message.lower()
@@ -215,13 +303,35 @@ class OnDemandBackup:
                 raise BackupRefused(f"Google refused the backup: {code or accepted.status}: "
                                     f"{message[:200]}")
             self._sleep(QUEUE_RETRY_SECONDS)
+        uid = _created_uid(body) if body.get("done") else None
         self.recorder = self._new_recorder(self.api, self.region, self.cluster,
-                                           f"{self.alloydb}/{body['name']}")
+                                           self._operation_url(body))
+        if uid is not None:
+            self.recorder.backup_uid = uid
+            self.recorder.ended.set()
         self.recorder.start()
         log(f"backup {self.backup_id} of {self.cluster} accepted")
 
+    def _owned_backup(self) -> Mapping[str, Any] | None:
+        """404 alone proves absence. A name, even a unique one, is not authority to delete."""
+
+        live = self.api.get_backup(self.region, self.backup_id)
+        if live is None:
+            return None
+        uid = getattr(self.recorder, "backup_uid", None)
+        if (self.api.project != self.project or not isinstance(live, Mapping) or "error" in live
+                or not _identifier(uid) or live.get("uid") != uid
+                or not _identifier(self.source_uid) or live.get("clusterUid") != self.source_uid
+                or self._live_path(live.get("name")) != self.backup_path
+                or self._live_path(live.get("clusterName")) != self.source_path
+                or ("state" in live and not _identifier(live["state"]))
+                or ("etag" in live and not _identifier(live["etag"]))
+                or live.get("type") != "ON_DEMAND" or live.get("labels") != self.labels):
+            raise SystemExit("cannot verify ownership of the backup; not deleting it")
+        return live
+
     def delete(self) -> str:
-        """Delete the backup of this name if one exists, and wait until it reads gone.
+        """Delete this request's own backup if it exists, and wait until it reads gone.
 
         Waits first for one still being taken, then sends the delete again while Google refuses
         it, within BACKUP_SETTLE_SECONDS. Returns what it did; SystemExit when it could not.
@@ -229,36 +339,53 @@ class OnDemandBackup:
 
         if not self.requested:
             return "no backup was asked for"
-        deadline = self._clock() + BACKUP_SETTLE_SECONDS
         recorder = self.recorder
-        while recorder is not None and recorder.is_alive() and not recorder.ended.is_set():
+        if recorder is None:
+            return "backup creation was not confirmed; no delete attempted"
+        deadline = self._clock() + BACKUP_SETTLE_SECONDS
+        while recorder.is_alive() and not recorder.ended.is_set():
             if self._clock() >= deadline:
-                raise SystemExit("the backup never finished; delete it by hand")
+                raise SystemExit("the backup never finished; verify ownership before cleanup")
             self._sleep(POLL_SECONDS)
+        if error := getattr(recorder, "read_error", None):
+            raise SystemExit(f"cannot verify the backup: {error}")
+        if getattr(recorder, "error", None):
+            return "backup creation failed; no delete attempted"
         # A resource Google accepted moments ago can read 404 for a while, so one 404 doesn't
         # prove there is nothing to delete (azure_backup.py's rule).
         for attempt in range(4):
-            if self.api.request("GET", self.url).status != 404:
+            live = self._owned_backup()
+            if live is not None:
                 break
             if attempt < 3:
                 self._sleep(10)
         else:
             return "no backup to delete"
         while True:
-            response = self.api.request("DELETE", self.url)
+            # Don't let a transport retry a lost DELETE against a replacement by name alone.
+            etag = live.get("etag")
+            url = self.url + ("?" + urlencode({"etag": etag}) if etag else "")
+            response = self.api.request("DELETE", url, idempotent=False)
             if response.status == 404:
                 break
-            body = response.body if isinstance(response.body, dict) else {}
-            if response.status == 200 and body.get("name"):
-                outcome, _ = self.api.wait_operation(
-                    self.alloydb, body, bound_seconds=max(deadline - self._clock(), POLL_SECONDS))
-                if outcome == "Succeeded":
+            if response.status == 200:
+                body = _operation(response)
+                operation_url = self._operation_url(body)
+                while not body.get("done"):
+                    if self._clock() >= deadline:
+                        raise SystemExit("the backup delete never finished; verify it by hand")
+                    self._sleep(POLL_SECONDS)
+                    body = _operation(self.api.request("GET", operation_url), operation_url)
+                if "error" not in body:
                     break
-            if self._clock() >= deadline:
+            if response.status in (401, 403) or self._clock() >= deadline:
                 raise SystemExit(f"the backup's delete was refused ({response.status}); "
                                  "delete it by hand")
             self._sleep(10)
-        while self.api.request("GET", self.url).status != 404:
+            live = self._owned_backup()
+            if live is None:
+                return "backup deleted"
+        while self._owned_backup() is not None:
             if self._clock() >= deadline:
                 raise SystemExit("the backup still reads present; delete it by hand")
             self._sleep(10)
@@ -281,7 +408,7 @@ class BackupHarness(chaos.Harness):
         if control == "arm" and self.arm_sent_at is None:
             try:
                 self._take_backup()
-            except BackupRefused as refusal:
+            except (BackupRefused, SourceUnsettled) as refusal:
                 # Raised on into the harness, which fails the scenario and releases the card.
                 self.refusal = str(refusal)
                 raise
@@ -312,13 +439,14 @@ def backup_labels(manifest: Any) -> dict[str, str]:
     """The installation's own labels (`GcpManifest.labels`, its policy labels included), with this
     step as the backup's manager, so ALL GONE finds one a failed delete leaves behind."""
 
-    gcp = manifest.gcp
-    return {**gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at),
-            "managed-by": "release-bar", "anti-demo-purpose": "release-bar-backup"}
+    labels = manifest.gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at)
+    if labels.get("anti-demo-run-id") != manifest.run_id or NONCE_LABEL in labels:
+        raise SystemExit("the installation's labels cannot safely identify this backup")
+    return {**labels, **BACKUP_LABELS}
 
 
 def backup_id(key: str, moment: datetime) -> str:
-    """An AlloyDB backup ID: lowercase letters, digits and hyphens, starting with a letter."""
+    """The readable part of the ID, leaving room for `-` and the request's 32 hex digits."""
 
     return f"release-bar-{key}-{moment:%Y%m%dt%H%M%S}"
 
@@ -328,6 +456,7 @@ def settle_source(
     region: str,
     cluster: str,
     *,
+    verify: Callable[[Any], None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
@@ -336,8 +465,11 @@ def settle_source(
 
     deadline = clock() + SOURCE_SETTLE_WAIT_SECONDS
     while True:
-        found = api.get_cluster(region, cluster) or {}
-        state = str(found.get("state") or "absent")
+        found = api.get_cluster(region, cluster)
+        if verify is not None:
+            verify(found)
+        state = _cluster_state(found)
+        found = found or {}
         if state == "READY" and not found.get("reconciling"):
             return
         if clock() >= deadline:
@@ -400,14 +532,15 @@ def main(argv: list[str] | None = None) -> int:
     api = gcp_client(manifest.gcp.project_id)
     region = manifest.gcp.region
     cluster = source_cluster(manifest, round_id)
-    backup = OnDemandBackup(api, region=region, cluster=cluster,
-                            backup_id=backup_id(ROUND_SOURCES[round_id], datetime.now(UTC)),
-                            labels=backup_labels(manifest))
+    key = ROUND_SOURCES[round_id]
+    backup = OnDemandBackup(api, project=manifest.gcp.project_id, region=region, cluster=cluster,
+                            backup_id=backup_id(key, datetime.now(UTC)),
+                            labels={**backup_labels(manifest), "anti-demo-round": key})
     report: dict[str, Any] = {"round": round_id, "source": cluster, "backup": backup.backup_id}
     failures: list[str] = []
     inconclusive: list[str] = []
     try:
-        settle_source(api, region, cluster)
+        settle_source(api, region, cluster, verify=lambda source: backup.verify_source(source))
         os.environ.update({"CHAOS_COMPETITOR": COMPETITOR, "CHAOS_QUIET": "1"})
         chaos.ROUNDS = (round_id,)
         chaos.SCENARIOS = ("full-proof",)
@@ -417,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         failures, inconclusive = judge(harness, backup.recorder, row, report)
     except SourceUnsettled as unsettled:
         inconclusive.append(str(unsettled))
-    except Exception as error:  # noqa: BLE001 - the backup is still deleted below
+    except Exception as error:  # noqa: BLE001 - cleanup still checks for an owned backup below
         failures.append(f"{type(error).__name__}: {str(error)[:200]}")
     finally:
         try:
@@ -429,6 +562,9 @@ def main(argv: list[str] | None = None) -> int:
         if recorder is not None:
             recorder.stopped.set()
             recorder.join(timeout=10)
+            # The create may have failed while cleanup was waiting, after judge read it.
+            if recorder.error and not failures and not inconclusive:
+                inconclusive.append(f"Google accepted the backup, then failed it: {recorder.error}")
             report["samples"] = [(at.isoformat(), state, op) for at, state, op in recorder.samples]
             report["source_states"] = sorted({state for _, state, _ in recorder.samples})
             report["backup_states"] = sorted({op for _, _, op in recorder.samples})

@@ -10,10 +10,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from test_gcp_api import client, error, ok
 from test_manifest_v9 import gcp_manifest
 
-from server.gcp_api import Response
+from server.gcp_api import GcpError, Response
 from server.gcp_inventory import (
     CLUSTER_TYPE,
     INSTANCE_TYPE,
@@ -21,6 +22,7 @@ from server.gcp_inventory import (
     NamedResource,
     Standing,
     absent_residents,
+    active_batches,
     all_gone,
     classify,
     copy_instance_name,
@@ -156,6 +158,8 @@ def test_the_scope_names_what_takes_no_label_from_the_manifest_and_terraforms_st
         NamedResource("bucket", "example-anti-demo-bucket"),
         NamedResource("service_account", f"anti-demo-runner@{ACCOUNTS}"),
         NamedResource("service_account", f"anti-demo-spark@{ACCOUNTS}"),
+        NamedResource("secret", "r2-src-admin-password"),
+        NamedResource("secret", "r3-src-admin-password"),
         NamedResource("firewall", "lakebase-anti-demo-fw"),
         NamedResource("router", "lakebase-anti-demo-router", "us-west1"),
         NamedResource("global_address", "lakebase-anti-demo-psa"),
@@ -166,7 +170,7 @@ def test_the_scope_names_what_takes_no_label_from_the_manifest_and_terraforms_st
     assert named_from_state(tmp_path / "missing.tfstate") == []
     # Without a state file (an install that stopped before its apply) the manifest's names serve.
     assert {item.kind for item in scope_of(manifest).named} == {
-        "network", "subnetwork", "bucket", "service_account"}
+        "network", "subnetwork", "bucket", "service_account", "secret"}
 
 
 def test_inventory_reads_the_search_the_cluster_list_the_names_and_the_policy() -> None:
@@ -183,12 +187,16 @@ def test_inventory_reads_the_search_the_cluster_list_the_names_and_the_policy() 
             {"name": f"projects/{PROJECT}/locations/us-west1/clusters/r2-src",
              "labels": {"anti-demo-run-id": RUN}},
         ]})),
+        ("GET", "/global/addresses?filter=", ok({"items": [
+            {"name": "remaining-psa", "labels": {"anti-demo-run-id": RUN}}]})),
         ("GET", "/global/networks/anti-demo-test-net", ok({"name": "anti-demo-test-net"})),
         ("GET", "/subnetworks/anti-demo-test-subnet", Response(404, None, {})),
         ("GET", "/b/example-anti-demo-bucket", Response(404, None, {})),
         ("GET", f"/serviceAccounts/anti-demo-runner@{ACCOUNTS}", Response(404, None, {})),
         ("GET", f"/serviceAccounts/anti-demo-spark@{ACCOUNTS}",
          ok({"email": f"anti-demo-spark@{ACCOUNTS}"})),
+        ("GET", "/secrets/r2-src-admin-password", Response(404, None, {})),
+        ("GET", "/secrets/r3-src-admin-password", Response(404, None, {})),
         ("GET", "servicenetworking.googleapis.com/connections", ok({"connections": [
             {"peering": "servicenetworking-googleapis-com",
              "reservedPeeringRanges": ["lakebase-anti-demo-psa"]}]})),
@@ -202,6 +210,7 @@ def test_inventory_reads_the_search_the_cluster_list_the_names_and_the_policy() 
     assert {(item.name, item.type, item.reason) for item in standing} == {
         ("r2-src", CLUSTER_TYPE, "run label"),
         (R3_COPY, CLUSTER_TYPE, "copy name"),
+        ("remaining-psa", "global_address", "run label"),
         ("anti-demo-test-net", "network", "resource name"),
         (f"anti-demo-spark@{ACCOUNTS}", "service_account", "resource name"),
         ("anti-demo-test-net peering", "service_connection", "resource name"),
@@ -220,11 +229,14 @@ def test_a_project_with_nothing_of_the_runs_is_all_gone() -> None:
     api, _, _ = client([
         ("GET", ":searchAllResources", ok({"results": []})),
         ("GET", "/locations/us-west1/clusters", ok({})),
+        ("GET", "/global/addresses?filter=", ok({})),
         ("GET", "/global/networks/anti-demo-test-net", Response(404, None, {})),
         ("GET", "/subnetworks/anti-demo-test-subnet", Response(404, None, {})),
         ("GET", "/b/example-anti-demo-bucket", Response(404, None, {})),
         ("GET", f"/serviceAccounts/anti-demo-runner@{ACCOUNTS}", Response(404, None, {})),
         ("GET", f"/serviceAccounts/anti-demo-spark@{ACCOUNTS}", Response(404, None, {})),
+        ("GET", "/secrets/r2-src-admin-password", Response(404, None, {})),
+        ("GET", "/secrets/r3-src-admin-password", Response(404, None, {})),
         ("POST", ":getIamPolicy", ok({"bindings": [
             {"role": "roles/viewer", "members": ["user:someone@example.com"]}]})),
     ])
@@ -247,6 +259,162 @@ def test_teardown_finds_an_unlabeled_restore_proof_and_an_unsealed_stream_by_nam
         {"name": f"projects/{PROJECT}/locations/us-west1/clusters/r2-src-proof"},
         {"name": f"projects/{PROJECT}/locations/us-west1/clusters/unrelated-proof"},
     ], scope) == [Standing("r2-src-proof", CLUSTER_TYPE, "cluster name")]
+
+
+def test_the_pre_destroy_scope_keeps_backup_only_addresses_and_unlabeled_controls(tmp_path):
+    from server.gcp_uninstall import standing_after_destroy
+
+    state = tmp_path / "terraform.tfstate"
+    state.write_text('{"resources":[]}')
+    backup = state.with_name(f"{state.name}.backup")
+    region = f"https://www.googleapis.com/compute/v1/projects/{PROJECT}/regions/us-west1"
+    resources = {
+        "google_compute_address": {"name": "anti-demo-test-nat-4", "region": region},
+        "google_pubsub_topic": {"name": "runner-0"},
+        "google_pubsub_subscription": {"name": "runner-0-pull"},
+        "google_secret_manager_secret": {"secret_id": "runner-0-control",
+                                         "name": f"projects/{PROJECT}/secrets/runner-0-control"},
+        "google_compute_instance": {"name": "runner-0", "zone": "us-west1-b"},
+    }
+    backup.write_text(json.dumps({"resources": [
+        {"mode": "managed", "type": kind, "instances": [{"attributes": attrs}]}
+        for kind, attrs in resources.items()
+    ]}))
+    scope = scope_of(gcp_manifest(), state)
+    backup.write_text('{"resources":[]}')  # destroy rotates it before the final pass
+    gone = Response(404, None, {})
+    api, transport, _ = client([
+        ("GET", ":searchAllResources", ok({})),
+        ("GET", "/locations/us-west1/clusters", ok({})),
+        ("GET", "/global/addresses?filter=", ok({})),
+        ("GET", "/global/networks/anti-demo-test-net", gone),
+        ("GET", "/subnetworks/anti-demo-test-subnet", gone),
+        ("GET", "/b/example-anti-demo-bucket", gone),
+        ("GET", "/serviceAccounts/anti-demo-runner@", gone),
+        ("GET", "/serviceAccounts/anti-demo-spark@", gone),
+        ("GET", "/secrets/r2-src-admin-password", gone),
+        ("GET", "/secrets/r3-src-admin-password", gone),
+        ("GET", "/regions/us-west1/addresses/anti-demo-test-nat-4",
+         ok({"name": "anti-demo-test-nat-4"})),
+        ("GET", f"/projects/{PROJECT}/topics/runner-0",
+         ok({"name": f"projects/{PROJECT}/topics/runner-0"})),
+        ("GET", "/subscriptions/runner-0-pull", ok({"name": "runner-0-pull"})),
+        ("GET", "/secrets/runner-0-control", ok({"name": "runner-0-control"})),
+        ("GET", "/zones/us-west1-b/instances/runner-0", ok({"name": "runner-0"})),
+        ("POST", ":getIamPolicy", ok({})),
+    ])
+    left = standing_after_destroy(api, scope, clock=iter((0.0, 600.0)).__next__)
+    assert {(item.type, item.name) for item in left} == {
+        ("address", "anti-demo-test-nat-4"), ("topic", "runner-0"),
+        ("subscription", "runner-0-pull"), ("secret", "runner-0-control"), ("vm", "runner-0"),
+    }
+    assert not transport.script
+    assert all(method == "GET" or url.endswith(":getIamPolicy")
+               for method, url, _ in transport.calls)
+    assert not any("/versions" in url for _, url, _ in transport.calls)
+
+
+def test_pre_seal_and_sealed_controls_have_exact_lookup_names():
+    from test_gcp_uninstall import TERRAFORM_CLUSTERS
+
+    from server.gcp_uninstall import run_clusters
+
+    first = gcp_manifest()
+    assert "r5" not in first.gcp.clusters and not first.round5_gcp
+    for scope in (
+        scope_of(first, clusters=run_clusters(first)),
+        InventoryScope(RUN, "us-west1", clusters=frozenset(TERRAFORM_CLUSTERS.values())),
+    ):
+        for number in (0, 1):
+            stem = f"{TERRAFORM_CLUSTERS['r5']}-runner-{number}"
+            assert {NamedResource("topic", stem), NamedResource("subscription", f"{stem}-pull"),
+                    NamedResource("secret", f"{stem}-control")} <= set(scope.lookups)
+        assert len(scope.lookups) == len(set(scope.lookups))
+    sealed = scope_of(round5_sealed())
+    assert NamedResource("topic", "r5-runner-0-control") in sealed.lookups
+    assert NamedResource("subscription", "r5-runner-1-pull") in sealed.lookups
+
+
+def test_a_stale_hit_cannot_displace_a_direct_regional_cluster():
+    from server.gcp_uninstall import standing_after_destroy
+
+    scope = InventoryScope(RUN, "us-west1", copies=copy_names(RUN), project=PROJECT)
+    other = alloydb(R2_COPY).replace("us-west1", "us-east4")
+    here = f"projects/{PROJECT}/locations/us-west1/clusters/{R2_COPY}"
+    assert not classify([asset(other, CLUSTER_TYPE)], scope)  # a name alone isn't global
+    api, transport, _ = client([
+        ("GET", ":searchAllResources", ok({"results": [
+            asset(other, CLUSTER_TYPE, **{"anti-demo-run-id": RUN}),
+            asset(alloydb(R2_COPY), CLUSTER_TYPE, **{"anti-demo-run-id": RUN}),
+        ]})),
+        ("GET", "/locations/us-west1/clusters", ok({"clusters": [{"name": here}]})),
+        ("GET", f"/locations/us-east4/clusters/{R2_COPY}", Response(404, None, {})),
+    ])
+    left = standing_after_destroy(api, scope, clock=iter((0.0, 600.0)).__next__)
+    assert [item.full_name for item in left] == [here]
+    assert not transport.script and all(method == "GET" for method, *_ in transport.calls)
+
+
+@pytest.mark.parametrize("labels", [
+    {"anti-demo-run-id": "another-run"},
+    {"anti-demo-run-id": RUN, "managed-by": "somebody-else"},
+    {"anti-demo-run-id": []},
+])
+def test_a_conflicting_exact_name_is_not_safe_to_claim_or_clear(labels):
+    scope = InventoryScope(RUN, "us-west1", named=(NamedResource("topic", "test-runner"),))
+    api, transport, _ = client([
+        ("GET", ":searchAllResources", ok({})),
+        ("GET", "/locations/us-west1/clusters", ok({})),
+        ("GET", "/topics/test-runner", ok({"name": "test-runner", "labels": labels})),
+    ])
+    with pytest.raises(GcpError):
+        inventory(api, scope)
+    assert not transport.script and all(method == "GET" for method, *_ in transport.calls)
+
+
+@pytest.mark.parametrize("attrs", [
+    {}, {"name": "nat", "project": "other-project"}, {"name": "nat", "region": "us-east4"},
+    {"name": "nat", "effective_labels": {"anti-demo-run-id": "other-run"}},
+    {"name": "nat", "labels": {"managed-by": "other"}},
+])
+def test_unverified_address_in_the_backup_does_not_mean_an_empty_scope(tmp_path, attrs):
+    state = tmp_path / "terraform.tfstate"
+    state.write_text('{"resources":[]}')
+    state.with_name(f"{state.name}.backup").write_text(json.dumps({"resources": [
+        {"type": "google_compute_address", "instances": [{"attributes": attrs}]},
+    ]}))
+    with pytest.raises(ValueError, match="address.*backup"):
+        scope_of(gcp_manifest(), state)
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"state": None}, {"state": ""}, {"state": "STATE_UNSPECIFIED"}, {"state": "NEW_STATE"},
+    {"state": []}, {"state": "RUNNING", "name": None},
+    {"state": "FAILED", "name": f"projects/{PROJECT}/locations/us-east4/batches/adr4-proof"},
+    {"state": "SUCCEEDED", "labels": {"anti-demo-run-id": "other-run"}},
+])
+def test_uncertain_spark_batches_cannot_clear_the_inventory(fields):
+    batch = {"name": f"projects/{PROJECT}/locations/us-west1/batches/adr4-proof", **fields}
+    api, transport, _ = client([
+        ("GET", ":searchAllResources", ok({})), ("GET", "/clusters", ok({})),
+        ("GET", "/batches?", ok({"batches": [batch]})),
+    ])
+    with pytest.raises(GcpError):
+        inventory(api, InventoryScope(RUN, "us-west1", lanes=True))
+    assert not transport.script and all(method == "GET" for method, *_ in transport.calls)
+
+
+def test_park_and_teardown_have_distinct_requirements_for_ended_batch_records():
+    states = ["PENDING", "RUNNING", "CANCELLING", "CANCELLED", "SUCCEEDED", "FAILED"]
+    batches = [{"name": f"projects/{PROJECT}/locations/us-west1/batches/adr4-proof-{index}",
+                "state": state, "labels": {"anti-demo-run-id": RUN, "anti-demo-round": "r4"}}
+               for index, state in enumerate(states)]
+    api, transport, _ = client([("GET", "/batches?", ok({"batches": batches}))] * 2)
+    scope = InventoryScope(RUN, "us-west1", lanes=True)
+    assert len(active_batches(api, scope)) == 3
+    assert len(active_batches(api, scope, include_ended=True)) == 6
+    assert all(f"filter=labels.anti-demo-run-id+%3D+{RUN}" in url
+               for _, url, _ in transport.calls)
 
 
 # The App's presence check ----------------------------------------------------------------------
@@ -362,6 +530,8 @@ def _project(clusters: list[str], *, indexed: list[str]) -> list[tuple[str, str,
     labels = {"anti-demo-run-id": RUN, "managed-by": "terraform"}
     return [
         ("GET", ":searchAllResources", ok({"results": [
+            asset("//storage.googleapis.com/example-anti-demo-bucket",
+                  "storage.googleapis.com/Bucket", **labels),
             *(asset(alloydb(name), CLUSTER_TYPE, **labels) for name in indexed),
             *(asset(f"{alloydb(name)}/instances/{name}-primary", INSTANCE_TYPE, **labels)
               for name in indexed),

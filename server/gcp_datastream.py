@@ -311,16 +311,24 @@ def new_objects(objects: Iterable[Mapping[str, Any]], since: datetime) -> list[d
     return [item for _, item in sorted(found, key=lambda pair: pair[0])]
 
 
-def first_avro_object(
-    api: GcpClient, bucket: str, prefix: str, since: datetime,
-) -> dict[str, Any] | None:
-    """An input the merge can see. A GCS prefix is a string, not a directory boundary."""
+def avro_objects(api: GcpClient, bucket: str, prefix: str) -> list[dict[str, Any]]:
+    """Inputs the merge can see. A GCS prefix is a string, not a directory boundary."""
 
     folder = prefix.rstrip("/") + "/"
-    files = (item for item in api.list_objects(bucket, folder)
-             if isinstance(name := item.get("name"), str) and name.startswith(folder)
-             and name.endswith(".avro") and str(item.get("size")) != "0")
-    candidates = new_objects(files, since)
+    return [item for item in api.list_objects(bucket, folder)
+            if isinstance(name := item.get("name"), str) and name.startswith(folder)
+            and name.endswith(".avro") and str(item.get("size")) != "0"]
+
+
+def first_avro_object(
+    api: GcpClient, bucket: str, prefix: str, since: datetime, *, require_single: bool = False,
+) -> dict[str, Any] | None:
+    """The first eligible input. A one-row backfill must not guess between files."""
+
+    candidates = new_objects(avro_objects(api, bucket, prefix), since)
+    if require_single and len(candidates) > 1:
+        raise DatastreamLaneError(f"multiple Avro files under gs://{bucket}/{prefix} "
+                                  "could be the baseline backfill")
     return candidates[0] if candidates else None
 
 
@@ -328,17 +336,18 @@ def wait_for_new_object(
     api: GcpClient, bucket: str, prefix: str, since: datetime, *,
     bound_seconds: float = FILE_WAIT_BOUND_SECONDS, poll_seconds: float = FILE_POLL_SECONDS,
     sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    require_single: bool = False,
 ) -> dict[str, Any]:
     """The first Avro file written under `prefix` since `since`; the bound raises."""
 
     started = clock()
     while True:
-        fresh = first_avro_object(api, bucket, prefix, since)
+        fresh = first_avro_object(api, bucket, prefix, since, require_single=require_single)
         if fresh is not None:
             return fresh
         if clock() - started >= bound_seconds:
-            raise DatastreamLaneError(f"no Avro file landed under gs://{bucket}/{prefix} within "
-                                      f"{bound_seconds:.0f}s")
+            raise DatastreamLaneError(f"no new Avro file landed under gs://{bucket}/{prefix} "
+                                      f"within {bound_seconds:.0f}s")
         sleep(poll_seconds)
 
 
@@ -369,7 +378,7 @@ class StreamControl:
 
         return set_stream_state(self._api, self.region, self.stream, STREAM_RUNNING, wait=False)
 
-    def pause(self, notify: Callable[[str], None] | None = None) -> str | None:
+    def pause(self, notify: Callable[[str], None] | None = None) -> str:
         """Park: a reading stream is paused and seen paused; a paused or never-started one is left
         alone. Returns the state the stream ended in."""
 
@@ -377,10 +386,15 @@ class StreamControl:
         state = self.state()
         if state is None:
             raise DatastreamLaneError(f"the stream {self.stream} does not exist")
-        if state in STREAM_FAILED_STATES:
-            raise DatastreamLaneError(f"the stream {self.stream} is {state}")
-        if state not in STREAM_ACTIVE_STATES:
+        if state == "STARTING":  # a pause during a start can be refused
+            state = wait_stream_state(self._api, self.region, self.stream,
+                                      (STREAM_RUNNING, STREAM_PAUSED),
+                                      sleep=self._sleep, clock=self._clock)
+        if state in (STREAM_PAUSED, STREAM_NOT_STARTED):
             return state
+        if state not in STREAM_ACTIVE_STATES:
+            raise DatastreamLaneError(f"the stream {self.stream} is {state or 'UNKNOWN'}, "
+                                      "not confirmed paused")
         say(f"Pausing the Datastream stream {self.stream}")
         set_stream_state(self._api, self.region, self.stream, STREAM_PAUSED, wait=True,
                          sleep=self._sleep, clock=self._clock)
@@ -437,7 +451,7 @@ class Round6DatastreamLane:
 
         return say
 
-    async def _park_both(self, notify: Notify) -> str | None:
+    async def _park_both(self, notify: Notify) -> str:
         """Neither a failed cancellation nor its wait can keep the stream reading."""
 
         say = self._threaded_notify(notify)
@@ -560,6 +574,7 @@ __all__ = [
     "DatastreamLaneError",
     "Round6DatastreamLane",
     "StreamControl",
+    "avro_objects",
     "certificate_verifies",
     "destination_profile_body",
     "first_avro_object",

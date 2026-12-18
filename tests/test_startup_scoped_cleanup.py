@@ -17,7 +17,8 @@ from server.coordination import (
 from server.gcp_api import GcpError
 from server.gcp_runtime import build_gcp_recovery_engine, build_gcp_safe_change_engine
 from server.models import BoutOperator, CompetitorId, RoundId, SessionState
-from server.readiness import ShowtimeReadinessGate
+from server.readiness import ShowtimeReadinessGate, StartupReadinessStore
+from tests.test_coordination import _FakeCursor
 from tests.test_gcp_api import Response, client, error
 from tests.test_gcp_lifecycle import sealed_round4
 from tests.test_gcp_safe_change import FakeAlloyDb, Reports, cluster
@@ -39,6 +40,72 @@ def _cleanup_engine(owned, google):
     engine.lakebase.inspect_artifact = AsyncMock(return_value=None)
     engine.lakebase.settle_pending_mutations = AsyncMock()
     return engine
+
+
+@pytest.mark.parametrize("version", [7, 8, 9])
+@pytest.mark.parametrize("busy", [RoundId.MAKE_SCHEMA_CHANGE_SAFELY, RoundId.RECOVER_DELETED_ORDER])
+async def test_startup_waits_for_the_live_round_before_resetting_it(
+    version, busy, monkeypatch,
+) -> None:
+    owned = manifest()
+    owned.manifest_version = version
+    owned.installation_id = "test-install"
+    main = DurableFakeLeaseStore()
+    rings = {
+        key: DurableFakeLeaseStore(ring_key=key)
+        for key in (
+            round_ring_key(owned.installation_id, RoundId.MAKE_SCHEMA_CHANGE_SAFELY.value),
+            round_ring_key(owned.installation_id, RoundId.RECOVER_DELETED_ORDER.value),
+        )
+    }
+    rows = {key: FakeReadinessStore(ring) for key, ring in rings.items()}
+    monkeypatch.setattr(main, "for_ring_key", rings.__getitem__)
+    # Keep the actual common-snapshot query; fake its counts and each ring's persistence.
+    cursor = _FakeCursor([(0,), (2,)])
+    summary = StartupReadinessStore(lambda operation: operation(cursor))
+    monkeypatch.setattr(summary, "initialize", AsyncMock())
+    monkeypatch.setattr(
+        "server.readiness.StartupReadinessStore", lambda _run, *, ring_key: rows[ring_key]
+    )
+    calls = []
+    gate = ShowtimeReadinessGate(
+        owned, main, state_store=summary, poll_seconds=0,
+        safe_change_factory=lambda _: CleanupEngine(calls, "r2"),
+        recovery_factory=lambda _: CleanupEngine(calls, "r3"), round5_factory=None,
+    )
+    ring = rings[round_ring_key(owned.installation_id, busy.value)]
+    active = await ring.claim(
+        session_id="live-bout", operator=BoutOperator(display_name="tester", subject="tester"),
+        phase="run_committed", session_state=SessionState.RUNNING,
+        round_id=busy.value, round_title=busy.value, competitor_id="test", competitor_name="test",
+        ttl=timedelta(minutes=1),
+    )
+    observed = asyncio.Event()
+    current = ring.current
+
+    async def observe():
+        held = await current()
+        if held == active:
+            observed.set()
+        return held
+
+    monkeypatch.setattr(ring, "current", observe)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        tasks.create_task(gate.run())
+        await observed.wait()
+        assert not gate.status.ring_ready
+        assert calls == ([] if busy == RoundId.MAKE_SCHEMA_CHANGE_SAFELY else ["r2"])
+        assert await ring.release(active)
+
+    assert gate.status.ring_ready
+    assert calls == ["r2", "r3"]
+    for key, row in rows.items():
+        assert await rings[key].current() is None
+        assert row.value.state == "ready"
+        assert row.value.fencing_token == await row.ring_generation()
+    assert cursor.parameters == [(list(rings), gate._seal)] * 2
+    for sql in cursor.statements:
+        assert "AND (ring.lease_id IS NULL OR ring.expires_at <= clock_timestamp())" in sql
 
 
 @pytest.mark.skipif(

@@ -14,12 +14,16 @@ no Google, no Terraform.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
+from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from databricks.sdk.errors import NotFound, PermissionDenied
 from test_gcp_api import REGION, client, error, ok, operation
 from test_gcp_uninstall import (
     HOME,
@@ -31,6 +35,7 @@ from test_gcp_uninstall import (
     STORAGE_CREDENTIAL,
     TERRAFORM_CLUSTERS,
     StoppedWorkspace,
+    _backup_read,
     _deleted,
     _first_apply_state,
     _record,
@@ -43,7 +48,7 @@ from test_gcp_uninstall import (
 )
 from test_manifest_v9 import gcp_manifest
 
-from server import gcp_lifecycle, gcp_uninstall
+from server import gcp_deploy, gcp_lifecycle, gcp_uninstall
 from server.gcp_api import GcpError, Response
 from server.gcp_inventory import InventoryScope, Standing
 from server.gcp_lifecycle import GcpSetupError
@@ -268,10 +273,186 @@ def test_a_missing_live_app_with_its_original_record_is_a_safe_retry(tmp_path, m
 
 def test_the_live_app_must_still_have_the_recorded_client(tmp_path, monkeypatch):
     generation, order, _ = _sealed_removal(tmp_path, monkeypatch, sealed_rounds_manifest())
-    _app_replies(monkeypatch, order, (0, '{"service_principal_client_id":"other"}', ""))
+    other = {"name": APP, "service_principal_client_id": "other"}
+    _app_replies(monkeypatch, order, (0, json.dumps(other), ""))
     with pytest.raises(GcpSetupError, match="isn't the one this installation made"):
         GcpUninstall(INPUTS, generation).run(yes=True)
     assert order == ["app get"] and generation.manifest.exists()
+
+
+class _Source:
+    """One workspace tree. Downloads, lists and deletes never leave this dictionary."""
+
+    def __init__(self, source, order):
+        self.path = source
+        self.order = order
+        self.files = {"app.yaml": b"staged GCP app", "frontend/dist/index.html": b"bundle"}
+        self.folders = {"frontend", "frontend/dist"}
+        self.present = True
+        self.deleted = []
+
+    def get_status(self, path):
+        assert path == self.path
+        if not self.present:
+            raise NotFound(f"Path {path} does not exist")
+        return SimpleNamespace(path=path.removeprefix("/Workspace"), object_type="DIRECTORY")
+
+    def list(self, parent):
+        for kind, names in (("FILE", self.files), ("DIRECTORY", self.folders)):
+            for name in sorted(names):
+                path = f"{self.path}/{name}"
+                if path.rsplit("/", 1)[0] == parent:
+                    yield SimpleNamespace(path=path, object_type=kind)
+
+    def download(self, path):
+        assert path.startswith(f"{self.path}/")
+        return BytesIO(self.files[path.removeprefix(f"{self.path}/")])
+
+    def delete(self, path, *, recursive):
+        assert recursive is False
+        self.deleted.append(path)
+        self.order.append(f"source {path}")
+        name = path.removeprefix(f"{self.path}/")
+        if path == self.path:
+            assert not self.files and not self.folders
+            self.present = False
+        elif name in self.files:
+            del self.files[name]
+        else:
+            children = self.files.keys() | self.folders
+            assert not any(child.startswith(f"{name}/") for child in children)
+            self.folders.remove(name)
+
+
+def _source_install(tmp_path, monkeypatch, *, receipt=True):
+    manifest = gcp_manifest()
+    generation, order, workspace = _removal_fakes(tmp_path, monkeypatch, manifest,
+                                                  projects_stand=False)
+    source = _Source(gcp_uninstall.app_source_path(manifest, APP), order)
+    workspace.workspace = source
+    if receipt:
+        (generation.root / "app-source.json").write_text(json.dumps({
+            "installation_id": manifest.installation_id, "run_id": RUN,
+            "name": APP, "client_id": "app-client", "path": source.path,
+            "files": {key: hashlib.sha256(data).hexdigest() for key, data in source.files.items()},
+        }))
+    return generation, order, source
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_a_confirmed_app_owns_its_verified_source_even_on_a_404_retry(tmp_path, monkeypatch,
+                                                                    missing):
+    generation, order, source = _source_install(tmp_path, monkeypatch)
+    _app_replies(monkeypatch, order, *([MISSING] if missing else [LIVE, MISSING]), MISSING)
+    cleanup = GcpUninstall(INPUTS, generation)
+    label = f"Databricks App source {source.path}"
+    assert label in cleanup.run(yes=False).found and not order
+    report = cleanup.run(yes=True)
+    assert label in report.removed and not source.present
+    assert ("app delete" in order) is not missing
+    assert order.index(f"source {source.path}") < order.index("copies")
+    assert source.deleted[-1] == source.path and not generation.root.exists()
+
+
+def test_legacy_source_is_matched_to_the_actual_build_and_sealed_for_retry(tmp_path, monkeypatch):
+    generation, order, source = _source_install(tmp_path, monkeypatch, receipt=False)
+    generation.restore_proof.write_text('{"proven_at":"2026-11-10T06:00:00Z"}')
+    root = tmp_path / "checkout"
+    (root / "frontend/dist").mkdir(parents=True)
+    (root / "app.gcp.yaml").write_bytes(source.files["app.yaml"])
+    (root / "frontend/dist/index.html").write_bytes(source.files["frontend/dist/index.html"])
+    stamp = {"commit": "a" * 40, "dirty": False, "deployed_at": "2026-11-11T06:00:00Z"}
+    source.files["build-info.json"] = json.dumps(stamp).encode()
+    monkeypatch.setattr(gcp_deploy, "build_stamp", lambda: stamp)
+    monkeypatch.setattr(gcp_uninstall, "PROJECT_ROOT", root)
+
+    def git(args, **kwargs):
+        assert args == ["git", "ls-files", "-z"] and kwargs["cwd"] == root
+        return subprocess.CompletedProcess(args, 0, "app.yaml\0app.gcp.yaml\0")
+
+    monkeypatch.setattr(subprocess, "run", git)
+    _app_replies(monkeypatch, order, MISSING, MISSING, MISSING)
+    delete = source.delete
+
+    def interrupt(path, **kwargs):
+        if path.endswith("index.html"):
+            raise PermissionDenied("no answer")
+        delete(path, **kwargs)
+
+    source.delete = interrupt
+    cleanup = GcpUninstall(INPUTS, generation)
+    with pytest.raises(GcpSetupError, match="App source"):
+        cleanup.run(yes=True)
+    assert (generation.root / "app-source.json").exists() and "destroy" not in order
+    assert set(source.files) == {"frontend/dist/index.html"}
+    source.delete = delete
+    cleanup.run(yes=True)
+    assert not source.present and _archived(tmp_path)
+
+
+@pytest.mark.parametrize("conflict", [
+    "user-folder", "new-file", "new-folder", "changed", "wrong-client", "wrong-run",
+    "unreadable", "malformed", "wrong-type", "unknown-tree", "path-traversal",
+])
+def test_unverified_source_blocks_cleanup_without_erasing_foreign_files(
+    tmp_path, monkeypatch, conflict,
+):
+    generation, order, source = _source_install(tmp_path, monkeypatch)
+    _app_replies(monkeypatch, order, MISSING)
+    if conflict == "new-file":
+        source.files["frontend/dist/my-note.txt"] = b"not part of the deployment"
+    elif conflict == "new-folder":
+        source.folders.add("my-work")
+    elif conflict == "changed":
+        source.files["app.yaml"] = b"a different application's"
+    elif conflict in ("wrong-client", "wrong-run"):
+        path = generation.root / "app-source.json"
+        saved = json.loads(path.read_text())
+        saved["run_id" if conflict == "wrong-run" else "client_id"] = "other"
+        path.write_text(json.dumps(saved))
+    elif conflict == "user-folder":
+        source.get_status = lambda path: {"path": path + "-other", "object_type": "DIRECTORY"}
+    elif conflict == "unreadable":
+        def denied(path):
+            raise PermissionDenied("Path not found or no permission")
+
+        source.get_status = denied
+    elif conflict == "malformed":
+        source.get_status = lambda path: None
+    elif conflict == "wrong-type":
+        source.get_status = lambda path: {"path": path, "object_type": "REPO"}
+    elif conflict == "path-traversal":
+        source.list = lambda path: [{"path": f"{path}/../other", "object_type": "DIRECTORY"}]
+    else:
+        (generation.root / "app-source.json").unlink()
+    with pytest.raises(GcpSetupError, match="App source"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert not source.deleted and "copies" not in order
+    assert generation.manifest.exists() and not _archived(tmp_path)
+
+
+@pytest.mark.parametrize("survives", ["delete", "final", "unknown"])
+def test_source_residue_or_a_failed_final_read_cannot_be_archived(
+    tmp_path, monkeypatch, capsys, survives,
+):
+    generation, order, source = _source_install(tmp_path, monkeypatch)
+    _app_replies(monkeypatch, order, MISSING, MISSING)
+    status = source.get_status
+
+    def read(path):
+        if "backups" in order:
+            if survives == "unknown":
+                raise PermissionDenied("unavailable")
+            source.present = True
+        if survives == "delete":
+            source.present = True
+        return status(path)
+
+    source.get_status = read
+    with pytest.raises(GcpSetupError, match="not ALL GONE|App source"):
+        GcpUninstall(INPUTS, generation).run(yes=True)
+    assert ("destroy" in order) == (survives != "delete")
+    assert "ALL GONE:" not in capsys.readouterr().out and generation.manifest.exists()
 
 
 # --- The backups ----------------------------------------------------------------------------------
@@ -317,7 +498,7 @@ def test_a_backup_whose_delete_failed_blocks_all_gone_and_keeps_the_generation(
     api, transport, _ = client([
         ("GET", "/backups?", listing),  # the run's backups, as the listing of what is found reads
         ("GET", "/backups?", listing),  # them, and as their deletion does once no cluster stands
-        *_kept(name, how),
+        _backup_read(kept), *_kept(name, how),
         ("GET", "/backups?", listing),  # ALL GONE's own read: still there
     ])
     # The search, which finds a backup by the run's label alone, lists none (`_removal_fakes`).
@@ -336,7 +517,8 @@ def test_a_backup_whose_delete_failed_blocks_all_gone_and_keeps_the_generation(
     # Run again once Google lets the delete through: ALL GONE reads the list again, counts no one
     # else's backup, and archives.
     api, transport, _ = client([("GET", "/backups?", listing), ("GET", "/backups?", listing),
-                                *_deleted(name), ("GET", "/backups?", _theirs())])
+                                _backup_read(kept), *_deleted(name),
+                                ("GET", "/backups?", _theirs())])
     monkeypatch.setattr(gcp_uninstall, "gcp_client", lambda _inputs, _manifest: api)
     report = GcpUninstall(INPUTS, generation).run(yes=True)
     assert f"AlloyDB backup {name}" in report.removed and report.survivors == []
@@ -372,7 +554,8 @@ def test_with_no_manifest_a_backup_whose_delete_failed_blocks_all_gone_too(
                   **({"run": STOPPED_RUN} if labeled else {"kind": "CONTINUOUS"}))
     listing = ok({"backups": [kept]})
     api, transport, _ = client([("GET", "/backups?", listing), ("GET", "/backups?", listing),
-                                *_kept(name, how), ("GET", "/backups?", listing)])
+                                _backup_read(kept), *_kept(name, how),
+                                ("GET", "/backups?", listing)])
     _unsealed_fakes(monkeypatch, api, workspace, order)
     monkeypatch.setattr(gcp_uninstall, "ALL_GONE_SETTLE_SECONDS", 0.0)
     with pytest.raises(GcpSetupError,
@@ -384,7 +567,8 @@ def test_with_no_manifest_a_backup_whose_delete_failed_blocks_all_gone_too(
     assert not transport.script
 
     api, transport, _ = client([("GET", "/backups?", listing), ("GET", "/backups?", listing),
-                                *_deleted(name), ("GET", "/backups?", _theirs())])
+                                _backup_read(kept), *_deleted(name),
+                                ("GET", "/backups?", _theirs())])
     _unsealed_fakes(monkeypatch, api, workspace, order)
     report = GcpUninstall(STOPPED_INPUTS, generation).run(yes=True)
     assert f"AlloyDB backup {name}" in report.removed and report.survivors == []

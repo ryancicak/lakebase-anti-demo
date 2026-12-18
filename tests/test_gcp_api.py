@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import urllib.parse
 from collections.abc import Mapping
 from typing import Any
 
@@ -744,6 +745,107 @@ def test_every_page_of_a_search_is_read() -> None:
                                  asset_types=["alloydb.googleapis.com/Cluster"])
     assert [item["name"] for item in found] == ["a", "b"]
     assert "assetTypes=alloydb.googleapis.com%2FCluster" in transport.calls[0][1]
+
+
+def test_page_tokens_are_opaque_and_never_accumulate_in_the_original_query():
+    tokens = ["p+2/= &other=1?#", "p%3D3"]
+    api, transport, _ = client([
+        ("GET", ":searchAllResources?", ok({"nextPageToken": tokens[0]})),
+        ("GET", "pageToken=", ok({"results": [{"name": "one"}], "nextPageToken": tokens[1]})),
+        ("GET", "pageToken=", ok({"results": [{"name": "two"}], "nextPageToken": ""})),
+    ])
+    kinds = ["alloydb.googleapis.com/Cluster", "alloydb.googleapis.com/Backup"]
+    assert api.search_resources(query="labels:demo", asset_types=kinds, pages=3) == [
+        {"name": "one"}, {"name": "two"}]
+    assert not transport.script
+    for token, (method, url, _) in zip([None, *tokens], transport.calls, strict=True):
+        parsed = urllib.parse.urlsplit(url)
+        assert method == "GET" and not parsed.fragment
+        assert urllib.parse.parse_qs(parsed.query) == {
+            "assetTypes": kinds, "pageSize": ["500"], "query": ["labels:demo"],
+            **({"pageToken": [token]} if token else {}),
+        }
+
+
+@pytest.mark.parametrize(("tokens", "limit", "reason"), [
+    ([], 0, "page limit"),
+    (["first"], 1, "page limit"),
+    (["first", "second"], 2, "page limit"),
+    (["first", "first"], 10, "repeated nextPageToken"),
+    (["first", "second", "first"], 10, "repeated nextPageToken"),
+])
+def test_a_truncated_or_cyclic_listing_never_returns_a_partial_prefix(tokens, limit, reason):
+    api, transport, _ = client([
+        ("GET", "/backups?", ok({"backups": [{"name": "a"}], "nextPageToken": token}))
+        for token in tokens
+    ])
+    with pytest.raises(GcpError, match=reason) as failed:
+        api.list_backups(REGION, pages=limit)
+    assert failed.value.code == "INCOMPLETE_LIST"
+    assert not transport.script and len(transport.calls) == len(tokens)
+    assert PROJECT not in str(failed.value) and all(t not in str(failed.value) for t in tokens)
+
+
+@pytest.mark.parametrize("bad", [
+    [], None, {"wrongCollection": []}, {"clusters": None}, {"clusters": {}},
+    {"clusters": "invalid"}, {"clusters": [None]}, {"clusters": [{"name": "a"}, 1]},
+    {"clusters": [{}]}, {"clusters": [{"name": 1}]}, {"clusters": [{"name": " "}]},
+    {"clusters": [{"name": "a", "error": {}}]}, {"clusters": [], "error": {}},
+    {"clusters": [], "unreachable": ["us-east4"]}, {"unreachable": None},
+    {"nextPageToken": 0}, {"nextPageToken": None}, {"nextPageToken": ["p2"]},
+    {"nextPageToken": "  "}, {"warning": {"code": "PARTIAL_SUCCESS"}},
+])
+def test_a_bad_second_page_invalidates_the_whole_listing(bad):
+    api, transport, _ = client([
+        ("GET", "/clusters", ok({"clusters": [{"name": "first"}], "nextPageToken": "p2"})),
+        ("GET", "/clusters?pageToken=p2", ok(bad)),
+    ])
+    with pytest.raises(GcpError, match="could not be listed") as failed:
+        api.list_clusters(REGION)
+    assert failed.value.code == "INCOMPLETE_LIST" and not transport.script
+
+
+def test_a_google_error_inside_http_200_is_not_an_empty_listing():
+    api, _, _ = client([("GET", "/backups?", ok({
+        "backups": [], "error": {"code": 403, "status": "PERMISSION_DENIED",
+                                  "message": f"Cannot read projects/{PROJECT}/locations"}
+    }))])
+    with pytest.raises(GcpError, match="PERMISSION_DENIED") as failed:
+        api.list_backups(REGION)
+    assert failed.value.code == "PERMISSION_DENIED" and PROJECT not in str(failed.value)
+
+
+def test_real_empty_and_metadata_only_pages_are_not_failures():
+    api, transport, _ = client([
+        ("GET", "/clusters", ok({})),
+        ("GET", "/backups?", ok({"unreachable": [], "nextPageToken": ""})),
+        ("GET", "/global/addresses", ok({"kind": "compute#addressList", "id": "example",
+                                         "warning": {"code": "NO_RESULTS_ON_PAGE"},
+                                         "nextPageToken": "p2"})),
+        ("GET", "/global/addresses?pageToken=p2", ok({"items": [{"name": "psa"}]})),
+        ("GET", "/b/example-bucket/o?", ok({"kind": "storage#objects", "prefixes": []})),
+        ("GET", "/connectionProfiles", ok({"connectionProfiles": [{"name": "profile"}]})),
+        ("GET", "/streams", ok({"streams": [{"name": "stream", "errors": []}]})),
+    ])
+    assert api.list_clusters(REGION) == api.list_backups(REGION) == []
+    assert api.list_global_addresses() == [{"name": "psa"}]
+    assert api.list_objects("example-bucket", "folder/") == []
+    assert api.list_connection_profiles(REGION) == [{"name": "profile"}]
+    assert api.list_streams(REGION) == [{"name": "stream", "errors": []}]
+    assert not transport.script
+
+
+def test_a_peering_is_not_a_named_resource_but_must_still_identify_a_connection():
+    connection = {"network": f"projects/{PROJECT}/global/networks/test",
+                  "reservedPeeringRanges": ["test-psa"]}
+    api, transport, _ = client([
+        ("GET", "/connections?", ok({"connections": [connection]})),
+        ("GET", "/connections?", ok({"connections": [{"peering": []}]})),
+    ])
+    assert api.service_connections("test") == [connection]
+    with pytest.raises(GcpError, match="invalid service connection"):
+        api.service_connections("test")
+    assert not transport.script
 
 
 def test_service_usage_and_service_networking_and_streams_and_batches_read_plainly() -> None:

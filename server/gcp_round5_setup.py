@@ -301,6 +301,7 @@ def ensure_round5(
     channel: RunnerChannel,
     outputs: Mapping[str, Any],
     admin_password: str,
+    check: Callable[[], None] | None = None,
     report: Callable[[str], None] = print,
     seed: Callable[[DemoManifest, str], Any] = seed_r5_cluster,
 ) -> Round5GcpResources:
@@ -311,6 +312,8 @@ def ensure_round5(
     if gcp is None or "r5" not in gcp.clusters:
         raise RunnerInstallError("Round 5 on GCP needs the r5 cluster sealed first")
     r5 = gcp.clusters["r5"]
+    if check:
+        check()
     report("Round 5: the installation's database and base schema on the r5 cluster")
     asyncio.run(seed(manifest, admin_password))
     lakebase_target, competitor_target = runner_targets(outputs, project=gcp.project_id,
@@ -336,6 +339,8 @@ def ensure_round5(
     _, competitor_key_sha256 = public_key(channel, competitor_target)
 
     report("Round 5: the Lakebase lane's roles")
+    if check:
+        check()
     direct_host, pooled_host = lifecycle._enable_round5_lakebase_native_login(manifest)
     apply_manifest_environment(manifest)
     admin = asyncio.run(lifecycle._round_lakebase_provider(manifest, 5).connection_material())
@@ -423,8 +428,46 @@ def plain_outputs(outputs: Mapping[str, Any]) -> dict[str, Any]:
     return plain
 
 
+def verify_refresh_targets(
+    api: GcpClient, manifest: DemoManifest, outputs: Mapping[str, Any],
+) -> None:
+    """An existing seal authorizes an upgrade of these two VMs, not their replacements."""
+
+    sealed = manifest.require_gcp_round5_resources()
+    gcp = manifest.gcp
+    if (not gcp or api.project != gcp.project_id or network_sha256(outputs) != sealed.network_sha256
+            or set(outputs.get("round5_runners") or {}) != {"runner-0", "runner-1"}
+            or (outputs.get("bucket") or {}).get("name") != gcp.bucket
+            or gcp.runner_service_account != sealed.runner_service_account
+            or master_secret_id(manifest, outputs) != sealed.competitor_master_secret):
+        raise RunnerInstallError("Runner refresh targets differ from the sealed installation")
+    for target in runner_targets(outputs, project=gcp.project_id, region=gcp.region):
+        lane = target.lane_id
+        key = "runner-0" if lane == "lakebase" else "runner-1"
+        runner = outputs["round5_runners"][key]
+        control = outputs["round5_control"][key]
+        if (target.zone != gcp.zone or target.vm_name != getattr(sealed, f"{lane}_runner_vm")
+                or target.control_secret_id != getattr(sealed, f"{lane}_control_secret")
+                or control.get("topic") != getattr(sealed, f"{lane}_control_topic")
+                or control.get("subscription") != getattr(sealed, f"{lane}_control_subscription")
+                or runner.get("service_account") != sealed.runner_service_account):
+            raise RunnerInstallError("Runner or control channel differs from the seal")
+        vm = api.get_compute_instance(target.zone, target.vm_name) or {}
+        labels = vm.get("labels") or {}
+        if (vm.get("name") != target.vm_name or vm.get("status") != "RUNNING"
+                or not vm.get("id") or str(vm["id"]) != str(runner.get("instance_id"))
+                or str(vm.get("zone", "")).rsplit("/", 1)[-1] != gcp.zone
+                or labels.get("anti-demo-run-id") != manifest.run_id
+                or labels.get("anti-demo-runner") != key or labels.get("anti-demo-round") != "r5"
+                or labels.get("managed-by") != "terraform"
+                or [a.get("email") for a in vm.get("serviceAccounts") or []]
+                != [sealed.runner_service_account]):
+            raise RunnerInstallError("Cannot confirm the original live runner VM; not resetting")
+
+
 def install_round5(setup: Any, manifest: DemoManifest, outputs: Mapping[str, Any],
-                   echo: Callable[[str], None] = print) -> DemoManifest:
+                   echo: Callable[[str], None] = print, *,
+                   check: Callable[[], None] | None = None) -> DemoManifest:
     """Round 5 on GCP, as the installer's ``_rounds`` calls it once the runners exist.
 
     `setup` is the `GcpSetup` (its `inputs` make the operator's client, its `generation` holds the
@@ -442,22 +485,36 @@ def install_round5(setup: Any, manifest: DemoManifest, outputs: Mapping[str, Any
     if round5_stale(manifest):
         from .gcp_lifecycle import gcp_client
 
-        api = gcp_client(setup.inputs)
+        if manifest.round5_gcp is not None and check is None:
+            raise RunnerInstallError("Runner refresh requires exclusive maintenance ownership")
+        if check:
+            check()
+            api = gcp_client(setup.inputs, before_write=check)
+            verify_refresh_targets(api, manifest, outputs)
+        else:
+            api = gcp_client(setup.inputs)
         gcp = manifest.gcp
         if gcp is None:
             raise RunnerInstallError("Round 5 on GCP needs the gcp section sealed first")
         channel = RunnerChannel(api, zone=gcp.zone)
         admin_password = setup.generation.admin_password.read_text(encoding="utf-8").strip()
-        manifest.round5_gcp = ensure_round5(
+        new_seal = ensure_round5(
             manifest, api=api, channel=channel, outputs=outputs, admin_password=admin_password,
-            report=lambda line: echo(f"R5    {line}"))
+            check=check, report=lambda line: echo(f"R5    {line}"))
+        if check:
+            check()
+        manifest.round5_gcp = new_seal
         save_manifest(manifest, setup.generation.manifest)
         echo("SEAL  Round 5: both runners set up, the managed pool proved off")
     else:
         echo("R5    Round 5 is sealed and its runners are current")
     # Each lane's control DSN into Secret Manager (`publish_resident_logins`, through the shared
     # coordination step), as the Azure installer does after its seal.
+    if check:
+        check()
     lifecycle.ensure_coordination(manifest)
+    if check:
+        check()
     ensure_lakebase_size(manifest, echo)
     ensure_app_wake_login(manifest, echo)
     return manifest

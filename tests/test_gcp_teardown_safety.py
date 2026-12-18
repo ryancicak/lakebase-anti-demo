@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
 import pytest
 from databricks.sdk.errors import NotFound, PermissionDenied
 from test_gcp_api import PROJECT, REGION, client, ok
+from test_gcp_lifecycle import RepairWorkspace, SyncedTables, source_table
 from test_gcp_release_bar import _all_gone, _cli, _replace, gone
 from test_gcp_uninstall import (
     HOME,
@@ -16,6 +18,7 @@ from test_gcp_uninstall import (
     RUN,
     STOPPED_INPUTS,
     TERRAFORM_CLUSTERS,
+    _backup_read,
     _deleted,
     _first_apply_state,
     _no_backups,
@@ -42,7 +45,6 @@ from server.gcp_uninstall import (
     run_backups,
     state_backup,
 )
-from server.model_score import ModelScoreContract
 
 OTHER = "018f6f50-7d3a-7cc1-9d5d-4d9ac8d107a2"  # even the first eight characters are shared
 TAKEN = "2026-11-11T06:00:00Z"
@@ -97,7 +99,8 @@ def test_an_interrupted_lane_apply_keeps_its_backup_in_scope_across_destroy_and_
         return True
 
     monkeypatch.setattr(GcpUninstall, "_destroy", destroy)
-    api, transport, _ = client([listing, listing, listing, *_kept(name, "refused"), listing])
+    api, transport, _ = client([listing, listing, listing, _backup_read(kept),
+                                *_kept(name, "refused"), listing])
     monkeypatch.setattr(gcp_uninstall, "gcp_client", lambda *_: api)
     removal = GcpUninstall(INPUTS, generation)
     assert f"GCP {BACKUP_TYPE} {name}" in removal.run(yes=False).found
@@ -114,7 +117,8 @@ def test_an_interrupted_lane_apply_keeps_its_backup_in_scope_across_destroy_and_
     code, lines = _census(gone.plan_from_manifest(manifest, generation.root), kept, theirs)
     assert code == 1 and lines[-1] == "LEFT: 1 resources"
     assert f"LEFT  alloydb_backups {name} (CONTINUOUS READY, of {cluster})" in lines
-    api, transport, _ = client([listing, listing, *_deleted(name), _no_backups()])
+    api, transport, _ = client([listing, listing, _backup_read(kept), *_deleted(name),
+                                _no_backups()])
     report = removal.run(yes=True)
     assert not transport.script and not generation.root.exists()
     assert f"AlloyDB backup {name}" in report.removed
@@ -136,8 +140,8 @@ def test_only_exact_owned_backup_sources_or_this_runs_label_authorize_deletion()
          "clusterName": f"projects/other-project/locations/{REGION}/clusters/r2-src"},
     ]
     listing = ("GET", "/backups?", ok({"backups": [*owned, *others]}))
-    api, transport, _ = client([listing, listing, *_deleted("partial"), *_deleted("labeled"),
-                                *_deleted("sealed")])
+    api, transport, _ = client([listing, listing, *(_backup_read(item) for item in owned),
+                                *_deleted("partial"), *_deleted("labeled"), *_deleted("sealed")])
     assert run_backups(api, gcp_manifest()) == owned
     assert set(delete_backups(api, gcp_manifest())) == {"partial", "labeled", "sealed"}
     assert not transport.script
@@ -209,23 +213,11 @@ TABLE = ("/api/2.0/postgres/synced_tables/"
 
 
 def _round4_manifest():
-    """A seal the real shared inspection and deletion can use, even without a project."""
+    """The GCP seal, even without a project."""
 
     manifest = sealed_rounds_manifest()
     manifest.round6 = None
-    seal = manifest.round4
-    manifest.databricks.user = seal.setup_principal
-    seal.source_repair_job_id = "123"
-    seal.storage_catalog = gcp_uninstall.uc_object_names(manifest)["catalog"]
-    names = lifecycle._round4_names(manifest)
-    seal.source_table_full_name = names["source_table"]
-    seal.storage_schema = names["storage_schema"]
-    seal.synced_table_id = names["synced_table_id"]
-    seal.synced_table_resource_name = names["resource_name"]
-    seal.physical_schema = names["online_schema"]
-    seal.contract_sha256 = ModelScoreContract(
-        seal.pipeline_id, seal.source_table_full_name,
-        f"anti_demo.{seal.physical_schema}.model_scores").sha256
+    manifest.round4.source_repair_job_id = "123"
     return manifest
 
 
@@ -248,11 +240,6 @@ def _orphans(tmp_path, monkeypatch, *, survives=None):
         reads.append(path)
         return objects[path] if path in objects else _no_round4(method, path)
 
-    def optional(profile, path):
-        assert profile == manifest.databricks.profile
-        reads.append(path)
-        return objects.get(path)
-
     def delete(path):
         order.append(f"delete {path}")
         if path != survives:
@@ -262,14 +249,24 @@ def _orphans(tmp_path, monkeypatch, *, survives=None):
         assert args[0] == "databricks"
         if args[1:4] == ["jobs", "delete", "123"]:
             delete(JOB)
+        elif args[1:4] == ["workspace", "delete", NOTEBOOK]:
+            assert "--recursive" not in args
+            objects[CONTENTS]["objects"].clear()
+            order.append(f"delete {NOTEBOOK}")
         else:
-            assert args[1:5] == ["workspace", "delete", FOLDER, "--recursive"]
+            assert args[1:4] == ["workspace", "delete", FOLDER] and "--recursive" not in args
+            assert not objects[CONTENTS]["objects"]
             delete(STATUS)
 
     workspace.api_client.do = read
-    monkeypatch.setattr(lifecycle, "_databricks_api_optional", optional)
-    monkeypatch.setattr(lifecycle, "_databricks_api_delete_no_response",
-                        lambda _p, url: delete(url))
+    acl = RepairWorkspace(None, SyncedTables([], present=False)).acl
+    workspace.pipelines = SimpleNamespace(
+        get_permissions=lambda _: acl,
+        delete=lambda pipeline: delete(f"/api/2.0/pipelines/{pipeline}"))
+    monkeypatch.setattr(lifecycle, "_databricks_api_optional",
+                        lambda *_: pytest.fail("unsafe optional CLI read"))
+    monkeypatch.setattr(lifecycle, "_delete_round4_resources",
+                        lambda *_: pytest.fail("unsafe shared CLI delete"))
     monkeypatch.setattr(lifecycle, "_run", command)
     return generation, order, objects, reads
 
@@ -280,10 +277,112 @@ def test_a_gone_project_still_gets_the_verified_pipeline_job_and_folder_cleanup(
     generation, order, _, reads = _orphans(tmp_path, monkeypatch)
     report = GcpUninstall(INPUTS, generation).run(yes=True)
     assert [line for line in order if line.startswith("delete ")] == [
-        f"delete {PIPELINE}", f"delete {JOB}", f"delete {STATUS}"]
-    # Inventory, ownership recheck, shared cleanup's GET / DELETE / GET, then final census.
-    assert reads.count(PIPELINE) == 5 and reads.count(STATUS) == reads.count(JOB) == 4
+        f"delete {PIPELINE}", f"delete {JOB}", f"delete {NOTEBOOK}", f"delete {STATUS}"]
+    # Full SDK preflight, ownership recheck, delete/readback and final census.
+    assert reads.count(PIPELINE) == 7 and reads.count(STATUS) == reads.count(JOB) == 4
     assert not report.survivors and not generation.root.exists()
+
+
+def _live_sync():
+    manifest = _round4_manifest()
+    names = lifecycle._round4_names(manifest)
+    journal = []
+    postgres = SyncedTables(journal, lingers=0)
+    source = source_table()
+    source.storage_location = source.storage_location.replace("r4-source", "r4/source")
+    ws = RepairWorkspace(source, postgres)
+    schemas = {}
+    for key in ("online_schema", "storage_schema", "source_schema"):
+        name = f"{names['catalog']}.{names[key]}"
+        schemas[name] = {**ws.schema.as_dict(), "full_name": name, "schema_id": key}
+
+    def tables(catalog_name, schema_name):
+        if schema_name == names["online_schema"] and postgres.present:
+            yield ws.sink
+        if schema_name == names["source_schema"] and ws.source:
+            yield ws.source
+
+    def remove_schema(name, *, force):
+        assert not force
+        journal.append(("schema", name))
+        del schemas[name]
+
+    def remove_table(name):
+        assert name == names["source_table"]
+        journal.append(("source", name))
+        ws.source = None
+
+    ws.schemas = SimpleNamespace(
+        get=lambda name: SimpleNamespace(as_dict=lambda: schemas[name]), delete=remove_schema)
+    ws.tables.list = tables
+    ws.tables.delete = remove_table
+    return manifest, ws, schemas, journal
+
+
+def test_owned_sync_then_orphan_pipeline_then_only_empty_schemas():
+    manifest, ws, schemas, journal = _live_sync()
+    gcp_uninstall._remove_round4_data(manifest, ws)
+    assert [action for action, _ in journal if action != "get"] == [
+        "delete", "pipeline", "source", "schema", "schema", "schema"]
+    assert not schemas and manifest.round4 is not None
+
+
+@pytest.mark.parametrize("when", ["before", "after-sync", "after-delete"])
+def test_an_ambiguous_sdk_pipeline_answer_never_allows_further_cleanup(when):
+    manifest, ws, schemas, journal = _live_sync()
+    read = ws.api_client.do
+
+    def ambiguous(method, path):
+        if (when == "before" or (when == "after-sync" and ws.postgres.deleting)
+                or (when == "after-delete" and ws.pipeline is None)):
+            raise NotFound("Pipeline does not exist or is hidden")
+        return read(method, path)
+
+    ws.api_client.do = ambiguous
+    with pytest.raises(NotFound, match="hidden"):
+        gcp_uninstall._remove_round4_data(manifest, ws)
+    assert (("pipeline", manifest.round4.pipeline_id) in journal) == (when == "after-delete")
+    assert len(schemas) == 3 and ws.source
+
+
+def test_a_pipeline_transferred_during_sync_is_not_deleted():
+    manifest, ws, _, journal = _live_sync()
+
+    def permissions(_):
+        if ws.postgres.deleting:
+            ws.acl.access_control_list[0].user_name = "other@example.com"
+        return ws.acl
+
+    ws.pipelines.get_permissions = permissions
+    with pytest.raises(GcpSetupError, match="current owner"):
+        gcp_uninstall._remove_round4_data(manifest, ws)
+    assert ws.postgres.deleting and not any(action == "pipeline" for action, _ in journal)
+
+
+@pytest.mark.parametrize("key", [
+    "catalog_name", "owner", "created_by", "storage_root", "name", "properties",
+])
+def test_foreign_schema_evidence_is_an_explicit_refusal_before_sync_delete(key):
+    manifest, ws, schemas, journal = _live_sync()
+    next(iter(schemas.values()))[key] = (
+        {"anti_demo_run_id": "another-run"} if key == "properties" else "another-installation")
+    with pytest.raises(RuntimeError, match="Round 4"):
+        gcp_uninstall._remove_round4_data(manifest, ws)
+    assert not any(action != "get" for action, _ in journal)
+
+
+def test_a_late_schema_replacement_blocks_removing_the_original_source():
+    manifest, ws, schemas, journal = _live_sync()
+    delete = ws.pipelines.delete
+
+    def replace(pipeline):
+        delete(pipeline)
+        next(iter(schemas.values()))["schema_id"] = "replacement"
+
+    ws.pipelines.delete = replace
+    with pytest.raises(GcpSetupError, match="targets changed"):
+        gcp_uninstall._remove_round4_data(manifest, ws)
+    assert ws.source and len(schemas) == 3
 
 
 @pytest.mark.parametrize("path", [PIPELINE, JOB, STATUS])
@@ -318,14 +417,13 @@ def test_the_orphan_must_be_exactly_the_installations_before_any_delete(
 
 def test_the_folder_is_checked_again_after_the_slow_lane_cleanup(tmp_path, monkeypatch) -> None:
     generation, order, objects, _ = _orphans(tmp_path, monkeypatch)
-    inspect = lifecycle._inspect_round4_for_cleanup
+    remove_data = gcp_uninstall._remove_round4_data
 
-    def changed(manifest):
-        result = inspect(manifest)
+    def changed(manifest, workspace):
+        remove_data(manifest, workspace)
         objects[CONTENTS]["objects"].append({"path": f"{FOLDER}/other", "object_type": "FILE"})
-        return result
 
-    monkeypatch.setattr(lifecycle, "_inspect_round4_for_cleanup", changed)
+    monkeypatch.setattr(gcp_uninstall, "_remove_round4_data", changed)
     with pytest.raises(GcpSetupError, match="unexpected contents"):
         GcpUninstall(INPUTS, generation).run(yes=True)
     assert "lanes" in order and f"delete {STATUS}" not in order

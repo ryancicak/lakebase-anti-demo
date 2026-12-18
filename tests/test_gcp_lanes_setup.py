@@ -107,6 +107,8 @@ class FakeApi:
         self.objects: dict[str, int] = {}
         self.profiles: set[str] = set()
         self.streams: dict[str, str] = {}
+        self.stream_created = "2026-11-10T02:55:00Z"
+        self.commit_created = "2026-11-10T03:03:00Z"
         self.files: list[dict[str, str]] = []
         self.batch_state = "SUCCEEDED"
         self.policy: dict[str, Any] = {"etag": "e1", "bindings": []}
@@ -116,7 +118,12 @@ class FakeApi:
         return ["203.0.113.1", "203.0.113.2"]
 
     def get_object(self, bucket: str, name: str) -> dict[str, Any] | None:
+        for item in self.files:
+            if item["name"] == name:
+                return {"generation": "1", **item}
         size = self.objects.get(name)
+        if name == HISTORY_COMMIT and size is not None:
+            return {"name": name, "size": str(size), "timeCreated": self.commit_created}
         return None if size is None else {"name": name, "size": str(size)}
 
     def upload_object(self, bucket: str, name: str, data: bytes, *, content_type: str) -> dict:
@@ -152,7 +159,8 @@ class FakeApi:
 
     def get_stream(self, region: str, stream: str) -> dict[str, Any] | None:
         state = self.streams.get(stream)
-        return None if state is None else {"name": stream, "state": state}
+        return None if state is None else {"name": stream, "state": state,
+                                            "createTime": self.stream_created}
 
     def create_stream(self, region: str, stream: str, body: dict) -> dict[str, Any]:
         self.calls.append(("create_stream", (stream, body)))
@@ -318,6 +326,29 @@ def test_a_proof_batch_runs_cold_to_its_end_and_a_failure_names_it() -> None:
     assert stuck.parks == 2  # parked before the submit, and again when the bound passed
 
 
+@pytest.mark.parametrize("lost", ["start", "run"])
+def test_an_ambiguous_proof_batch_is_parked_without_masking_its_error(monkeypatch, lost):
+    job = FakeJob()
+    lines: list[str] = []
+
+    def fail(*args: Any) -> None:
+        raise OSError(f"lost {lost} response")
+
+    def park() -> list[str]:
+        job.parks += 1
+        if job.parks > 1:
+            raise OSError("cancel refused")
+        return []
+
+    monkeypatch.setattr(job, lost, fail)
+    monkeypatch.setattr(job, "park", park)
+    with pytest.raises(OSError, match=f"lost {lost} response") as failed:
+        prove_batch(job, "adr6-proof-1", {}, "Round 6", echo=lines.append)  # type: ignore[arg-type]
+    assert job.parks == 2
+    [warning] = failed.value.__notes__
+    assert warning in lines and "adr6-proof-1" in warning and "cancel refused" in warning
+
+
 def test_the_batchs_arguments_name_the_sealed_cluster_and_the_admin_secret() -> None:
     seal = AlloyDbEnvironmentSeal(**cluster("r4-src", 4))
     args = cluster_batch_arguments(source_location=f"gs://{BUCKET}/r4/source/t", version=3,
@@ -441,6 +472,8 @@ def test_install_lanes_seeds_builds_and_seals_each_lane_once(tmp_path, monkeypat
 
 def test_install_lanes_reseals_the_clusters_when_the_second_apply_added_them(tmp_path, monkeypatch):
     manifest = _lakebase_rounds(gcp_manifest())  # r2 and r3 alone
+    api = FakeApi()
+    api.streams["r6-src-stream"] = "RUNNING"
     generation = Generation(tmp_path / ".anti-demo-gcp")
     generation.ensure()
     generation.admin_password.write_text("Admin-Pw1\n", encoding="utf-8")
@@ -450,7 +483,7 @@ def test_install_lanes_reseals_the_clusters_when_the_second_apply_added_them(tmp
                                              warehouse_id="w"), generation=generation)
 
     async def seeded(_manifest: Any, _password: str) -> None:
-        return None
+        assert api.streams["r6-src-stream"] == "PAUSED"
 
     monkeypatch.setattr(gcp_lanes_setup, "seed_lane_clusters", seeded)
     monkeypatch.setattr(gcp_lanes_setup, "ensure_round4_lane",
@@ -458,9 +491,52 @@ def test_install_lanes_reseals_the_clusters_when_the_second_apply_added_them(tmp
     monkeypatch.setattr(gcp_lanes_setup, "ensure_round6_lane",
                         lambda *a, **k: GcpDatastreamLaneSeal(**datastream_lane()))
     sealed = install_lanes(setup, manifest, outputs(), echo=lambda _l: None,
-                           api=FakeApi(), workspace=object())  # type: ignore[arg-type]
+                           api=api, workspace=object())  # type: ignore[arg-type]
     assert set(sealed.gcp.clusters) == set(ALL_CLUSTER_ROUNDS)
     assert history_table_full_name(sealed).endswith(".live_orders_alloydb_history")
+
+
+def test_an_interrupted_proof_is_parked_even_before_install_reads_its_inputs(tmp_path):
+    api = FakeApi()
+    api.streams["r6-src-stream"] = "RUNNING"
+    setup = SimpleNamespace(generation=Generation(tmp_path))
+    with pytest.raises(FileNotFoundError):
+        install_lanes(setup, full_manifest(), outputs(), echo=lambda _l: None,
+                      api=api, workspace=object())  # type: ignore[arg-type]
+    assert api.streams["r6-src-stream"] == "PAUSED"
+    # A sealed lane, however, belongs to the running App.
+    api.streams["r6-src-stream"] = "RUNNING"
+    with pytest.raises(FileNotFoundError):
+        install_lanes(setup, full_manifest(round6=datastream_lane()), outputs(),
+                      echo=lambda _l: None, api=api, workspace=object())  # type: ignore[arg-type]
+    assert api.streams["r6-src-stream"] == "RUNNING"
+
+
+def test_a_failed_manifest_save_leaves_the_lane_unsealed_in_memory_too(tmp_path, monkeypatch):
+    manifest = _lakebase_rounds(full_manifest(round4=spark_lane()))
+    setup = SimpleNamespace(generation=Generation(tmp_path),
+                            inputs=SimpleNamespace(warehouse_id="w"))
+    setup.generation.admin_password.write_text("Admin-Pw1", encoding="utf-8")
+    save_manifest(manifest, setup.generation.manifest)
+
+    async def seeded(*_args: Any) -> None:
+        return None
+
+    def fail(*_args: Any) -> None:
+        raise OSError("save failed")
+
+    monkeypatch.setattr(gcp_lanes_setup, "seed_lane_clusters", seeded)
+    monkeypatch.setattr(gcp_lanes_setup, "ensure_round6_lane",
+                        lambda *a, **k: GcpDatastreamLaneSeal(**datastream_lane()))
+    monkeypatch.setattr(gcp_lanes_setup, "save_manifest", fail)
+    with pytest.raises(OSError, match="save failed"):
+        install_lanes(setup, manifest, outputs(), echo=lambda _l: None,
+                      api=FakeApi(), workspace=object())  # type: ignore[arg-type]
+    assert manifest.gcp.round6 is None
+    monkeypatch.setattr(gcp_lanes_setup, "save_manifest", save_manifest)
+    install_lanes(setup, manifest, outputs(), echo=lambda _l: None,
+                  api=FakeApi(), workspace=object())  # type: ignore[arg-type]
+    assert json.loads(setup.generation.manifest.read_text())["gcp"]["round6"] is not None
 
 
 def test_seeding_the_lane_clusters_makes_the_database_and_applies_the_schema(monkeypatch) -> None:
@@ -523,8 +599,10 @@ PRESENTED_PEM = "-----BEGIN CERTIFICATE-----\nbGVhZg==\n-----END CERTIFICATE----
 ROOT_PEM = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
 
 
-def round6_lane(monkeypatch: pytest.MonkeyPatch, api: FakeApi, *, baseline_count: int = 1,
-                **seams: Any) -> tuple[GcpDatastreamLaneSeal, list[str]]:
+def round6_lane(
+    monkeypatch: pytest.MonkeyPatch, api: FakeApi, *, baseline_count: int = 1,
+    source_matches: bool = True, **seams: Any,
+) -> tuple[GcpDatastreamLaneSeal, list[str]]:
     """`ensure_round6_lane` from its SQL to its seal against the fakes: r6's statements, the
     warehouse and the proof batch are stood in for, and nothing leaves the process. Returns the
     seal and the installer's lines."""
@@ -537,9 +615,13 @@ def round6_lane(monkeypatch: pytest.MonkeyPatch, api: FakeApi, *, baseline_count
             return None
 
         async def execute(self, statement: Any, parameters: Any = None) -> None:
-            return None
+            self.source_check = "HAVING count(*)" in str(statement)
+            if self.source_check:
+                assert parameters == gcp_lanes_setup.BASELINE_ROW
 
-        async def fetchone(self) -> None:
+        async def fetchone(self) -> tuple[int] | None:
+            if self.source_check and not source_matches:
+                return (1,)
             return None  # no role, publication or slot yet: each is made
 
     class Connection(Cursor):
@@ -564,8 +646,9 @@ def round6_lane(monkeypatch: pytest.MonkeyPatch, api: FakeApi, *, baseline_count
     seams.setdefault("now", lambda: PROOF_START)
     seams.setdefault("certificate", lambda host, port: PRESENTED_PEM)
     seams.setdefault("verifies", lambda host, port, ca: ca == PRESENTED_PEM)
-    seal = ensure_round6_lane(api, _lakebase_rounds(full_manifest()),  # type: ignore[arg-type]
-                              outputs(), warehouse_id="w", password="Admin-Pw1", **seams)
+    manifest = seams.pop("manifest", _lakebase_rounds(full_manifest()))
+    seal = ensure_round6_lane(api, manifest, outputs(), warehouse_id="w",  # type: ignore[arg-type]
+                              password="Admin-Pw1", **seams)
     return seal, lines
 
 
@@ -641,24 +724,40 @@ def test_direct_setup_cannot_replace_a_profiles_missing_password(monkeypatch, su
     assert not api.calls
 
 
-def test_first_start_needs_a_fresh_avro_file_and_parks_on_timeout(monkeypatch) -> None:
+def test_first_start_needs_a_fresh_avro_file_even_after_a_retry(monkeypatch, tmp_path) -> None:
     api = FakeApi()
     api.files.append({**BACKFILL, "name": "r6/datastream/round6/note.txt",
                       "timeCreated": "2026-11-10T04:00:01Z"})
-    # The only Avro is older than this first start. No proof batch or seal is possible.
-    with pytest.raises(GcpLaneSetupError, match="no new Avro file"):
-        round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1))
-    assert api.streams == {"r6-src-stream": "PAUSED"}
-    assert not any(call == "create_batch" for call, _ in api.calls)
+    # The only Avro is older than this first start. PAUSED can't make it new on retry.
+    for hour in (1, 2):
+        with pytest.raises(GcpLaneSetupError, match="no new Avro file"):
+            round6_lane(monkeypatch, api, now=lambda h=hour: PROOF_START + timedelta(hours=h),
+                        replication_password="Kept-Pw1", backfill_record=tmp_path / "proof.json")
+        assert api.streams == {"r6-src-stream": "PAUSED"}
+        assert not any(call in ("create_batch", "warehouse") for call, _ in api.calls)
+
+
+def interrupted_merge(monkeypatch, api, tmp_path) -> dict[str, Any]:
+    """Leave a real first attempt's receipt behind, but no successful batch."""
+
+    options = {"replication_password": "Kept-Pw1", "backfill_record": tmp_path / "proof.json"}
+    api.batch_state = "FAILED"
+    with pytest.raises(GcpLaneSetupError, match="ended FAILED"):
+        round6_lane(monkeypatch, api, **options)
+    api.batch_state = "SUCCEEDED"
+    api.calls.clear()
+    return options
 
 
 @pytest.mark.parametrize("inherited", ["PAUSED", "RUNNING"])
-def test_a_previous_backfill_is_reused_without_starting_the_stream(monkeypatch, inherited) -> None:
+def test_a_previous_backfill_is_reused_without_starting_the_stream(monkeypatch, tmp_path,
+                                                                   inherited) -> None:
     api = FakeApi()
+    options = interrupted_merge(monkeypatch, api, tmp_path)
     api.streams["r6-src-stream"] = inherited
-    api.files.append(dict(BACKFILL))
     api.objects["r6/history/alloydb/part-0.parquet"] = 100  # not a Delta commit
-    seal, lines = round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1))
+    seal, lines = round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1),
+                              **options)
     assert api.streams[seal.stream] == "PAUSED"
     assert [move[1] for call, move in api.calls if call == "stream_state"] == (
         ["PAUSED"] if inherited == "RUNNING" else [])
@@ -666,12 +765,14 @@ def test_a_previous_backfill_is_reused_without_starting_the_stream(monkeypatch, 
     assert not any("first Avro file" in line for line in lines)
     [body] = [body for call, body in api.calls if call == "create_batch"]
     args = round6_merge.parse_arguments(body["pysparkBatch"]["args"])
-    assert args.since == round6_merge.EPOCH and args.run_seconds == 0
+    assert args.source == f"gs://{BUCKET}/{BACKFILL['name']}"
+    assert datetime.fromisoformat(args.since) == PROOF_START and args.run_seconds == 0
 
 
 def test_an_interrupted_start_without_a_backfill_still_resumes(monkeypatch) -> None:
     api = FakeApi()
     api.streams["r6-src-stream"] = "PAUSED"
+    api.files.append(dict(BACKFILL))
 
     def files(bucket: str, prefix: str) -> list[dict[str, str]]:
         return [BACKFILL] if api.streams["r6-src-stream"] == "RUNNING" else []
@@ -685,17 +786,16 @@ def test_an_interrupted_start_without_a_backfill_still_resumes(monkeypatch) -> N
     assert datetime.fromisoformat(args.since) == PROOF_START and args.run_seconds == 0
 
 
-def test_the_previous_batch_can_commit_while_the_retry_is_parking_it(monkeypatch) -> None:
+def test_the_previous_batch_can_commit_while_the_retry_is_parking_it(monkeypatch, tmp_path):
     api = FakeApi()
-    api.streams["r6-src-stream"] = "PAUSED"
-    api.files.append(dict(BACKFILL))
+    options = interrupted_merge(monkeypatch, api, tmp_path)
 
     def finished(region: str, *, filter: str) -> list[dict[str, Any]]:
         api.objects[HISTORY_COMMIT] = 256
         return []
 
     monkeypatch.setattr(api, "list_batches", finished)
-    round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1))
+    round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1), **options)
     assert not any(call in ("stream_state", "create_batch") for call, _ in api.calls)
     assert any(call == "warehouse" and text.startswith("SELECT") for call, text in api.calls)
 
@@ -713,6 +813,30 @@ def test_an_inherited_running_stream_is_paused_even_if_setup_fails_before_start(
     assert api.streams["r6-src-stream"] == "PAUSED"
 
 
+@pytest.mark.parametrize("missing", ["Lakebase seal", "public address"])
+def test_a_prerequisite_error_still_parks_the_inherited_stream(monkeypatch, missing):
+    api = FakeApi()
+    api.streams["r6-src-stream"] = "RUNNING"
+    manifest = full_manifest()
+    if missing == "public address":
+        manifest = _lakebase_rounds(manifest)
+        cluster = manifest.gcp.clusters["r6"]
+        manifest.gcp.clusters["r6"] = cluster.model_copy(update={"public_ip": None})
+    with pytest.raises(GcpLaneSetupError, match=missing):
+        round6_lane(monkeypatch, api, manifest=manifest)
+    assert api.calls == [("stream_state", ("r6-src-stream", "PAUSED"))]
+
+
+@pytest.mark.parametrize("unknown", ["", "UNKNOWN", "FAILED"])
+def test_an_unknown_stream_is_never_started_or_sealed(monkeypatch, unknown):
+    api = FakeApi()
+    api.streams["r6-src-stream"] = unknown
+    with pytest.raises(GcpLaneSetupError, match="cannot prove Round 6") as failed:
+        round6_lane(monkeypatch, api)
+    assert "not PAUSED" in failed.value.__notes__[0]
+    assert not any(call in ("stream_state", "create_batch") for call, _ in api.calls)
+
+
 @pytest.fixture
 def start_poll(monkeypatch) -> list[float]:
     ticks = [0.0]
@@ -727,15 +851,14 @@ def start_poll(monkeypatch) -> list[float]:
 
 
 @pytest.mark.parametrize("settled", ["RUNNING", "PAUSED"])
-def test_an_inherited_start_does_not_trigger_a_second_start(monkeypatch, start_poll, settled):
+def test_an_inherited_start_does_not_trigger_a_second_start(monkeypatch, start_poll, settled,
+                                                           tmp_path):
     api = FakeApi()
-    api.profiles.add("r6-src-source")
+    options = interrupted_merge(monkeypatch, api, tmp_path)
     api.streams["r6-src-stream"] = settled
-    api.files.append(dict(BACKFILL))
     api.objects[HISTORY_COMMIT] = 256
     monkeypatch.setattr(gcp_lanes_setup, "ensure_stream", lambda *args, **kwargs: "STARTING")
-    round6_lane(monkeypatch, api, replication_password="Kept-Pw1",
-                now=lambda: PROOF_START + timedelta(hours=1))
+    round6_lane(monkeypatch, api, now=lambda: PROOF_START + timedelta(hours=1), **options)
     assert api.streams["r6-src-stream"] == "PAUSED"
     assert [move[1] for call, move in api.calls if call == "stream_state"] == (
         ["PAUSED"] if settled == "RUNNING" else [])
@@ -830,13 +953,13 @@ def test_pause_failure_blocks_the_seal_without_hiding_a_proof_failure(monkeypatc
 
 
 @pytest.mark.parametrize("copies", [0, 2])
-def test_a_previous_commit_is_not_evidence_of_one_exact_baseline(monkeypatch, copies):
+def test_a_previous_commit_is_not_evidence_of_one_exact_baseline(monkeypatch, copies, tmp_path):
     api = FakeApi()
+    options = interrupted_merge(monkeypatch, api, tmp_path)
     api.streams["r6-src-stream"] = "RUNNING"
-    api.files.append(dict(BACKFILL))
     api.objects[HISTORY_COMMIT] = 256
     with pytest.raises(GcpLaneSetupError, match="exactly one baseline"):
-        round6_lane(monkeypatch, api, baseline_count=copies)
+        round6_lane(monkeypatch, api, baseline_count=copies, **options)
     assert api.streams["r6-src-stream"] == "PAUSED"
     assert not any(call == "create_batch" for call, _ in api.calls)
     statements = [text for call, text in api.calls if call == "warehouse"]
@@ -941,26 +1064,35 @@ def test_a_running_batch_of_the_run_is_a_leak_and_an_ended_one_is_not() -> None:
 
 def test_the_uninstall_cancels_batches_pauses_and_deletes_the_stream_then_its_profiles() -> None:
     manifest = full_manifest(round6=datastream_lane())
-    running = {"name": f"projects/{PROJECT}/locations/{REGION}/batches/adr6-a", "state": "RUNNING",
+    home = f"projects/{PROJECT}/locations/{REGION}"
+    labels = manifest.gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at)
+    labels["anti-demo-round"] = "r6"
+    stream = {"name": f"{home}/streams/anti-demo-r6-stream", "labels": labels}
+    running = {"name": f"{home}/batches/adr6-a", "state": "RUNNING",
+               "labels": {"anti-demo-run-id": manifest.run_id, "anti-demo-round": "r6"},
                "operation": f"projects/{PROJECT}/regions/{REGION}/operations/op-a"}
     api, transport, _ = client([
         ("GET", "/batches?", ok({"batches": [running]})),
         ("GET", "/batches/adr6-a", ok(running)),
         ("POST", "/operations/op-a:cancel", ok({})),
-        ("GET", "/streams/anti-demo-r6-stream", ok({"state": "RUNNING"})),
+        ("GET", "/streams/anti-demo-r6-stream", ok({**stream, "state": "RUNNING"})),
         ("PATCH", "/streams/anti-demo-r6-stream?updateMask=state", ok(operation("pause"))),
         ("GET", "/operations/pause", ok(operation("pause", done=True, response={}))),
-        ("GET", "/streams/anti-demo-r6-stream", ok({"state": "PAUSED"})),
+        ("GET", "/streams/anti-demo-r6-stream", ok({**stream, "state": "PAUSED"})),
+        ("GET", "/streams/anti-demo-r6-stream", ok({**stream, "state": "PAUSED"})),
         ("DELETE", "/streams/anti-demo-r6-stream", ok(operation("del-stream"))),
         ("GET", "/operations/del-stream", ok(operation("del-stream", done=True, response={}))),
-        ("GET", "/connectionProfiles/anti-demo-r6-alloydb", ok({"name": "x"})),
+        ("GET", "/connectionProfiles/anti-demo-r6-alloydb",
+         ok({"name": f"{home}/connectionProfiles/anti-demo-r6-alloydb", "labels": labels})),
         ("DELETE", "/connectionProfiles/anti-demo-r6-alloydb", ok(operation("del-src"))),
         ("GET", "/operations/del-src", ok(operation("del-src", done=True, response={}))),
-        ("GET", "/connectionProfiles/anti-demo-r6-bucket", ok({"name": "y"})),
+        ("GET", "/connectionProfiles/anti-demo-r6-bucket",
+         ok({"name": f"{home}/connectionProfiles/anti-demo-r6-bucket", "labels": labels})),
         ("DELETE", "/connectionProfiles/anti-demo-r6-bucket", ok(operation("del-dst"))),
         ("GET", "/operations/del-dst", ok(operation("del-dst", done=True, response={}))),
         # The cancelled batch is seen to end, and then its record is deleted: an ended batch is
         # still a record carrying the run's labels, which ALL GONE counts.
+        ("GET", "/batches/adr6-a", ok({**running, "state": "CANCELLED"})),
         ("GET", "/batches/adr6-a", ok({**running, "state": "CANCELLED"})),
         ("DELETE", "/batches/adr6-a", ok({})),
     ])

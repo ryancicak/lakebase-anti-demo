@@ -128,6 +128,39 @@ def test_a_park_that_cannot_end_a_batch_says_it_is_still_billing() -> None:
         job.park()
 
 
+@pytest.mark.parametrize("ambiguous", [
+    {"name": "x/adr6-uncertain"}, {"name": "x/adr6-uncertain", "state": None},
+    {"name": "x/adr6-uncertain", "state": "STATE_UNSPECIFIED"},
+    {"name": "x/adr6-uncertain", "state": "NEW_STATE"}, {"state": "RUNNING"},
+])
+def test_park_refuses_an_ambiguous_batch_but_cancels_a_known_sibling(ambiguous) -> None:
+    running = {"name": "x/adr6-known", "state": "RUNNING", "operation": "operations/known"}
+    api, transport, _ = client([
+        ("GET", "/batches?", ok({"batches": [ambiguous, running]})),
+        ("GET", "/batches/adr6-known", ok(running)),
+        ("POST", "/operations/known:cancel", ok({})),
+    ])
+    job = SparkBatchJob(api, REGION, run_id=RUN, round_key="r6")
+    with pytest.raises(SparkLaneError, match="Cannot confirm r6 is parked") as failed:
+        job.park()
+    assert (ambiguous.get("state") or "STATE_UNSPECIFIED") in str(failed.value)
+    assert not transport.script
+
+
+def test_a_cancel_is_not_proof_when_the_next_listing_omits_state() -> None:
+    running = {"name": "x/adr4-known", "state": "RUNNING", "operation": "operations/known"}
+    api, transport, _ = client([
+        ("GET", "/batches?", ok({"batches": [running]})),
+        ("GET", "/batches/adr4-known", ok(running)),
+        ("POST", "/operations/known:cancel", ok({})),
+        ("GET", "/batches?", ok({"batches": [{"name": "x/adr4-known"}]})),
+    ])
+    job = SparkBatchJob(api, REGION, run_id=RUN, round_key="r4", sleep=lambda _s: None)
+    with pytest.raises(SparkLaneError, match="adr4-known.*STATE_UNSPECIFIED"):
+        job.park()
+    assert not transport.script
+
+
 def test_a_submit_is_never_sent_twice_on_a_silent_server_error() -> None:
     from server.gcp_api import Response
 

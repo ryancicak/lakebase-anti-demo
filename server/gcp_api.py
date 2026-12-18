@@ -280,6 +280,7 @@ class GcpClient:
         now: Callable[[], float] = time.time,
         throttle_waits: Iterable[float] = (),
         report: Callable[[str], None] | None = None,
+        before_write: Callable[[], None] | None = None,
     ) -> None:
         if not project.strip():
             raise ValueError("project is empty")
@@ -291,6 +292,7 @@ class GcpClient:
         self._now = now
         self._throttle_waits = tuple(float(pause) for pause in throttle_waits)
         self._report = report
+        self._before_write = before_write
         #: The token in use: the token, when it was minted, and how long it may be reused.
         self._token: tuple[str, float, float] | None = None
 
@@ -386,6 +388,10 @@ class GcpClient:
             # A slow token mint must not consume a guest-read slot or move its deadline.
             # Admission can abort before any transport call; that is not a failed send.
             wire_timeout = timeout if before_send is None else min(timeout, before_send())
+            # A runner refresh can lose its maintenance lease during a throttle or token
+            # refresh. Check each attempt, not just the caller's first submission.
+            if method != "GET" and self._before_write is not None:
+                self._before_write()
             try:
                 last = self._transport(method, url, headers, data, wire_timeout)
             except _UNANSWERED as error:
@@ -421,22 +427,67 @@ class GcpClient:
         return response.body
 
     def _list(self, url: str, key: str, what: str, *, pages: int = 50) -> list[dict[str, Any]]:
-        """Every page of a list call, following ``nextPageToken``."""
+        """Return a complete listing or raise. A partial prefix cannot prove absence."""
 
+        def incomplete(reason: str) -> GcpError:
+            return GcpError(f"{what} could not be listed: {reason}", code="INCOMPLETE_LIST")
+
+        # Google omits empty repeated fields (even {} is a complete empty list).
+        # Compute and Storage can return list metadata without an `items` field.
+        metadata = {"nextPageToken", "unreachable"}
+        if key == "items":
+            metadata.update(("kind", "id", "selfLink", "warning", "prefixes", "etag"))
+        next_url = url
+        seen: set[str] = set()
         items: list[dict[str, Any]] = []
-        token: str | None = None
         for _ in range(pages):
-            separator = "&" if "?" in url else "?"
-            page = self.request("GET", url + (f"{separator}pageToken={token}" if token else ""))
-            if page.status != 200 or not isinstance(page.body, dict):
-                code, message = _error_of(page.body)
+            page = self.request("GET", next_url)
+            body = page.body
+            if (page.status != 200 or not isinstance(body, dict)
+                    or {"error", "errors", "code", "status"}.intersection(body)):
+                code, message = _error_of(body)
+                if page.status == 200 and not code:
+                    raise incomplete("invalid response")
                 raise GcpError(f"{what} could not be listed: {code or page.status}: {message}",
                                status=page.status, code=code)
-            items.extend(item for item in page.body.get(key) or [] if isinstance(item, dict))
-            token = page.body.get("nextPageToken") or None
+            if body.get("unreachable", []) != []:
+                raise incomplete("unreachable locations")
+            if "warning" in body and (not isinstance(body["warning"], dict)
+                                      or body["warning"].get("code") != "NO_RESULTS_ON_PAGE"):
+                raise incomplete("unexpected list warning")
+            if key not in body and body.keys() - metadata:
+                raise incomplete(f"unexpected response for {key}")
+            rows = body.get(key, [])
+            if not isinstance(rows, list):
+                raise incomplete(f"invalid {key} collection")
+            for row in rows:
+                if not isinstance(row, dict) or not row or "error" in row:
+                    raise incomplete(f"invalid {key} entry")
+                # Service Networking returns a peering, not a named resource.
+                if key == "connections":
+                    if not any(isinstance(row.get(k), str) and row[k].strip()
+                               for k in ("peering", "network", "service")):
+                        raise incomplete("invalid service connection")
+                    continue
+                # Spark's park must still see and cancel known siblings of a nameless
+                # batch. Both park and the inventory explicitly reject that batch.
+                if key == "batches" and "name" not in row and "state" in row:
+                    continue
+                if not isinstance(row.get("name"), str) or not row["name"].strip():
+                    raise incomplete(f"unnamed {key} entry")
+            items.extend(rows)
+            token = body.get("nextPageToken", "")
+            if not isinstance(token, str) or (token and not token.strip()):
+                raise incomplete("invalid nextPageToken")
             if not token:
-                break
-        return items
+                return items
+            if token in seen:
+                raise incomplete("repeated nextPageToken")
+            seen.add(token)
+            # Always append to the original URL. Tokens are opaque, not query fragments.
+            separator = "&" if "?" in url else "?"
+            next_url = f"{url}{separator}pageToken={urllib.parse.quote(token, safe='')}"
+        raise incomplete(f"page limit ({pages}) reached before the end of the list")
 
     def _write(self, method: str, url: str, body: Any, what: str, *,
                idempotent: bool = True) -> dict[str, Any]:

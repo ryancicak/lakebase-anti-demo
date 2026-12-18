@@ -364,6 +364,31 @@ def test_the_streams_control_pauses_a_reading_stream_and_leaves_a_paused_one_alo
         StreamControl(gone, REGION, "r6-stream").pause()
 
 
+@pytest.mark.parametrize("payload", [{}, {"state": "UNKNOWN"}, {"state": "FAILED"}])
+def test_pausing_never_certifies_an_ambiguous_or_failed_stream(payload) -> None:
+    api, _, _ = client([("GET", "/streams/r6-stream", ok(payload))])
+    with pytest.raises(DatastreamLaneError, match="not confirmed paused"):
+        StreamControl(api, REGION, "r6-stream").pause()
+
+
+def test_park_waits_for_a_start_before_pausing_and_bounds_the_wait() -> None:
+    ticks = [0.0]
+    starting = ("GET", "/streams/r6-stream", ok({"state": "STARTING"}))
+    api, transport, _ = client([
+        starting, starting,
+        ("GET", "/streams/r6-stream", ok({"state": "RUNNING"})),
+        ("PATCH", "/streams/r6-stream?updateMask=state", ok(operation("pause", done=True))),
+        ("GET", "/streams/r6-stream", ok({"state": "PAUSED"})),
+        starting, starting, starting,
+    ])
+    control = StreamControl(api, REGION, "r6-stream", clock=lambda: ticks[0],
+                            sleep=lambda _s: ticks.__setitem__(0, ticks[0] + 600))
+    assert control.pause() == "PAUSED"
+    with pytest.raises(DatastreamLaneError, match="still STARTING"):
+        control.pause()
+    assert not transport.script
+
+
 def test_the_streams_first_file_is_an_avro_under_its_own_prefix_since_the_start() -> None:
     since = datetime(2026, 11, 10, 3, 0, tzinfo=UTC)
     older = {"name": "r6/datastream/round6/a.avro", "timeCreated": "2026-11-10T02:59:00Z"}

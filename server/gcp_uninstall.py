@@ -6,8 +6,9 @@ its dependencies allow, then proof that none of it is left (ALL GONE).
 never by a pattern a stranger's could match:
 
 1. **The App**, if this installation provably made it: it is the one thing that could start a bout
-   and restore a new copy while the rest is being removed. Confirm its absence before removing
-   anything else and again at ALL GONE. A failed or ambiguous lookup stops the removal.
+   and restore a new copy while the rest is being removed. Confirm its absence, then remove its
+   verified source files individually, even on a retry that finds no App. Check both again at
+   ALL GONE. A failed or ambiguous lookup stops the removal.
 2. **The per-bout leftovers:** Rounds 2 and 3's copies (``adsc-<run>-alloydb`` and
    ``adrc-<run>-alloydb``, the shared deterministic ids the adapters restore into) and a restore
    proof the installer never got to delete (``<cluster>-proof``), deleted and waited for first,
@@ -25,7 +26,8 @@ never by a pattern a stranger's could match:
 4. **`terraform destroy`** from the generation (state and variables in `.anti-demo-gcp/`), asked
    again on the refusals a second run gets past. It goes before the rest of the Databricks side so
    the IAM bindings on the two Databricks-generated service accounts are removed while those
-   accounts still exist: they go with the two Unity Catalog credentials, in step 6.
+   accounts still exist: they go with the two Unity Catalog credentials, in step 6. Check every
+   managed target in state and backup before step 1 and again before every destroy attempt.
 5. **The backups:** AlloyDB keeps a cluster's backups after the cluster is deleted, the automated
    ones `infra/gcp/alloydb.tf` labels with the run and its own continuous ones, which carry no
    label. Each one of the run's goes now, newest first, once no cluster stands to take another.
@@ -34,7 +36,7 @@ never by a pattern a stranger's could match:
 7. **ALL GONE:** nothing in the project carries the run ID or one of the installation's sealed
    names, no backup of one of its clusters is left (AlloyDB's own list, read again by the rule of
    step 5: a continuous backup carries no label for the search to find), no IAM binding names its
-   service accounts, and no Databricks object named for it survives.
+   service accounts, neither custom role is active and no Databricks object named for it survives.
    Cloud Asset's index lags a delete by minutes, so whatever only the index still lists is read
    directly before it counts, and the whole count is taken again for up to five minutes. Only then
    is the generation archived, never deleted: its record outlives it.
@@ -62,8 +64,8 @@ record and the state name, the two credentials, then ALL GONE over what the reco
 name (`unsealed_scope`). Older records without a Databricks profile fall back to the installer's
 settings (`unsealed_settings`). Nothing of Round 6 is made before a manifest, so
 `--force-round6` has no seal to override there, and is refused before anything is read. A
-generation with neither a manifest nor a provision record never got as far as naming its run: there
-is nothing to remove, and nothing is archived.
+generation with neither a manifest nor a provision record is never archived. If later-stage files
+are present, the missing identity records must be recovered before cleanup.
 """
 
 from __future__ import annotations
@@ -72,11 +74,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -86,6 +90,8 @@ from . import gcp_lifecycle, lifecycle
 from .gcp_api import (
     ALLOYDB,
     BATCH_ENDED_STATES,
+    DATAPROC,
+    IAM,
     OPERATION_QUEUE_RETRY_SECONDS,
     THROTTLE_WAIT_SECONDS,
     GcpClient,
@@ -100,6 +106,7 @@ from .gcp_inventory import (
     NamedResource,
     Standing,
     all_gone,
+    copy_instance_name,
     copy_names,
     inventory,
     named_from_state,
@@ -112,9 +119,11 @@ from .gcp_lifecycle import (
     GcpSetupError,
     Generation,
     ProvisionRecord,
+    _absent,
+    _get_or_none,
 )
-from .gcp_manifest import MANAGED_BY
-from .manifest import PROJECT_ROOT, DemoManifest, load_manifest
+from .gcp_manifest import MANAGED_BY, label_value
+from .manifest import _INSTALLATION_ID_PATTERN, PROJECT_ROOT, DemoManifest, load_manifest
 
 
 @dataclass
@@ -159,8 +168,11 @@ DESTROY_RETRYABLE = re.compile(
 )
 #: The bucket prefixes `infra/gcp/storage.tf` documents, each with an external location on it; the
 #: names an install that stopped before sealing Unity Catalog may have made.
-BUCKET_PREFIXES = ("r4_source", "r6_history", "change_feed", "datastream", "runner_archive",
-                   "spark_jobs", "spark_jars", "uc_managed")
+_BUCKET_PATHS = {"r4_source": "r4/source", "r6_history": "r6/history",
+                 "change_feed": "r6/change-feed", "datastream": "r6/datastream",
+                 "runner_archive": "r5/runner", "spark_jobs": "spark/jobs",
+                 "spark_jars": "spark/jars", "uc_managed": "uc/managed"}
+BUCKET_PREFIXES = tuple(_BUCKET_PATHS)
 
 
 def secret_scope_name(app_name: str, run_id: str) -> str:
@@ -245,6 +257,7 @@ def standing_after_destroy(
     scope: InventoryScope,
     *,
     backups: Callable[[], Iterable[Mapping[str, Any]]] | None = None,
+    extra: Callable[[], Iterable[Standing]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> list[Standing]:
@@ -260,6 +273,9 @@ def standing_after_destroy(
     deadline = clock() + ALL_GONE_SETTLE_SECONDS
     while True:
         standing = still_standing(api, inventory(api, scope))
+        if extra is not None:
+            listed = {(item.type, item.name) for item in standing}
+            standing.extend(item for item in extra() if (item.type, item.name) not in listed)
         if backups is not None:
             standing = _with_backups(standing, backups(), scope.run_id)
         if not standing or clock() >= deadline:
@@ -296,21 +312,97 @@ def restore_proofs(manifest: DemoManifest) -> frozenset[str]:
     return frozenset(f"{seal.cluster}{RESTORE_PROOF_SUFFIX}" for seal in gcp.clusters.values())
 
 
+def _live_path(api: GcpClient, value: Any) -> Any:
+    """Google may substitute a project number in an API response. Verify it before use."""
+
+    if isinstance(value, str) and (match := re.match(r"projects/([0-9]+)/", value)):
+        if match[1] != api.project_number():
+            raise GcpSetupError("Cannot verify ownership of a resource in a different project")
+        return f"{api.project_path}/{value[match.end():]}"
+    return value
+
+
+def _owned_live(
+    api: GcpClient, resource: Any, path: str, expected: Mapping[str, str],
+) -> None:
+    """A successful read by name alone is not authority to destroy what answered."""
+
+    labels = resource.get("labels") if isinstance(resource, Mapping) else None
+    if (not isinstance(labels, Mapping) or _live_path(api, resource.get("name")) != path
+            or "error" in resource
+            or any(labels.get(key) != value for key, value in expected.items())):
+        raise GcpSetupError(f"Cannot verify ownership of {_short(path)}; not deleting")
+
+
+def _copy_has_primary(
+    api: GcpClient, manifest: DemoManifest, copy: str, live: Mapping[str, Any],
+) -> bool:
+    """A force delete cascades to *all* children. Only the adapter's primary is allowed."""
+
+    from .gcp_recovery import AlloyDbRecoveryAdapter
+    from .safe_change import SafeChangeProvider, deterministic_artifact_id
+    from .safe_change_live import _SAFE_CHANGE_MANAGER, _TAG_PROVIDER, _TAG_SOURCE
+
+    gcp = manifest.gcp
+    assert gcp is not None
+    provider = SafeChangeProvider.ALLOYDB_POSTGRES
+    key = "r2" if copy == deterministic_artifact_id(manifest.run_id, provider) else "r3"
+    if key not in gcp.clusters:
+        raise GcpSetupError(f"Cannot verify ownership of {copy} without its source seal")
+    expected = {RUN_LABEL: manifest.run_id, "owner": label_value(manifest.owner),
+                MANAGED_BY_LABEL: _SAFE_CHANGE_MANAGER, _TAG_PROVIDER: provider.value,
+                _TAG_SOURCE: label_value(gcp.clusters[key].cluster)}
+    if key == "r3":
+        expected.update(AlloyDbRecoveryAdapter.extra_labels)
+    path = api.cluster_path(gcp.region, copy)
+
+    def verify(resource: Any, name: str) -> None:
+        _owned_live(api, resource, name, expected)
+        labels = resource["labels"]
+        if (labels.get("anti-demo-round", key) != key or "anti-demo-purpose" in labels
+                or (key == "r2" and "anti-demo-contract" in labels)):
+            raise GcpSetupError(f"Conflicting ownership labels on {copy}; not deleting")
+
+    verify(live, path)
+    response = api.request("GET", f"{ALLOYDB}/{path}/instances")
+    body = response.body
+    if (response.status != 200 or not isinstance(body, dict) or body.get("nextPageToken")
+            or body.get("unreachable") or "error" in body
+            or not isinstance(body.get("instances", []), list)
+            or len(body.get("instances", [])) > 1):
+        raise GcpSetupError(f"Cannot verify all instances of {copy}; not deleting")
+    if not body.get("instances"):
+        return False
+    verify(body["instances"][0], f"{path}/instances/{copy_instance_name(copy)}")
+    return True
+
+
 def _delete_cluster(
-    api: GcpClient, region: str, cluster: str, *, bound_seconds: float,
-    sleep: Callable[[float], None], clock: Callable[[], float],
+    api: GcpClient, manifest: DemoManifest, cluster: str, *, bound_seconds: float,
+    sleep: Callable[[float], None], clock: Callable[[], float], echo: Callable[[str], None],
 ) -> dict[str, Any] | None:
-    """`delete_cluster` with its instances, sent again while AlloyDB refuses to queue it.
+    """Recheck the live identity after every queue refusal, not only the first time."""
 
-    A copy whose restore or primary is still being made has an operation running, and AlloyDB
-    refuses a second with ``ABORTED: unable to queue the operation`` while one runs, as it does on
-    an instance (FINDINGS 26): nothing ran, so the delete is sent again within `bound_seconds`.
-    """
-
+    gcp = manifest.gcp
+    assert gcp is not None
     started = clock()
+    uid = None
     while True:
+        live = api.get_cluster(gcp.region, cluster)
+        if live is None:
+            return None
+        if (not isinstance(live, Mapping) or "error" in live
+                or (uid and live.get("uid") != uid)):
+            raise GcpSetupError(f"Cannot verify ownership of {cluster}; not deleting")
+        uid = live.get("uid")
+        if cluster in restore_proofs(manifest):
+            gcp_lifecycle.verify_restore_proof(manifest, cluster, live)
+            force = False  # The installer's proof never creates any instances.
+        else:
+            force = _copy_has_primary(api, manifest, cluster, live)
+        echo(f"DELETE AlloyDB copy {cluster}")
         try:
-            return api.delete_cluster(region, cluster, force=True)
+            return api.delete_cluster(gcp.region, cluster, force=force)
         except GcpError as error:
             if not _queued(error) or clock() - started >= bound_seconds:
                 raise
@@ -333,20 +425,68 @@ def delete_copies(
     gcp = manifest.gcp
     if gcp is None:
         return []
+    if getattr(api, "project", None) != gcp.project_id:
+        raise GcpSetupError("Cannot verify AlloyDB ownership: the client project differs")
     deleted: list[str] = []
     for copy in sorted({*copy_names(manifest), *restore_proofs(manifest)}):
-        if api.get_cluster(gcp.region, copy) is None:
-            continue
-        echo(f"DELETE AlloyDB copy {copy}")
-        operation = _delete_cluster(api, gcp.region, copy, bound_seconds=bound_seconds,
-                                    sleep=sleep, clock=clock)
+        operation = _delete_cluster(api, manifest, copy, bound_seconds=bound_seconds,
+                                    sleep=sleep, clock=clock, echo=echo)
         if operation is None:
             continue
-        state, detail = api.wait_operation(ALLOYDB, operation, bound_seconds=bound_seconds)
-        if state != "Succeeded":
-            raise GcpSetupError(f"the copy {copy} was not deleted: {state}: {detail}")
+        state, _ = api.wait_operation(ALLOYDB, operation, bound_seconds=bound_seconds)
+        if api.get_cluster(gcp.region, copy) is not None:
+            raise GcpSetupError(f"the copy {copy} still exists after its delete ({state})")
         deleted.append(copy)
     return deleted
+
+
+def _batch_state(
+    api: GcpClient, region: str, run_id: str, batch: str, live: Mapping[str, Any],
+) -> str:
+    """The filter selects candidates. It cannot authorize a short ID in another project."""
+
+    path = f"{api.location_path(region)}/batches/{batch}"
+    match = re.fullmatch(r"ad(r4|r6)-[a-z0-9-]{0,57}[a-z0-9]", batch)
+    if not match or not run_id:
+        raise GcpSetupError("Cannot verify Spark batch identity")
+    _owned_live(api, live, path, {RUN_LABEL: run_id, "anti-demo-round": match[1]})
+    if MANAGED_BY_LABEL in live["labels"] or not isinstance(live.get("state"), str):
+        raise GcpSetupError(f"Cannot verify Spark batch {batch}")
+    return live["state"]
+
+
+def _direct_residue(
+    api: GcpClient, guard: _StateGuard, *, batches: bool,
+) -> Iterable[Standing]:
+    """Custom roles are not indexed. Ended proof batches can predate both lane seals."""
+
+    if api.project != guard.project:
+        raise GcpSetupError("The inventory client is for a different project")
+    for path in guard.roles:
+        response = api.request("GET", f"{IAM}/{path}")
+        if response.status == 404:
+            continue
+        role = response.body
+        if (response.status != 200 or not isinstance(role, dict) or "error" in role
+                or guard.canonical_path(role.get("name")) != path
+                or not isinstance(role.get("deleted", False), bool)):
+            raise GcpSetupError(f"Could not verify custom role {_short(path)}")
+        # A soft-deleted role is retained for recovery for several days; it grants nothing.
+        if not role.get("deleted"):
+            yield Standing(_short(path), "custom_role", "resource name")
+    if batches:
+        for item in api.list_batches(guard.region, filter=f"labels.{RUN_LABEL} = {guard.run_id}"):
+            batch = _short(str(item.get("name") or ""))
+            _batch_state(api, guard.region, guard.run_id, batch, item)
+            yield Standing(batch, "dataproc.googleapis.com/Batch", "run label")
+
+
+class _RunBatches(dict[str, str]):
+    """Carry the authority of cancel_batches through to delete_batches, not just short IDs."""
+
+    def __init__(self, run_id: str, project: str, region: str) -> None:
+        super().__init__()
+        self.run_id, self.project, self.region = run_id, project, region
 
 
 def cancel_batches(
@@ -362,30 +502,45 @@ def cancel_batches(
     FAILED, and its lane sealed only on a later one).
     """
 
-    batches: dict[str, str] = {}
+    batches = _RunBatches(run_id, api.project, region)
     for item in api.list_batches(region, filter=f"labels.{RUN_LABEL} = {run_id}"):
         batch = _short(str(item.get("name") or ""))
-        if not batch:
+        batches[batch] = _batch_state(api, region, run_id, batch, item)
+    for batch, state in batches.items():
+        if state not in ("PENDING", "RUNNING"):
             continue
-        batches[batch] = str(item.get("state") or "")
-        if batches[batch] in ("PENDING", "RUNNING"):
-            echo(f"CANCEL Spark batch {batch}")
-            api.cancel_batch(region, batch)
+        live = api.get_batch(region, batch)
+        if live is None or _batch_state(api, region, run_id, batch, live) not in (
+                "PENDING", "RUNNING"):
+            continue
+        # Cancel exactly the operation we verified. cancel_batch() would issue another GET
+        # and use an unchecked operation path from that different response.
+        operation = _live_path(api, str(live.get("operation") or ""))
+        if not re.fullmatch(rf"{api.project_path}/(?:locations|regions)/{region}/operations/"
+                            r"[a-zA-Z0-9_-]+", operation):
+            raise GcpSetupError(f"Cannot verify the operation of Spark batch {batch}")
+        echo(f"CANCEL Spark batch {batch}")
+        response = api.request("POST", f"{DATAPROC}/{operation}:cancel", {}, idempotent=False)
+        if response.status not in (200, 404):
+            raise GcpSetupError(f"Spark batch {batch} was not cancelled ({response.status})")
     return batches
 
 
-def _batch_ended(api: GcpClient, region: str, batch: str) -> bool:
+def _batch_ended(api: GcpClient, region: str, run_id: str, batch: str) -> bool:
     current = api.get_batch(region, batch)
-    return current is None or current.get("state") in BATCH_ENDED_STATES
+    return (current is None
+            or _batch_state(api, region, run_id, batch, current) in BATCH_ENDED_STATES)
 
 
 def delete_batches(
     api: GcpClient, region: str, batches: Mapping[str, str], *,
+    run_id: str = "",
     echo: Callable[[str], None] = lambda line: print(line, flush=True),
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> list[str]:
     """Delete every batch's record (`batches`, as `cancel_batches` listed them) once it has ended.
+    A caller supplying a plain mapping must pass the installation's `run_id` explicitly.
 
     Dataproc deletes only a batch that has ended, so each one still going is read until it has,
     within a park's bound (`gcp_spark.PARK_BOUND_SECONDS`); one still going then is still billing,
@@ -397,10 +552,18 @@ def delete_batches(
 
     from .gcp_spark import PARK_BOUND_SECONDS, PARK_POLL_SECONDS
 
+    if isinstance(batches, _RunBatches):
+        if ((api.project, region) != (batches.project, batches.region)
+                or (run_id and run_id != batches.run_id)):
+            raise GcpSetupError("Spark batch selection differs from the cleanup targets")
+        run_id = batches.run_id
+    if batches and (not run_id or any(not re.fullmatch(r"adr[46]-[a-z0-9-]+", batch)
+                                      for batch in batches)):
+        raise GcpSetupError("Cannot verify Spark batch selection")
     going = {batch for batch, state in batches.items() if state not in BATCH_ENDED_STATES}
     deadline = clock() + PARK_BOUND_SECONDS
     while True:
-        going = {batch for batch in sorted(going) if not _batch_ended(api, region, batch)}
+        going = {batch for batch in sorted(going) if not _batch_ended(api, region, run_id, batch)}
         if not going:
             break
         if clock() >= deadline:
@@ -410,6 +573,11 @@ def delete_batches(
         sleep(PARK_POLL_SECONDS)
     removed: list[str] = []
     for batch in batches:
+        live = api.get_batch(region, batch)
+        if live is None:
+            continue
+        if _batch_state(api, region, run_id, batch, live) not in BATCH_ENDED_STATES:
+            raise GcpSetupError(f"Spark batch {batch} is no longer ended")
         echo(f"DELETE Spark batch {batch}")
         if api.delete_batch(region, batch):
             removed.append(f"Spark batch {batch}")
@@ -418,9 +586,10 @@ def delete_batches(
 
 def remove_stream(
     api: GcpClient, gcp: Any, *, echo: Callable[[str], None], bound_seconds: float,
+    run_id: str = "", owner: str = "",
 ) -> list[str]:
     """Round 6's stream (paused first, so its delete is clean) and then its two connection
-    profiles, each deleted and waited for; what is gone is skipped."""
+    profiles. Require the parent manifest's run ID and owner; the GCP section lacks both."""
 
     from .gcp_api import DATASTREAM
     from .gcp_datastream import STREAM_ACTIVE_STATES, STREAM_PAUSED, set_stream_state
@@ -428,13 +597,20 @@ def remove_stream(
     names = round6_names(gcp)
     if names is None:
         return []
+    if not run_id or not owner or api.project != gcp.project_id:
+        raise GcpSetupError("Cannot verify Datastream cleanup targets")
     stream, *profiles = names
+    expected = {RUN_LABEL: run_id, "anti-demo-round": "r6", MANAGED_BY_LABEL: MANAGED_BY,
+                "owner": label_value(owner)}
     removed: list[str] = []
     current = api.get_stream(gcp.region, stream)
     if current is not None:
+        path = api.stream_path(gcp.region, stream)
+        _owned_live(api, current, path, expected)
         if current.get("state") in STREAM_ACTIVE_STATES:
             echo(f"PAUSE Datastream stream {stream}")
             set_stream_state(api, gcp.region, stream, STREAM_PAUSED, bound_seconds=bound_seconds)
+            _owned_live(api, api.get_stream(gcp.region, stream), path, expected)
         echo(f"DELETE Datastream stream {stream}")
         operation = api.delete_stream(gcp.region, stream)
         if operation is not None:
@@ -443,8 +619,10 @@ def remove_stream(
                 raise GcpSetupError(f"the stream {stream} was not deleted: {state}: {detail}")
         removed.append(f"Datastream stream {stream}")
     for profile in profiles:
-        if api.get_connection_profile(gcp.region, profile) is None:
+        current = api.get_connection_profile(gcp.region, profile)
+        if current is None:
             continue
+        _owned_live(api, current, api.connection_profile_path(gcp.region, profile), expected)
         echo(f"DELETE Datastream connection profile {profile}")
         operation = api.delete_connection_profile(gcp.region, profile)
         if operation is not None:
@@ -476,10 +654,13 @@ def remove_lanes(
     gcp = manifest.gcp
     if gcp is None:
         return []
+    if getattr(api, "project", None) != gcp.project_id:
+        raise GcpSetupError("The lane client is for a different project")
     batches = cancel_batches(api, gcp.region, manifest.run_id, echo=echo)
-    removed = remove_stream(api, gcp, echo=echo, bound_seconds=bound_seconds)
-    return [*removed, *delete_batches(api, gcp.region, batches, echo=echo, sleep=sleep,
-                                      clock=clock)]
+    removed = remove_stream(api, gcp, run_id=manifest.run_id, owner=manifest.owner,
+                            echo=echo, bound_seconds=bound_seconds)
+    return [*removed, *delete_batches(api, gcp.region, batches, run_id=manifest.run_id,
+                                      echo=echo, sleep=sleep, clock=clock)]
 
 
 def _clusters_from_first_seal(manifest: DemoManifest) -> dict[str, str] | None:
@@ -501,6 +682,19 @@ def _clusters_from_first_seal(manifest: DemoManifest) -> dict[str, str] | None:
     return inferred
 
 
+def _manifest_rounds(manifest: DemoManifest, variables: Mapping[str, Any]) -> dict[str, str]:
+    gcp = manifest.gcp
+    assert gcp is not None
+    rounds = _infra_clusters(manifest.run_id, manifest.installation_id, gcp.project_id, gcp.region,
+                             variables)
+    inferred = _clusters_from_first_seal(manifest)
+    if inferred is not None:
+        if "name_prefix" in variables and inferred != rounds:
+            raise GcpSetupError("Terraform's name_prefix differs from the first seal")
+        rounds = inferred
+    return rounds
+
+
 def run_clusters(
     manifest: DemoManifest, *, variables: Mapping[str, Any] | None = None,
 ) -> frozenset[str]:
@@ -515,14 +709,7 @@ def run_clusters(
     gcp = manifest.gcp
     if gcp is None:
         return frozenset()
-    variables = variables or {}
-    rounds = _infra_clusters(manifest.run_id, manifest.installation_id, gcp.project_id, gcp.region,
-                             variables)
-    inferred = _clusters_from_first_seal(manifest)
-    if inferred is not None:
-        if "name_prefix" in variables and inferred != rounds:
-            raise GcpSetupError("Terraform's name_prefix differs from the first seal")
-        rounds = inferred
+    rounds = _manifest_rounds(manifest, variables or {})
     sealed = {seal.cluster for seal in gcp.clusters.values()}
     round5 = getattr(manifest, "round5_gcp", None)
     if round5 is not None:
@@ -556,29 +743,68 @@ def run_backups(
     gcp = manifest.gcp
     if gcp is None:
         return []
+    if getattr(api, "project", None) != gcp.project_id:
+        raise GcpSetupError("The backup client is for a different project")
     return backups_of(api, gcp.region, manifest.run_id,
-                      run_clusters(manifest) if clusters is None else clusters)
+                      run_clusters(manifest) if clusters is None else clusters,
+                      owner=manifest.owner)
+
+
+def _backup_name(api: GcpClient, region: str, backup: Mapping[str, Any]) -> str:
+    name = _live_path(api, backup.get("name"))
+    source = _live_path(api, backup.get("clusterName"))
+    labels = backup.get("labels", {})
+    if (not isinstance(name, str) or not re.fullmatch("[a-z][a-z0-9-]{0,62}", _short(name))
+            or name != api.backup_path(region, _short(name))
+            or (source is not None and (not isinstance(source, str)
+                                        or not re.fullmatch("[a-z][a-z0-9-]{0,62}", _short(source))
+                                        or source != api.cluster_path(region, _short(source))))):
+        raise GcpSetupError("AlloyDB returned a backup without an exact project/region name")
+    if (not isinstance(labels, dict) or "error" in backup
+            or labels.get(MANAGED_BY_LABEL, MANAGED_BY) not in (MANAGED_BY, "release-bar")):
+        raise GcpSetupError("Cannot verify ownership of AlloyDB backup")
+    return _short(name)
+
+
+class _RunBackups(list[dict[str, Any]]):
+    """The selection made by backups_of, including the authority for unlabeled backups."""
+
+    def __init__(self, run_id: str, sources: set[str]) -> None:
+        super().__init__()
+        self.run_id = run_id
+        self.sources = frozenset(sources)
+
+    def owns(self, api: GcpClient, item: Mapping[str, Any]) -> bool:
+        labels = item.get("labels", {})
+        if RUN_LABEL in labels:
+            return labels[RUN_LABEL] == self.run_id
+        return _live_path(api, item.get("clusterName")) in self.sources
 
 
 def backups_of(
-    api: GcpClient, region: str, run_id: str, clusters: Iterable[str]
+    api: GcpClient, region: str, run_id: str, clusters: Iterable[str], *, owner: str = "",
 ) -> list[dict[str, Any]]:
     """The run's AlloyDB backups in `region`, newest first: each one that carries the run's label
     or was taken of one of `clusters`, by name (`run_backups` says why both)."""
 
     # A different run's explicit label beats a reused name. Never strip another project or
     # region off a cluster name to establish ownership, or off a backup name to issue a delete.
-    names = {api.cluster_path(region, cluster) for cluster in clusters}
-    mine = []
+    mine = _RunBackups(run_id, {api.cluster_path(region, cluster) for cluster in clusters})
     for backup in api.list_backups(region):
-        label = _labels(backup).get(RUN_LABEL)
-        if label != run_id and (label is not None or backup.get("clusterName") not in names):
+        labels = backup.get("labels", {})
+        if (not isinstance(labels, dict) or not backup.get("name") or "error" in backup
+                or (RUN_LABEL in labels and (not isinstance(labels[RUN_LABEL], str)
+                                             or not labels[RUN_LABEL]))
+                or (RUN_LABEL not in labels and not isinstance(backup.get("clusterName"), str))):
+            raise GcpSetupError("AlloyDB returned a backup with an unverified identity")
+        if not mine.owns(api, backup):
             continue
-        name = str(backup.get("name") or "")
-        if not _short(name) or name != api.backup_path(region, _short(name)):
-            raise GcpSetupError("AlloyDB returned a backup without an exact project/region name")
+        _backup_name(api, region, backup)
+        if owner and labels.get("owner", label_value(owner)) != label_value(owner):
+            raise GcpSetupError("AlloyDB backup carries a different owner")
         mine.append(backup)
-    return sorted(mine, key=_created, reverse=True)
+    mine.sort(key=_created, reverse=True)
+    return mine
 
 
 def _backup_gone(
@@ -640,20 +866,35 @@ def delete_listed_backups(
     bound_seconds: float = BACKUP_DELETE_BOUND_SECONDS,
     echo: Callable[[str], None] = lambda line: print(line, flush=True),
 ) -> list[str]:
-    """`delete_backups` for backups already listed (`backups_of`), newest first, in `region`:
-    each cluster's chain newest first, the chains side by side. Returns the names of those gone."""
+    """Consume the original `backups_of` selection, never a raw list without its run and sources.
+    Each cluster's chain goes newest first, the chains side by side. Return the names gone."""
 
-    chains: dict[str, list[str]] = {}
+    chains: dict[str, list[Mapping[str, Any]]] = {}
     for backup in backups:
-        chains.setdefault(_short(str(backup.get("clusterName") or "")), []).append(
-            _short(str(backup.get("name") or "")))
+        _backup_name(api, region, backup)
+        if (not isinstance(backups, _RunBackups) or not backups.owns(api, backup)
+                or not backup.get("clusterName")):
+            raise GcpSetupError("AlloyDB backup is not a verified backups_of selection")
+        chains.setdefault(_short(backup["clusterName"]), []).append(backup)
     gone: list[str] = []
     while any(chains.values()):
         started: list[tuple[str, dict[str, Any] | None]] = []
         for cluster in sorted(chains):
             if not chains[cluster]:
                 continue
-            backup = chains[cluster].pop(0)
+            listed = chains[cluster].pop(0)
+            backup = _short(listed["name"])
+            # A previous incremental delete can take minutes. Never trust the old list alone
+            # to delete a replacement, even if its short ID happens to be identical.
+            live = api.get_backup(region, backup)
+            if live is None:
+                gone.append(backup)
+                continue
+            if (_backup_name(api, region, live) != backup
+                    or live.get("labels", {}) != listed.get("labels", {}) or any(
+                    live.get(key) != listed.get(key)
+                    for key in ("uid", "clusterName", "clusterUid", "createTime"))):
+                raise GcpSetupError(f"AlloyDB backup {backup} changed identity; not deleting")
             echo(f"DELETE AlloyDB backup {backup}")
             try:
                 started.append((backup, api.delete_backup(region, backup,
@@ -709,34 +950,33 @@ def databricks_absent(
     return not_found or any(marker in detail for marker in _ABSENT_MARKERS)
 
 
-def _absent(error: BaseException) -> bool:
-    from databricks.sdk.errors import NotFound, PermissionDenied, Unauthenticated
+def _later_records(generation: Generation) -> dict[Path, str]:
+    """Files produced only after setup has written the GCP manifest."""
 
-    if isinstance(error, (PermissionDenied, Unauthenticated)):
-        return False
-    return databricks_absent(str(error), not_found=isinstance(error, NotFound))
-
-
-def _get_or_none(read: Callable[[], Any]) -> Any:
-    try:
-        return read()
-    except Exception as error:  # the SDK's NotFound, or a gateway's 404 in its words
-        if _absent(error):
-            return None
-        raise
+    paths = {
+        generation.app_record: "App's record",
+        _source_record(generation): "App source record",
+        generation.restore_proof: "restore proof's record",
+        generation.root / "round6-backfill.json": "Round 6 backfill record",
+        generation.root / "runner-refresh.json": "runner refresh record",
+    }
+    return {path: what for path, what in paths.items() if _generation_file(path)}
 
 
 def read_app_record(manifest: DemoManifest, generation: Generation) -> dict[str, Any]:
     """No App record is normal only before setup sealed an App principal on either round."""
 
+    later = _later_records(generation)
     record = gcp_lifecycle._app_record(generation, None)
     sealed = {seal.app_service_principal_client_id
               for seal in (manifest.round4, manifest.round6) if seal is not None}
+    deployed = bool(manifest.round5_gcp or later.keys() - {generation.app_record})
     if not record:
-        if sealed:
+        if sealed or deployed:
             raise GcpSetupError("Missing app.json for a sealed App; restore the original record")
         return {}
-    if sealed and sealed != {record.get("client_id")}:
+    if (sealed and sealed != {record.get("client_id")}) or (
+            not record.get("created") and deployed):
         raise GcpSetupError("app.json and the round seals disagree on the App client ID")
     return record
 
@@ -746,7 +986,7 @@ def app_client_id(name: str, live: Any) -> str:
 
     client = live.get("service_principal_client_id") if isinstance(live, dict) else None
     if (not isinstance(client, str) or not re.fullmatch(r"\S+", client)
-            or "error_code" in live or live.get("name", name) != name):
+            or "error_code" in live or live.get("name") != name):
         raise GcpSetupError(f"Could not verify the identity of Databricks App {name}")
     return client
 
@@ -771,11 +1011,197 @@ def _live_app(profile: str, name: str, *, final_check: bool = False) -> dict[str
                         f"{action}: {detail}")
 
 
-def _project_standing(manifest: DemoManifest, round_number: int) -> bool:
-    """Whether that round's Lakebase project still stands."""
+def _source_record(generation: Generation) -> Path:
+    return generation.root / "app-source.json"
 
-    project = manifest.round_lakebase(round_number).project_id
-    return lifecycle._get_lakebase_project_or_none(manifest, project_id=project) is not None
+
+def app_source_path(manifest: DemoManifest, name: str) -> str:
+    """The deployment destination, never a path selected by the live App."""
+
+    user = manifest.databricks.user
+    if (user in (".", "..") or not re.fullmatch(r"[^/\\%\s\x00-\x1f]+", user)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)):
+        raise GcpSetupError("Cannot verify the Databricks App source path")
+    return f"/Workspace/Users/{user}/{name}"
+
+
+def _value(item: Any, key: str) -> Any:
+    return item.get(key) if isinstance(item, Mapping) else getattr(item, key, None)
+
+
+def _workspace_path(path: Any) -> str:
+    # The Workspace API may omit the /Workspace alias from its answer.
+    if not isinstance(path, str):
+        raise GcpSetupError("Invalid workspace path for the App source")
+    return f"/Workspace{path}" if path.startswith("/Users/") else path
+
+
+def _source_kind(item: Any) -> str:
+    kind = _value(item, "object_type")
+    return getattr(kind, "value", kind)
+
+
+def _source_present(workspace: Any, source: str) -> bool:
+    try:
+        status = workspace.workspace.get_status(source)
+    except Exception as error:
+        if _absent(error):
+            return False
+        raise GcpSetupError("Could not verify the Databricks App source") from error
+    if (_source_kind(status) != "DIRECTORY" or _value(status, "error_code")
+            or _workspace_path(_value(status, "path")) != source):
+        raise GcpSetupError("Could not verify the Databricks App source directory")
+    return True
+
+
+def _source_tree(workspace: Any, source: str) -> tuple[set[str], set[str]]:
+    """Validate every child before following a directory. Never traverse a repo or a link."""
+
+    files, folders = set(), set()
+    pending = [source]
+    while pending:
+        parent = pending.pop()
+        for item in workspace.workspace.list(parent):
+            path = _workspace_path(_value(item, "path"))
+            directory, _, name = path.rpartition("/")
+            relative = path.removeprefix(f"{source}/")
+            if (directory != parent or name in ("", ".", "..") or re.search(r"[%\\\x00-\x1f]", name)
+                    or relative in files or relative in folders or _value(item, "error_code")):
+                raise GcpSetupError("Unexpected child in the Databricks App source")
+            if _source_kind(item) == "FILE":
+                files.add(relative)
+            elif _source_kind(item) == "DIRECTORY":
+                folders.add(relative)
+                pending.append(path)
+            else:
+                raise GcpSetupError("Unexpected object in the Databricks App source")
+    return files, folders
+
+
+def _legacy_source_hashes(
+    workspace: Any, source: str, manifest: DemoManifest, files: set[str],
+) -> dict[str, str]:
+    """Older deploys wrote a build stamp but no per-file receipt. Require the original build.
+
+    A stamp or a familiar top-level directory alone cannot authorize a recursive delete.
+    Restrict the comparison to tracked paths (including the staged GCP app.yaml) and the
+    generated frontend gcp_deploy explicitly syncs. Never use a remote path as a local glob.
+    """
+
+    from .gcp_deploy import build_stamp
+
+    if not {"app.yaml", "build-info.json", "frontend/dist/index.html"} <= files:
+        raise GcpSetupError("Unverified Databricks App source; verify the folder before retrying")
+    with workspace.workspace.download(f"{source}/build-info.json") as stream:
+        stamp = stream.read(4097)
+    if len(stamp) > 4096:
+        raise GcpSetupError("Invalid Databricks App source build stamp")
+    saved = json.loads(stamp, object_pairs_hook=_unique_object)
+    local = build_stamp()
+    if (not isinstance(saved, dict) or not local or set(saved) != set(local)
+            or saved["commit"] != local["commit"] or saved["dirty"] is not local["dirty"]
+            or not manifest.created_at <= datetime.fromisoformat(saved["deployed_at"])
+            <= datetime.fromisoformat(local["deployed_at"])):
+        raise GcpSetupError("Cannot match the Databricks App source to this installation's build")
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=PROJECT_ROOT, capture_output=True,
+                             text=True, check=True, timeout=60)
+    known = set(tracked.stdout.split("\0")) - {"app.azure.yaml", "app.gcp.yaml"}
+    hashes = {"build-info.json": hashlib.sha256(stamp).hexdigest()}
+    for name in files - hashes.keys():
+        if (any(part.startswith((".anti-demo", ".env")) for part in name.split("/"))
+                or (name not in known and not re.fullmatch(
+                    r"frontend/dist/(?:(?:index|music)\.html|assets/[\w.-]+)", name))):
+            raise GcpSetupError("Unrecognized file in the Databricks App source; not deleting")
+        path = PROJECT_ROOT / ("app.gcp.yaml" if name == "app.yaml" else name)
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise GcpSetupError("Cannot verify the original Databricks App source files")
+        with path.open("rb") as stream:
+            hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashes
+
+
+def _remove_app_source(
+    workspace: Any, generation: Generation, manifest: DemoManifest, record: Mapping[str, Any],
+    source: str,
+) -> bool:
+    """Remove only verified files, including after a previous attempt deleted just the App."""
+
+    if not _source_present(workspace, source):
+        return False
+    identity = {"installation_id": manifest.installation_id, "run_id": manifest.run_id,
+                "name": record["name"], "client_id": record["client_id"], "path": source}
+    receipt = _source_record(generation)
+    try:
+        files, folders = _source_tree(workspace, source)
+        legacy = not _generation_file(receipt)
+        if legacy:
+            # Setup cannot have synced a tree before its restore proof was recorded.
+            if not _generation_file(generation.restore_proof):
+                raise GcpSetupError("Unverified App source before deployment; not deleting")
+            hashes = _legacy_source_hashes(workspace, source, manifest, files)
+        else:
+            saved = json.loads(receipt.read_text(encoding="utf-8"),
+                               object_pairs_hook=_unique_object)
+            if (not isinstance(saved, dict) or any(saved.get(k) != v for k, v in identity.items())
+                    or not isinstance(saved.get("files"), dict) or not saved["files"]):
+                raise GcpSetupError("The App source record does not match this installation")
+            hashes = saved["files"]
+            for name, digest in hashes.items():
+                if ({"", ".", ".."}.intersection(name.split("/")) or "\\" in name
+                        or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+                    raise GcpSetupError("Invalid Databricks App source record")
+        allowed = {str(parent) for name in hashes for parent in Path(name).parents}
+        if not files <= hashes.keys() or not folders <= allowed:
+            raise GcpSetupError("Unexpected contents in the Databricks App source; not deleting")
+
+        def verify(name: str) -> None:
+            digest = hashlib.sha256()
+            with workspace.workspace.download(f"{source}/{name}") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+            if digest.hexdigest() != hashes[name]:
+                raise GcpSetupError("Databricks App source contents changed; not deleting")
+
+        # Seal the checked legacy tree before the first deletion. A retry may find only a
+        # subset (even the build stamp might have gone). Never bless a newly discovered file.
+        if legacy:
+            for name in files:
+                verify(name)
+            gcp_lifecycle._private(receipt, json.dumps({**identity, "files": hashes}) + "\n")
+        print(f"DELETE Databricks App source {source}", flush=True)
+        for name in sorted(files):
+            verify(name)
+            workspace.workspace.delete(f"{source}/{name}", recursive=False)
+        for folder in sorted(folders, key=lambda path: path.count("/"), reverse=True):
+            workspace.workspace.delete(f"{source}/{folder}", recursive=False)
+        workspace.workspace.delete(source, recursive=False)
+    except GcpSetupError:
+        raise
+    except Exception as error:
+        raise GcpSetupError("Could not verify or remove the Databricks App source; "
+                            "check the original deployment before retrying") from error
+    if _source_present(workspace, source):
+        raise GcpSetupError("Databricks App source survived deletion; not ALL GONE")
+    return True
+
+
+def _project(workspace: Any, identity: Any, project: str) -> Any:
+    """Use a typed lookup: a CLI 'profile not found' is not a missing Lakebase project."""
+
+    path = f"projects/{project}"
+    live = workspace.postgres.get_project(path)
+    uid = _value(live, "uid")
+    if (_value(live, "name") != path or _value(live, "error_code")
+            or _value(live, "project_id") not in (None, project)
+            or _value(_value(live, "status"), "project_id") not in (None, project)):
+        raise GcpSetupError(f"Cannot verify the identity of Lakebase project {project}")
+    if identity.round_environments is not None:
+        seals = [env.lakebase for env in identity.round_environments.values()]
+        seals.append(identity.coordination_lakebase)
+        if not uid or not any(seal and (seal.project_id, seal.project_uid) == (project, uid)
+                              for seal in seals):
+            raise GcpSetupError(f"Lakebase project {project} UID differs from its seal")
+    return live
 
 
 def _project_ids(manifest: DemoManifest) -> list[str]:
@@ -877,7 +1303,7 @@ def _round4_standing(
             job_id = item.name if item.kind == "repair job" else None
             not_found = isinstance(error, NotFound)
             if (not item.job_search
-                    and (not_found or (job_id is not None and isinstance(error, BadRequest)))
+                    and (_absent(error) or (job_id is not None and isinstance(error, BadRequest)))
                     and databricks_absent(detail, not_found=not_found, job_id=job_id)):
                 continue
             raise GcpSetupError(
@@ -937,12 +1363,12 @@ def _verify_repair_job(
 
 def _verify_round4_workspace(
     manifest: DemoManifest, workspace: Any, found: Mapping[Round4Object, dict[str, Any]],
-) -> None:
-    """Refuse unsealed candidates, an orphan pipeline without its exact sink, and anything
-    unexpected under the directory cleanup removes recursively."""
+) -> str | None:
+    """Return the single verified repair notebook, if present. Refuse unexpected children."""
 
     sealed = manifest.round4
     job_name, notebook = lifecycle.round4_source_repair_identity(manifest)
+    repair = None
     for item, live in found.items():
         if not item.sealed or sealed is None:
             raise GcpSetupError(f"Cleanup refused: {item.label} is unsealed; ownership is "
@@ -964,38 +1390,128 @@ def _verify_round4_workspace(
                     or listing.get("next_page_token") or listing.get("has_more")
                     or ("objects" not in listing and listing.keys() - {"has_more"})
                     or not isinstance(listing.get("objects", []), list)
+                    or len(listing.get("objects", [])) > 1
                     or any(not isinstance(child, dict) or child.get("path") != notebook
                            or child.get("object_type") != "NOTEBOOK"
                            for child in listing.get("objects", []))):
                 raise GcpSetupError(f"Cleanup refused: unexpected contents in {item.label}")
+            if listing.get("objects"):
+                repair = notebook
+    return repair
+
+
+def _round4_schemas(
+    manifest: DemoManifest, workspace: Any, names: dict[str, str],
+) -> tuple[dict[str, str | None], gcp_lifecycle._Round4Source | None, bool]:
+    """The source, sink and schemas can be absent independently on a retry. Never infer
+    absence from a failed list or authorize a cascade by the schema's name alone."""
+
+    sealed = manifest.round4
+    assert sealed is not None and manifest.gcp is not None
+    source = gcp_lifecycle._round4_source(
+        manifest, workspace, names, {"bucket_prefixes": {"value": _BUCKET_PATHS}})
+    sink = _get_or_none(lambda: workspace.tables.get(names["synced_table_id"]))
+    if sink is not None:
+        item = lifecycle._validate_round4_uc_object(
+            sink.as_dict(), full_name=names["synced_table_id"],
+            setup_principal=sealed.setup_principal, label="synced table")
+        if item.get("pipeline_id") != sealed.pipeline_id:
+            raise GcpSetupError("Round 4 UC sink belongs to another pipeline")
+    catalog = names["catalog"]
+    schemas = {}
+    for key, expected in (("online_schema", [names["synced_table_id"]] if sink else []),
+                          ("storage_schema", []),
+                          ("source_schema", [names["source_table"]] if source else [])):
+        full = f"{catalog}.{names[key]}"
+        schema = _get_or_none(lambda full=full: workspace.schemas.get(full))
+        if schema is None:
+            if expected:
+                raise GcpSetupError(f"Round 4 table has no verified schema {full}")
+            continue
+        info = lifecycle._validate_round4_uc_object(
+            schema.as_dict(), full_name=full, setup_principal=sealed.setup_principal, label=key)
+        bucket = f"gs://{manifest.gcp.bucket}/"
+        properties = info.get("properties") or {}
+        if (info.get("catalog_name", catalog) != catalog
+                or info.get("name", names[key]) != names[key]
+                or not isinstance(properties, Mapping)
+                or properties.get("anti_demo_run_id", manifest.run_id) != manifest.run_id
+                or any(info.get(k) and not str(info[k]).startswith(bucket)
+                       for k in ("storage_root", "storage_location"))):
+            raise GcpSetupError(f"Round 4 schema {full} conflicts with its catalog or bucket")
+        tables = workspace.tables.list(catalog_name=catalog, schema_name=names[key])
+        if [_value(table, "full_name") for table in tables] != expected:
+            raise GcpSetupError(f"Round 4 schema {full} contains unexpected tables")
+        schemas[full] = info.get("schema_id")
+    return schemas, source, sink is not None
+
+
+def _inspect_round4(
+    manifest: DemoManifest, workspace: Any,
+) -> tuple[dict[str, str], dict[str, str | None], gcp_lifecycle._Round4Source | None, bool]:
+    """Only a live sync requires its project and branch. An orphan pipeline still needs its
+    sealed sink definition and the setup principal's current, direct ownership grant."""
+
+    sealed = manifest.round4
+    assert sealed is not None
+    names = lifecycle._round4_names(manifest)
+    gcp_lifecycle._verify_round4_identity(manifest, names, sealed.warehouse_id)
+    schemas, source, sink = _round4_schemas(manifest, workspace, names)
+    sync = _get_or_none(lambda: workspace.postgres.get_synced_table(names["resource_name"]))
+    if sync is None:
+        if sink:
+            raise GcpSetupError("Round 4 UC sink has no verified sync")
+        gcp_lifecycle._owned_round4_pipeline(workspace, names, sealed)
+    elif not sink or not gcp_lifecycle._verify_round4_reset(manifest, workspace, names, sealed):
+        raise GcpSetupError("Round 4 sync and UC sink disagree")
+    return names, schemas, source, sync is not None
+
+
+def _remove_round4_data(manifest: DemoManifest, workspace: Any) -> None:
+    sealed = manifest.round4
+    assert sealed is not None
+    names, schemas, source, sync = _inspect_round4(manifest, workspace)
+    if sync:
+        gcp_lifecycle._delete_round4_synced_table(
+            workspace, sealed, echo=print, sleep=time.sleep, clock=time.monotonic)
+    # Managed Sync can take minutes and can delete the pipeline itself. Verify again here.
+    if gcp_lifecycle._owned_round4_pipeline(workspace, names, sealed):
+        try:
+            workspace.pipelines.delete(sealed.pipeline_id)
+        except Exception as error:
+            if not _absent(error):
+                raise
+        if gcp_lifecycle._owned_round4_pipeline(workspace, names, sealed):
+            raise GcpSetupError("Round 4 pipeline is still in the workspace and still billing")
+    remaining, current, sink = _round4_schemas(manifest, workspace, names)
+    if (sink or current != source or not remaining.items() <= schemas.items()
+            or _get_or_none(lambda: workspace.postgres.get_synced_table(
+                names["resource_name"])) is not None):
+        raise GcpSetupError("Round 4 sync survived or its UC targets changed; not deleting")
+    if source is not None:
+        workspace.tables.delete(names["source_table"])
+    for full in remaining:
+        workspace.schemas.delete(full, force=False)  # A late-arriving child blocks this delete.
 
 
 def _remove_round4(
     manifest: DemoManifest, workspace: Any, objects: tuple[Round4Object, ...],
 ) -> None:
-    sealed = manifest.round4
-    assert sealed is not None
-    inventory = lifecycle._inspect_round4_for_cleanup(manifest)
     found = _round4_standing(workspace, objects)
     _verify_round4_workspace(manifest, workspace, found)
-
-    # Shared cleanup can spend 700s waiting for Managed Sync, then deletes a repair job
-    # by creator alone. Give it only the sync and schemas. Keep this installation's seal
-    # intact, and recheck the current owner and directory contents at their actual deletes.
-    sync_only = manifest.model_copy(update={
-        "round4": sealed.model_copy(update={"source_repair_job_id": ""}),
-    })
-    lifecycle._delete_round4_resources(sync_only, inventory)
+    _remove_round4_data(manifest, workspace)
     for item in found:
         if item.kind not in ("repair job", "repair folder"):
             continue
         current = _round4_standing(workspace, (item,))
         if not current:
             continue
-        _verify_round4_workspace(manifest, workspace, current)
-        args = (["jobs", "delete", item.name] if item.kind == "repair job"
-                else ["workspace", "delete", item.name, "--recursive"])
-        lifecycle._run(["databricks", *args, "-p", manifest.databricks.profile], capture=True)
+        repair = _verify_round4_workspace(manifest, workspace, current)
+        # A new child arriving between the list and the delete must block folder deletion.
+        kind = "jobs" if item.kind == "repair job" else "workspace"
+        for name in ([repair, item.name] if repair else [item.name]):
+            lifecycle._run(["databricks", kind, "delete", name, "-p", manifest.databricks.profile],
+                           capture=True)
 
 
 def terraform_environment(generation: Generation) -> dict[str, str]:
@@ -1004,13 +1520,18 @@ def terraform_environment(generation: Generation) -> dict[str, str]:
 
     password = (generation.admin_password.read_text(encoding="utf-8").strip()
                 if generation.admin_password.exists() else "")
-    return {**os.environ, "TF_VAR_alloydb_password": password or DESTROY_PASSWORD_PLACEHOLDER,
-            "TF_IN_AUTOMATION": "1"}
+    # A CLI flag or a non-default workspace can redirect the local backend away from the
+    # state we checked. No variable from today's shell is authoritative for a destroy.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("TF_CLI_ARGS", "TF_VAR_"))}
+    return {**env, "TF_VAR_alloydb_password": password or DESTROY_PASSWORD_PLACEHOLDER,
+            "TF_WORKSPACE": "default", "TF_IN_AUTOMATION": "1"}
 
 
 def destroy_infra(
     generation: Generation,
     *,
+    guard: _StateGuard | None = None,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep: Callable[[float], None] = time.sleep,
     echo: Callable[[str], None] = lambda line: print(line, flush=True),
@@ -1022,7 +1543,15 @@ def destroy_infra(
     again, up to `DESTROY_ATTEMPTS` times, only when every error is one a second run gets past.
     """
 
-    if not generation.state.exists():
+    if (guard is None and not _generation_file(generation.state)
+            and not _generation_file(state_backup(generation))
+            and not _generation_file(generation.manifest) and not generation.infra_digest.exists()):
+        echo("SKIP  infra/gcp: no Terraform state in the generation, nothing to destroy")
+        return False
+    if guard is None:
+        guard = _generation_guard(generation)
+    _check_states(generation, guard)
+    if not guard.has_state:
         echo("SKIP  infra/gcp: no Terraform state in the generation, nothing to destroy")
         return False
     environment = terraform_environment(generation)
@@ -1036,10 +1565,12 @@ def destroy_infra(
     if init.returncode != 0:
         raise GcpSetupError(f"terraform init failed: {_tail(init)}")
     for attempt in range(1, DESTROY_ATTEMPTS + 1):
+        _check_states(generation, guard)
         echo(f"DESTROY infra/gcp (attempt {attempt} of {DESTROY_ATTEMPTS})")
         result = terraform("destroy", "-input=false", "-no-color", "-auto-approve",
                            f"-var-file={generation.tfvars}", timeout=5400)
         if result.returncode == 0:
+            _check_states(generation, guard, destroyed=True)
             return True
         log = f"{result.stdout}\n{result.stderr}"
         if attempt == DESTROY_ATTEMPTS or not _only_retryable(log):
@@ -1057,7 +1588,7 @@ def _only_retryable(log: str) -> bool:
     return bool(errors) and all(DESTROY_RETRYABLE.search(error) for error in errors)
 
 
-# --- An installation with no manifest -------------------------------------------------------------
+# --- Terraform identities shared by sealed and interrupted installations --------------------------
 
 #: The installer's default for older generations without a prefix on record.
 INFRA_NAME_PREFIX = gcp_lifecycle.INFRA_NAME_PREFIX
@@ -1108,6 +1639,10 @@ def _infra_clusters(
         if not value or variables.get(key, value) != value:
             raise GcpSetupError(f"Terraform's {key} does not match this installation; "
                                 "ownership is unverified")
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,22}[a-z0-9]", run_id) or "--" in run_id
+            or not isinstance(installation_id, str)
+            or not re.fullmatch(_INSTALLATION_ID_PATTERN, installation_id)):
+        raise GcpSetupError("Invalid Terraform run_id or installation_id")
     prefix = variables.get("name_prefix", INFRA_NAME_PREFIX)
     if (not isinstance(prefix, str) or "--" in prefix
             or not re.fullmatch(r"[a-z][a-z0-9-]{1,22}[a-z0-9]", prefix)):
@@ -1154,66 +1689,644 @@ def state_backup(generation: Generation) -> Path:
     return generation.state.with_name(f"{generation.state.name}.backup")
 
 
-def _state_instances(path: Path) -> list[tuple[str, Mapping[str, Any]]]:
-    """Each managed resource instance a Terraform state holds, as (type, attributes); none
-    without a state."""
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
 
-    if not path.exists():
-        return []
-    state = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(state, dict) or not isinstance(state.get("resources"), list):
-        raise ValueError("it is not a Terraform state")
-    instances = []
+
+def _generation_file(path: Path) -> bool:
+    """A broken link is not a missing file; never hand Terraform a redirected state."""
+
+    if path.parent.is_symlink():
+        raise GcpSetupError("The generation directory is a symbolic link; cleanup refused")
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise GcpSetupError(f"Could not check generation file {path}") from error
+    if not stat.S_ISREG(mode):
+        raise GcpSetupError(f"{path} is not a regular generation file")
+    return True
+
+
+def _read_state(path: Path) -> dict[str, Any]:
+    if not _generation_file(path):
+        raise GcpSetupError(f"Missing Terraform state {path}; restore the original file")
+    state = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    if (not isinstance(state, dict) or state.get("version", 4) != 4
+            or not isinstance(state.get("version", 4), int)
+            or not isinstance(state.get("serial", 0), int) or state.get("serial", 0) < 0
+            or not isinstance(state.get("resources"), list)
+            or not isinstance(state.get("outputs", {}), dict)):
+        raise ValueError("it is not a Terraform v4 state")
+    return state
+
+
+def _managed(
+    state: Mapping[str, Any], *, allowed: Iterable[str] | None = None,
+) -> Iterable[tuple[str, str, Mapping[str, Any]]]:
+    """All instances, including deposed and tainted objects. Data sources are never destroyed."""
+
     for resource in state["resources"]:
-        if not isinstance(resource, dict) or not resource.get("type"):
+        if not isinstance(resource, dict) or not isinstance(resource.get("type"), str):
             raise ValueError("invalid Terraform resource")
         if resource.get("mode") == "data":
             continue
-        if (resource.get("mode") not in (None, "managed")
+        provider = 'provider["registry.terraform.io/hashicorp/google"]'
+        if (resource.get("mode", "managed") != "managed" or "module" in resource
+                or not isinstance(resource.get("name"), str) or not resource["name"]
+                or (allowed is not None and resource["type"] not in allowed)
+                or resource.get("provider", provider) != provider
                 or not isinstance(resource.get("instances"), list)):
-            raise ValueError("invalid Terraform resource instances")
+            raise ValueError("unexpected Terraform provider, module or resource instances")
         for instance in resource["instances"]:
             if not isinstance(instance, dict) or not isinstance(instance.get("attributes"), dict):
                 raise ValueError("invalid Terraform resource attributes")
-            instances.append((resource["type"], instance["attributes"]))
-    return instances
+            identity = instance.get("identity")
+            if identity is not None and not isinstance(identity, dict):
+                raise ValueError("invalid Terraform resource identity")
+            yield resource["type"], resource["name"], instance
+
+
+def _state_instances(path: Path) -> list[tuple[str, Mapping[str, Any]]]:
+    if not _generation_file(path):
+        return []
+    return [(kind, instance["attributes"]) for kind, _, instance in _managed(_read_state(path))]
+
+
+@dataclass(frozen=True)
+class _Target:
+    """One legal destroy target, not independent allowlists of names, parents and members."""
+
+    block: str
+    required: tuple[str, ...]
+    fields: Mapping[str, str | tuple[str, ...]]
+    index: str | int | None
+    labels: Mapping[str, str]
+
+
+def _blocks(attrs: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
+    blocks = attrs.get(key, [])
+    if not isinstance(blocks, list) or not all(isinstance(block, dict) for block in blocks):
+        raise ValueError(f"invalid Terraform {key} blocks")
+    return blocks
+
+
+class _StateGuard:
+    """Mirror the destructive identities in infra/gcp, never learning targets from state.
+
+    A partial apply need not hold every resource or every computed attribute. It must still
+    identify *each* target, and every representation present must agree, including the provider
+    ID, parent, for_each key and all three Google label maps. Copies/proofs are deliberately
+    absent: their names authorize inventory reads, not a Terraform destroy.
+    """
+
+    def __init__(
+        self, *, run_id: str, project: str, region: str, clusters: frozenset[str],
+        variables: Mapping[str, Any], manifest: DemoManifest | None = None,
+        record: ProvisionRecord | None = None, project_number: Callable[[], str] | None = None,
+    ) -> None:
+        self.run_id, self.project, self.region = run_id, project, region
+        self.variables = variables
+        self.clusters = clusters
+        self.has_state = False
+        self.lineage: str | None = None
+        self.number = cache(project_number) if project_number else None
+        self.targets: dict[str, list[_Target]] = {}
+        self.roles: tuple[str, ...] = ()
+        self.labels = {RUN_LABEL: run_id, MANAGED_BY_LABEL: MANAGED_BY}
+        self.home = f"projects/{project}"
+        self.regional = f"{self.home}/regions/{region}"
+        self.common = {"project": project, "project_id": project, "run_id": run_id,
+                       "region": (region, self.regional),
+                       "location": (region, f"{self.home}/locations/{region}")}
+        gcp = manifest.gcp if manifest else None
+        if manifest and (not gcp or (manifest.run_id, gcp.project_id, gcp.region)
+                         != (run_id, project, region)):
+            raise GcpSetupError("The manifest and Terraform cleanup targets disagree")
+        if record and ((record.run_id, record.region) != (run_id, region)
+                       or (record.project_id and record.project_id != project)):
+            raise GcpSetupError("The installation and provision.json disagree")
+        if record and manifest and gcp and (
+                record.installation_id != manifest.installation_id
+                or (manifest.databricks.user and record.databricks_user != manifest.databricks.user)
+                or record.principal != gcp.principal or record.zone != gcp.zone
+                or (record.databricks_profile
+                    and record.databricks_profile != manifest.databricks.profile)):
+            raise GcpSetupError("The installation and provision.json disagree")
+
+        if not manifest and not record:
+            # Compatibility with callers checking an isolated cluster-only file. Other kinds
+            # cannot be verified without an installation ID; never accept them by run label.
+            for cluster in clusters - copy_names(run_id):
+                if not cluster.endswith(RESTORE_PROOF_SUFFIX):
+                    key = cluster.rsplit("-", 1)[-1]
+                    self._cluster(cluster, key if key in INFRA_ROUND_KEYS else None)
+            return
+        stable = manifest.installation_id if manifest else record.installation_id
+        zone = gcp.zone if gcp else record.zone
+        self.user = (manifest.databricks.user if manifest else "") or (
+            record.databricks_user if record else "")
+        owner = manifest.owner if manifest else variables.get("owner")
+        rounds = (_manifest_rounds(manifest, variables) if manifest else
+                  _infra_clusters(run_id, stable, project, region, variables))
+        if (not stable or not isinstance(project, str) or not isinstance(region, str)
+                or not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
+                or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]", region)
+                or not isinstance(zone, str) or not re.fullmatch(rf"{region}-[a-z]", zone)):
+            raise GcpSetupError("Invalid installation identity, project, region or zone")
+        self.zone = zone
+        self.common.update(installation_id=stable, zone=(zone, f"{self.home}/zones/{zone}"))
+        if owner:
+            if not isinstance(owner, str):
+                raise GcpSetupError("Invalid Terraform owner")
+            self.labels["owner"] = label_value(owner)
+        expected = {"zone": zone, "owner": owner}
+        if gcp:
+            expected.update(service_credential_service_account=gcp.app_service_account,
+                            storage_credential_service_account=gcp.storage_credential_service_account)
+        for key, value in expected.items():
+            if variables.get(key, value) != value:
+                raise GcpSetupError(f"Terraform's {key} differs from this installation")
+
+        # A first seal can predate the apply that added the remaining three rounds.
+        if gcp:
+            rounds.update({key: seal.cluster for key, seal in gcp.clusters.items()})
+            if any(seal.instance != f"{seal.cluster}-primary" for seal in gcp.clusters.values()):
+                raise GcpSetupError("The AlloyDB instance and cluster seals disagree")
+        if (not set(rounds.values()) <= clusters or set(rounds.values()) & copy_names(run_id)
+                or any(name.endswith(RESTORE_PROOF_SUFFIX) for name in rounds.values())):
+            raise GcpSetupError("Terraform's clusters disagree with the installation")
+        for key, cluster in rounds.items():
+            self._cluster(cluster, key)
+        prefix = variables.get("name_prefix", INFRA_NAME_PREFIX)
+        base = f"{_name_stem(run_id, prefix)}-{_slug(stable, 'app')}-app"
+        if gcp:
+            # Older independent network/subnet seals use <installation>-net and -subnet.
+            base = gcp.network
+            if base.endswith("-net") and gcp.subnet == f"{base[:-4]}-subnet":
+                base = base[:-4]
+        self.network = gcp.network if gcp else base
+        self.subnet = gcp.subnet if gcp else f"{base}-subnet"
+        self.bucket = gcp.bucket if gcp else base
+        if gcp and gcp.network == gcp.bucket and _clusters_from_first_seal(manifest) is None:
+            raise GcpSetupError("The installation's network and cluster seals disagree")
+        self.net = f"{self.home}/global/networks/{self.network}"
+        self.sub = f"{self.regional}/subnetworks/{self.subnet}"
+        self.psa = f"{base}-psa"
+        self.addresses = [f"{base}-nat", *(f"{base}-nat-{i}"
+                                           for i in range(2, _nat_address_count(variables) + 1))]
+        identity = _slug(stable, "identity")
+        accounts = {
+            "runner": gcp.runner_service_account if gcp else
+            f"{identity}-runner@{project}.iam.gserviceaccount.com",
+            "spark": gcp.spark_service_account if gcp else
+            f"{identity}-spark@{project}.iam.gserviceaccount.com",
+            "app": gcp.app_service_account if gcp else variables.get(
+                "service_credential_service_account"),
+            "storage-credential": gcp.storage_credential_service_account if gcp else variables.get(
+                "storage_credential_service_account"),
+        }
+        self.accounts = accounts
+        for who, email in accounts.items():
+            if email is not None and (not isinstance(email, str) or not re.fullmatch(
+                    r"[a-z0-9-]+@[a-z0-9.-]+\.gserviceaccount\.com", email)):
+                raise GcpSetupError(f"Invalid {who} service account for this installation")
+            if who in ("runner", "spark") and not email.endswith(
+                    f"@{project}.iam.gserviceaccount.com"):
+                raise GcpSetupError(f"The {who} account is outside this installation's project")
+        self._resources(base, zone, rounds["r5"])
+
+    def _add(
+        self, kind: str, required: str, *, index: str | int | None = None,
+        block: str = "installation",
+        labels: Mapping[str, str] | None = None, **fields: str | tuple[str, ...],
+    ) -> None:
+        target = _Target(block, tuple(required.split()), fields, index,
+                         {**self.labels, **(labels or {})})
+        self.targets.setdefault(f"google_{kind}", []).append(target)
+
+    def _cluster(self, cluster: str, key: str | None) -> None:
+        full = f"{self.home}/locations/{self.region}/clusters/{cluster}"
+        labels = {"anti-demo-round": key} if key else {}
+        self._add("alloydb_cluster", "cluster_id", block="by_round", index=key, labels=labels,
+                  cluster_id=cluster, id=full, name=full)
+        primary = f"{cluster}-primary"
+        instance = f"{full}/instances/{primary}"
+        self._add("alloydb_instance", "cluster instance_id", block="primary", index=key,
+                  labels=labels,
+                  cluster=full, instance_id=primary, id=instance, name=instance)
+
+    def _resources(self, base: str, zone: str, r5: str) -> None:
+        def compute(kind: str, name: str, parent: str, **kwargs: Any) -> None:
+            path = f"{parent}/{name}"
+            self._add(f"compute_{kind}", "name", name=name, id=path, self_link=path, **kwargs)
+
+        network = (self.network, self.net)
+        compute("network", self.network, f"{self.home}/global/networks")
+        # Subnetwork.role is a Compute property, not an IAM grant. The default is "".
+        compute("subnetwork", self.subnet, f"{self.regional}/subnetworks", network=network,
+                role="")
+        compute("firewall", f"{base}-internal", f"{self.home}/global/firewalls",
+                block="internal", network=network)
+        compute("global_address", self.psa, f"{self.home}/global/addresses",
+                block="psa", network=network)
+        service = "servicenetworking.googleapis.com"
+        # Google provider state escapes the path component of the peering's composite ID.
+        # Construct the one permitted encoding; do not decode arbitrary paths from state.
+        self._add("service_networking_connection", "service network", block="psa", service=service,
+                  network=self.net, id=(f"{self.net}:{service}",
+                                        f"{self.net.replace('/', '%2F')}:{service}"))
+        for i, address in enumerate(self.addresses):
+            compute("address", address, f"{self.regional}/addresses",
+                    block="nat_extra" if i else "nat", index=i - 1 if i else None)
+        router = f"{base}-router"
+        compute("router", router, f"{self.regional}/routers", network=network)
+        path = f"{self.regional}/routers/{router}"
+        nat = self.addresses[0]
+        self._add("compute_router_nat", "name router", name=nat, router=(router, path),
+                  id=(f"{path}/{nat}", f"{path}/nats/{nat}",
+                      f"{self.project}/{self.region}/{router}/{nat}"))
+        bucket = self.bucket
+        self._add("storage_bucket", "name", name=bucket, id=bucket, url=f"gs://{bucket}",
+                  self_link=(f"https://www.googleapis.com/storage/v1/b/{bucket}",
+                             f"https://storage.googleapis.com/storage/v1/b/{bucket}"),
+                  location=(self.region, self.region.upper()),
+                  labels={"anti-demo-purpose": "installation-storage"})
+        for role in ("runner", "spark"):
+            email = self.accounts[role]
+            path = f"{self.home}/serviceAccounts/{email}"
+            self._add("service_account", "email", block=role, email=email,
+                      account_id=email.split("@")[0], id=path, name=path,
+                      member=f"serviceAccount:{email}")
+            self._binding("service_account", f"{role}:app:iam.serviceAccountUser", "app",
+                          "roles/iam.serviceAccountUser", path, service_account_id=path)
+
+        roles = {}
+        for name in ("address_labels", "secret_labels"):
+            role_id = f"{base}_{name}".replace("-", "_")
+            roles[name] = path = f"{self.home}/roles/{role_id}"
+            self._add("project_iam_custom_role", "role_id", block=name, role_id=role_id,
+                      id=path, name=path)
+        self.roles = tuple(roles.values())
+        for role in ("alloydb.admin", "compute.instanceAdmin.v1", "dataproc.editor",
+                     "datastream.admin", "cloudasset.viewer", "serviceusage.serviceUsageConsumer",
+                     "addressLabels", "dataproc.worker"):
+            who = "spark" if role == "dataproc.worker" else "app"
+            binding = roles["address_labels"] if role == "addressLabels" else f"roles/{role}"
+            self._binding("project", f"{who}:{role}", who, binding, (self.project, self.home),
+                          project=self.project)
+        for who, role in (("storage-credential", "legacyBucketReader"),
+                          ("storage-credential", "objectAdmin"), ("app", "admin"),
+                          ("runner", "objectViewer"), ("spark", "objectAdmin")):
+            self._binding("storage_bucket", f"{who}:storage.{role}", who, f"roles/storage.{role}",
+                          (bucket, f"b/{bucket}"), bucket=(bucket, f"b/{bucket}"))
+
+        password = f"{base}-alloydb-password"
+        secret = f"{self.home}/secrets/{password}"
+        self._add("secret_manager_secret", "secret_id", block="alloydb_password",
+                  secret_id=password, name=secret, id=secret,
+                  labels={"anti-demo-purpose": "alloydb-password"})
+        self._add("secret_manager_secret_version", "secret id", block="alloydb_password",
+                  secret=secret,
+                  id=f"{secret}/versions", name=f"{secret}/versions")
+        secrets = {"alloydb-password": password}
+        for runner in ("runner-0", "runner-1"):
+            name = f"{r5}-{runner}"
+            labels = {"anti-demo-round": "r5", "anti-demo-runner": runner}
+            compute("instance", name, f"{self.home}/zones/{zone}/instances", block="runner",
+                    index=runner, labels=labels)
+            control = f"{name}-control"
+            secrets[f"control-{runner}"] = control
+            path = f"{self.home}/secrets/{control}"
+            self._add("secret_manager_secret", "secret_id", block="runner_control",
+                      index=runner, labels=labels,
+                      secret_id=control, id=path, name=path)
+            topic = f"{self.home}/topics/{name}"
+            self._add("pubsub_topic", "name", block="round5_control",
+                      index=runner, labels=labels, name=name, id=topic)
+            sub = f"{name}-pull"
+            self._add("pubsub_subscription", "name topic", block="round5_control",
+                      index=runner, labels=labels,
+                      name=sub, topic=(topic, name), id=f"{self.home}/subscriptions/{sub}")
+            for kind, target, grant in (("topic", name, "publisher"),
+                                        ("subscription", sub, "subscriber")):
+                path = f"{self.home}/{kind}s/{target}"
+                for who, permission in (("app", "editor"), ("runner", grant)):
+                    self._binding(f"pubsub_{kind}", f"{runner}:{who}:{permission}", who,
+                                  f"roles/pubsub.{permission}", path, **{kind: (target, path)})
+        for key, name in secrets.items():
+            path = f"{self.home}/secrets/{name}"
+            for who in ("app", "runner", "spark"):
+                if who == "spark" and name != password:
+                    continue
+                grants = (["secretAccessor", "secretVersionAdder", "secretLabels"]
+                          if who == "app" else ["secretAccessor"])
+                for grant in grants:
+                    role = (roles["secret_labels"] if grant == "secretLabels" else
+                            f"roles/secretmanager.{grant}")
+                    self._binding("secret_manager_secret", f"{key}:{who}:{grant}", who, role,
+                                  path, secret_id=(name, path))
+
+    def _binding(
+        self, kind: str, index: str, who: str, role: str, parents: str | tuple[str, ...],
+        **resource: str | tuple[str, ...],
+    ) -> None:
+        email = self.accounts[who]
+        if not email:
+            return  # No trusted account, so no binding of this kind is authorized.
+        if isinstance(parents, str):
+            parents = (parents,)
+        member = f"serviceAccount:{email}"
+        principals = (member, member.lower())
+        ids = tuple(f"{parent}/{role}/{principal}"
+                    for parent in parents for principal in principals)
+        self._add(f"{kind}_iam_member", f"member role {next(iter(resource))}", index=index,
+                  member=principals, role=role, id=ids, **resource)
+
+    def canonical_path(self, value: Any) -> Any:
+        """Accept the provider's relative IDs and Compute self links, never just their tails."""
+
+        if not isinstance(value, str):
+            return value
+        path = re.sub(r"^https://(?:www|compute)\.googleapis\.com/compute/v1/(?=projects/)",
+                      "", value)
+
+        # Only an independent lookup can confirm a numeric project alias.
+        # A project IAM member's composite ID can also embed a project-scoped custom role.
+        def project(match: re.Match[str]) -> str:
+            if not self.number or match[1] != self.number():
+                raise ValueError("unverified numeric project")
+            return self.home
+
+        return re.sub(r"(?:^|(?<=/))projects/([0-9]+)(?=/)", project, path)
+
+    def _matches(self, value: Any, expected: str | tuple[str, ...]) -> bool:
+        choices = expected if isinstance(expected, tuple) else (expected,)
+        return self.canonical_path(value) in choices
+
+    def _nested(self, kind: str, attrs: Mapping[str, Any]) -> bool:
+        if kind == "google_service_networking_connection":
+            return attrs.get("reserved_peering_ranges", [self.psa]) == [self.psa]
+        if kind == "google_compute_router_nat":
+            addresses = {f"{self.regional}/addresses/{name}" for name in self.addresses}
+            ips = attrs.get("nat_ips", [])
+            return (isinstance(ips, list)
+                    and all(isinstance(ip, str) and self.canonical_path(ip) in addresses
+                            for ip in ips)
+                    and all(self.canonical_path(sub.get("name")) == self.sub
+                            for sub in _blocks(attrs, "subnetwork")))
+        if kind == "google_compute_instance":
+            # Only the auto-created boot disk is deleted. Its source image, by contrast,
+            # normally comes from a public project and is not itself a destroy target.
+            disk = f"{self.home}/zones/{self.zone}/disks/{attrs['name']}"
+            return (not attrs.get("attached_disk")
+                    and str(attrs.get("instance_id", "0")).isdigit()
+                    and all(self.canonical_path(boot.get("source", disk)) == disk
+                            for boot in _blocks(attrs, "boot_disk"))
+                    and all(self.canonical_path(nic.get("network", self.net)) == self.net
+                            and self.canonical_path(nic.get("subnetwork")) == self.sub
+                            and nic.get("subnetwork_project", self.project) == self.project
+                            for nic in _blocks(attrs, "network_interface"))
+                    and all(account.get("email") == self.accounts["runner"]
+                            for account in _blocks(attrs, "service_account")))
+        if kind == "google_secret_manager_secret":
+            return all(replica.get("location") == self.region
+                       for replication in _blocks(attrs, "replication")
+                       for managed in _blocks(replication, "user_managed")
+                       for replica in _blocks(managed, "replicas"))
+        if kind == "google_pubsub_topic":
+            return all(policy.get("allowed_persistence_regions") == [self.region]
+                       for policy in _blocks(attrs, "message_storage_policy"))
+        if kind == "google_alloydb_cluster":
+            if not hasattr(self, "net") and (attrs.get("network_config") or attrs.get("network")):
+                return False
+            return ((not attrs.get("network") or self.canonical_path(attrs["network"]) == self.net)
+                    and all(self.canonical_path(config.get("network")) == self.net
+                            and config.get("allocated_ip_range", self.psa) == self.psa
+                            for config in _blocks(attrs, "network_config"))
+                    and all(policy.get("location", self.region) == self.region
+                            and self._labels(policy, self.labels)
+                            for policy in _blocks(attrs, "automated_backup_policy")))
+        if kind == "google_alloydb_instance":
+            # AlloyDB chooses a zone within the region; the provider often returns "".
+            zone = attrs.get("gce_zone")
+            return (zone in (None, "") or (isinstance(zone, str)
+                                           and bool(re.fullmatch(rf"{self.region}-[a-z]", zone))))
+        return not (kind.endswith("_iam_member") and attrs.get("condition"))
+
+    @staticmethod
+    def _labels(attrs: Mapping[str, Any], expected: Mapping[str, str]) -> bool:
+        for label_map in ("labels", "terraform_labels", "effective_labels"):
+            labels = attrs.get(label_map, {})
+            if not isinstance(labels, dict):
+                return False
+            for key, value in labels.items():
+                if (not isinstance(value, str) or ((key in expected or key in (
+                        "anti-demo-round", "anti-demo-runner", "anti-demo-purpose"))
+                        and value != expected.get(key))):
+                    return False
+        return True
+
+    def _owned(
+        self, kind: str, attrs: Mapping[str, Any], index: Any, *, block: str | None = None,
+        identity: Mapping[str, Any] | None = None,
+    ) -> bool:
+        fields = attrs
+        if kind == "google_secret_manager_secret_version":
+            # A version inherits its project from the required fully qualified `secret`
+            # and `id` below. Provider 1.12 identity can have an empty project and the
+            # corresponding attribute can be null. Do not discard a non-empty project.
+            if fields.get("project") in (None, ""):
+                fields = {k: v for k, v in fields.items() if k != "project"}
+            if identity and identity.get("project") in (None, ""):
+                identity = {k: v for k, v in identity.items() if k != "project"}
+        if fields.get("project", self.project) != self.project:
+            return False
+        if "project_number" in fields and (
+                not self.number or str(fields["project_number"]) != self.number()):
+            return False
+        if kind == "google_secret_manager_secret_version":
+            # Terraform records the server-assigned version in both paths. No "latest".
+            version = _short(str(fields.get("id") or ""))
+            if (not re.fullmatch("[1-9][0-9]*", version)
+                    or str(fields.get("version", version)) != version):
+                return False
+        for key in ("description", "display_name"):
+            text = fields.get(key)
+            if isinstance(text, str) and text.startswith("Lakebase anti-demo "):
+                if not re.match(rf"Lakebase anti-demo {re.escape(self.run_id)}(?:[: ]|$)", text):
+                    return False
+        for target in self.targets.get(kind, []):
+            if ((block is not None and block != target.block)
+                    or not all(key in fields for key in target.required)
+                    or (index is not None and (index != target.index or isinstance(index, bool)))
+                    or not self._labels(fields, target.labels)):
+                continue
+            expected = {**self.common, **target.fields}
+            if kind == "google_secret_manager_secret_version":
+                expected["name"] = expected["id"] = f"{expected['id']}/{version}"
+            if any(key in fields and key not in expected for key in (
+                    "id", "name", "self_link", "email", "member", "role", "role_id", "secret_id",
+                    "cluster", "cluster_id", "account_id", "service_account_id", "bucket")):
+                continue
+            # Unused optional Compute references may be null or empty. A populated parent
+            # is either part of this exact target or one of the nested forms checked below.
+            if any(fields.get(key) and key not in expected for key in (
+                    "secret", "service", "router", "topic", "subscription")):
+                continue
+            if (fields.get("network") and "network" not in expected
+                    and kind != "google_alloydb_cluster"):
+                continue
+            if fields.get("subnetwork") and kind != "google_compute_router_nat":
+                continue
+            if not all(self._matches(fields[k], v) for k, v in expected.items() if k in fields):
+                continue
+            # Terraform 1.12+ can record a second provider identity. Its region, zone or
+            # parent can be a short ID while attributes hold an absolute self link (or vice
+            # versa). Both must match this *same* target. Never use identity to fill a hole.
+            for key, value in (identity or {}).items():
+                if key == "project_number" or (
+                        key in ("project", "project_id") and str(value).isdigit()):
+                    if not self.number or str(value) != self.number():
+                        return False
+                elif key in expected:
+                    if not self._matches(value, expected[key]):
+                        return False
+                elif fields.get(key) != value:
+                    return False
+            return self._nested(kind, fields)
+        return False
+
+    def check(self, path: Path) -> int:
+        state = _read_state(path)
+        if "lineage" in state:
+            lineage = state["lineage"]
+            if (not isinstance(lineage, str) or not lineage.strip()
+                    or self.lineage not in (None, lineage)):
+                raise GcpSetupError(f"Terraform's state {path.name} has a conflicting lineage")
+            self.lineage = lineage
+        named_outputs = {
+            "network": "google_compute_network", "subnet": "google_compute_subnetwork",
+            "bucket": "google_storage_bucket", "psa_range": "google_compute_global_address",
+        }
+        for key, output in state.get("outputs", {}).items():
+            if not isinstance(output, dict) or "value" not in output:
+                raise ValueError("invalid Terraform output")
+            value = output["value"]
+            if key in self.common and not self._matches(value, self.common[key]):
+                raise ValueError(f"unexpected Terraform {key} output")
+            if key in named_outputs and (not isinstance(value, dict)
+                                         or not self._owned(named_outputs[key], value, None)):
+                raise ValueError(f"conflicting Terraform {key} output")
+            if key == "installation_summary":
+                if not isinstance(value, dict) or not hasattr(self, "network"):
+                    raise ValueError("unverified Terraform installation summary")
+                expected = {"project": self.project, "region": self.region, "zone": self.zone,
+                            "network": self.network, "bucket": self.bucket,
+                            "managed_by": MANAGED_BY}
+                if any(value.get(k, v) != v for k, v in expected.items()):
+                    raise ValueError("unexpected Terraform installation summary")
+            if key == "labels" and (not isinstance(value, dict) or not self._labels(
+                    {"labels": value.get("required", {})}, self.labels)):
+                raise ValueError("unexpected Terraform labels output")
+        count = 0
+        for kind, block, instance in _managed(state, allowed=self.targets):
+            if not self._owned(kind, instance["attributes"], instance.get("index_key"),
+                               block=block, identity=instance.get("identity")):
+                raise GcpSetupError(f"Terraform's state {path.name} names a {kind} whose "
+                                    "ownership cannot be verified for this installation")
+            count += 1
+        return count
 
 
 def check_cluster_state(
     path: Path, *, run_id: str, project: str, region: str, clusters: frozenset[str],
+    manifest: DemoManifest | None = None, variables: Mapping[str, Any] | None = None,
+    project_number: Callable[[], str] | None = None,
 ) -> None:
-    """State can confirm ownership, not grant it. A stale or foreign state must neither feed
-    new names to backup deletion nor be handed to Terraform to destroy."""
+    """Compatibility entry point for the release census; now checks every managed resource."""
 
-    for kind, attrs in _state_instances(path):
-        if kind != "google_alloydb_cluster":
-            continue
-        cluster = attrs.get("cluster_id")
-        full_name = f"projects/{project}/locations/{region}/clusters/{cluster}"
-        expected = {"project": project, "location": region, "region": region,
-                    "name": full_name, "id": full_name}
-        label_sets = (attrs.get(key, {}) for key in
-                      ("labels", "terraform_labels", "effective_labels"))
-        if (not isinstance(cluster, str) or cluster not in clusters
-                or any(attrs.get(key, value) != value for key, value in expected.items())
-                or any(not isinstance(labels, dict) or labels.get(RUN_LABEL, run_id) != run_id
-                       or labels.get(MANAGED_BY_LABEL, MANAGED_BY) != MANAGED_BY
-                       for labels in label_sets)):
-            raise GcpSetupError(f"Terraform's state {path.name} names an AlloyDB cluster whose "
-                                "ownership cannot be verified for this installation")
+    files = Generation(path.parent)
+    if manifest is None and _generation_file(files.manifest):
+        manifest = load_manifest(files.manifest)
+    record = read_provision_record(files) if _generation_file(files.provision_record) else None
+    guard = _StateGuard(run_id=run_id, project=project, region=region, clusters=clusters,
+                        manifest=manifest, record=record, project_number=project_number,
+                        variables=generation_variables(files) if variables is None else variables)
+    guard.check(path)
+
+
+def _generation_guard(
+    generation: Generation, *, manifest: DemoManifest | None = None,
+    record: ProvisionRecord | None = None, project: str = "",
+    project_number: Callable[[], str] | None = None,
+) -> _StateGuard:
+    """Freeze the original identity across inventory, slow workspace cleanup and destroy retries."""
+
+    if not manifest and _generation_file(generation.manifest):
+        manifest = load_manifest(generation.manifest)
+    if not record and _generation_file(generation.provision_record):
+        record = read_provision_record(generation)
+    variables = generation_variables(generation)
+    if manifest and manifest.gcp:
+        project = manifest.gcp.project_id
+        run_id, region = manifest.run_id, manifest.gcp.region
+        clusters = run_clusters(manifest, variables=variables)
+    elif record and not manifest:
+        project = project or record.project_id or variables.get("project", "")
+        run_id, region = record.run_id, record.region
+        clusters = frozenset(_infra_clusters(run_id, record.installation_id, project, region,
+                                             variables).values())
+    else:
+        raise GcpSetupError("Terraform destroy requires a GCP manifest or provision record")
+    guard = _StateGuard(run_id=run_id, project=project, region=region, clusters=clusters,
+                        manifest=manifest, record=record, variables=variables,
+                        project_number=project_number)
+    guard.has_state = _generation_file(generation.state)
+    return guard
 
 
 def _check_states(
-    generation: Generation, run_id: str, project: str, region: str, clusters: frozenset[str],
-) -> None:
-    for path in (generation.state, state_backup(generation)):
+    generation: Generation, guard: _StateGuard, *, destroyed: bool = False, initial: bool = False,
+) -> int:
+    if guard.variables != generation_variables(generation):
+        raise GcpSetupError("Terraform's variables changed during cleanup")
+    active = _generation_file(generation.state)
+    backup = state_backup(generation)
+    if active != guard.has_state:
+        raise GcpSetupError(f"{generation.state.name} appeared or disappeared during cleanup")
+    if not active and (generation.manifest.exists() or _generation_file(backup)
+                       or generation.infra_digest.exists()):
+        raise GcpSetupError(f"Missing {generation.state.name}; restore the original state "
+                            f"(a {backup.name} alone is not enough)")
+    if not active:
+        return 0  # A first provision may have stopped before Terraform wrote anything.
+    if not _generation_file(generation.tfvars):
+        raise GcpSetupError(f"Terraform's state is in {generation.root} but its variables "
+                            f"({generation.tfvars.name}) are not; restore the original file")
+    for key in ("project", "region", "run_id", "installation_id"):
+        if key not in guard.variables:
+            raise GcpSetupError(f"Missing Terraform {key}; restore {generation.tfvars.name}")
+    resources = 0
+    for path in (generation.state, backup):
+        if path == backup and not _generation_file(path):
+            continue
         try:
-            check_cluster_state(path, run_id=run_id, project=project, region=region,
-                                clusters=clusters)
-        except (OSError, ValueError) as error:
+            count = guard.check(path)
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            note = " Nothing was removed." if initial else ""
             raise GcpSetupError(
-                f"run {run_id}: Terraform's state {path} can't be read ({error}), so neither "
-                "the destroy nor the check after it could use it. Nothing was removed.") from error
+                f"run {guard.run_id}: Terraform's state {path} can't be read "
+                f"({type(error).__name__}).{note}") from error
+        if path == generation.state:
+            resources = count
+    if destroyed and resources:
+        raise GcpSetupError("Terraform's active state still holds resources; not ALL GONE")
+    return resources
 
 
 def read_provision_record(generation: Generation) -> ProvisionRecord:
@@ -1221,8 +2334,20 @@ def read_provision_record(generation: Generation) -> ProvisionRecord:
 
     path = generation.provision_record
     try:
-        return ProvisionRecord.read(path)
-    except (KeyError, TypeError, ValueError) as error:
+        if not _generation_file(path):
+            raise ValueError("missing record")
+        record = ProvisionRecord.read(path)
+        if (not re.fullmatch(_INSTALLATION_ID_PATTERN, record.installation_id)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,22}[a-z0-9]", record.run_id)
+                or "--" in record.run_id
+                or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]", record.region)
+                or not re.fullmatch(rf"{record.region}-[a-z]", record.zone)
+                or not isinstance(record.databricks_user, str) or not record.databricks_user
+                or not isinstance(record.databricks_profile, str)
+                or not isinstance(record.project_id, str)):
+            raise ValueError("invalid provision identity")
+        return record
+    except (KeyError, OSError, TypeError, ValueError) as error:
         raise GcpSetupError(f"the provision record {path} can't be read "
                             f"({type(error).__name__}: {error}), so it names no run to remove"
                             ) from error
@@ -1233,11 +2358,11 @@ def generation_variables(generation: Generation) -> dict[str, Any]:
     them."""
 
     path = generation.tfvars
-    if not path.exists():
+    if not _generation_file(path):
         return {}
     try:
-        variables = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
+        variables = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    except (OSError, ValueError, RecursionError):
         variables = None
     if not isinstance(variables, dict):
         raise GcpSetupError(f"Terraform's variables {path} can't be read as the installer writes "
@@ -1257,7 +2382,10 @@ def _nat_address_count(variables: Mapping[str, Any]) -> int:
     """How many NAT addresses the apply was given: the variables' `nat_address_count`, written
     only by hand, else the default."""
 
-    return int(variables.get("nat_address_count") or INFRA_NAT_ADDRESS_COUNT)
+    count = variables.get("nat_address_count", INFRA_NAT_ADDRESS_COUNT)
+    if not isinstance(count, int) or not INFRA_NAT_ADDRESS_COUNT <= count <= 300:
+        raise GcpSetupError("Invalid Terraform nat_address_count")
+    return count
 
 
 def env_file(environ: Mapping[str, str] | None = None) -> Path:
@@ -1400,18 +2528,23 @@ def unsealed_scope(record: ProvisionRecord, generation: Generation, project: str
 
     variables = generation_variables(generation)
     stable_id, prefix = _stable_id_and_prefix(record, variables)
+    installation = f"{_name_stem(record.run_id, prefix)}-{_slug(stable_id, 'app')}-app"
     named: dict[tuple[str, str], NamedResource] = {}
+    state_names = [item for path in (generation.state, state_backup(generation))
+                   for item in named_from_state(path, run_id=record.run_id, project=project,
+                                                region=record.region, zone=record.zone)]
     for item in (*infra_named_resources(record.run_id, stable_id, project=project,
                                         region=record.region, name_prefix=prefix,
                                         nat_address_count=_nat_address_count(variables)),
-                 *named_from_state(generation.state), *named_from_state(state_backup(generation))):
+                 NamedResource("secret", f"{installation}-alloydb-password"), *state_names):
         named.setdefault((item.kind, item.name), item)
     accounts = [item.name for item in named.values() if item.kind == "service_account"]
     accounts += [str(variables[key]) for key in ("service_credential_service_account",
                                                   "storage_credential_service_account")
                  if variables.get(key)]
     return InventoryScope(
-        run_id=record.run_id, region=record.region, copies=copy_names(record.run_id),
+        run_id=record.run_id, region=record.region, zone=record.zone, project=project,
+        copies=copy_names(record.run_id), owner_label=label_value(variables.get("owner") or ""),
         named=tuple(named.values()), clusters=unsealed_clusters(record, generation),
         members=tuple(dict.fromkeys(f"serviceAccount:{email}" for email in accounts)))
 
@@ -1433,18 +2566,155 @@ def unsealed_clusters(record: ProvisionRecord, generation: Generation) -> frozen
 def nothing_to_remove(generation: Generation) -> str:
     """What `gcp-cleanup` says where no install got as far as naming its run."""
 
+    if generation.root.is_symlink():
+        raise GcpSetupError("The generation directory is a symbolic link; cleanup refused")
     if not generation.root.exists():
         return (f"NOTHING TO REMOVE: there is no GCP installation here ({generation.root} does not "
                 "exist).")
-    return (f"NOTHING TO REMOVE: {generation.root} holds no manifest and no provision record, so "
-            "no install here got as far as naming its run, and nothing of one was made. The "
-            "directory is left as it is.")
+    if _generation_file(generation.manifest) or _generation_file(generation.provision_record):
+        raise GcpSetupError("The installation records changed; retry cleanup")
+    for path in (generation.state, state_backup(generation), generation.tfvars,
+                 generation.infra_digest, *_later_records(generation)):
+        if _generation_file(path):
+            raise GcpSetupError(f"{path} remains without a manifest or provision record. "
+                                "Restore this installation's records before cleanup.")
+    return (f"NOTHING TO REMOVE: {generation.root} holds no manifest and no provision record. "
+            "No resources were checked or removed. The directory is left as it is.")
+
+
+@dataclass(frozen=True)
+class _WorkspaceTargets:
+    """Use the same live identities for discovery, destructive calls and the final census."""
+
+    workspace: Any
+    names: Mapping[str, Any]
+    guard: _StateGuard
+    user: str
+
+    def _verify(self, item: Any, name: str) -> None:
+        comment = f"Lakebase Anti-Demo {self.guard.run_id}"
+        if (_value(item, "name") != name or _value(item, "error_code")
+                or _value(item, "comment") != comment
+                or any(_value(item, key) not in (None, self.user)
+                       for key in ("owner", "created_by"))):
+            raise GcpSetupError(f"Cannot verify Unity Catalog ownership of {name}")
+
+    def credential(self, which: str) -> Any:
+        service = which == "app"
+        name = self.names["app_service_credential" if service else "storage_credential"]
+        item = (self.workspace.credentials.get_credential(name) if service else
+                self.workspace.storage_credentials.get(name))
+        self._verify(item, name)
+        account = gcp_lifecycle._generated_account(item, name)
+        # Credentials are created before the variables file. In that short window only
+        # their exact run-derived names, creation marker and operator identify them.
+        expected = self.guard.accounts[which]
+        if ((expected is not None and account != expected)
+                or (expected is None and _value(item, "created_by") != self.user)):
+            raise GcpSetupError(f"Cannot verify the original Unity Catalog credential {name}")
+        return item
+
+    def catalog(self) -> Any:
+        name = self.names["catalog"]
+        item = self.workspace.catalogs.get(name)
+        self._verify(item, name)
+        expected = f"gs://{self.guard.bucket}/{_BUCKET_PATHS['uc_managed']}/catalog"
+        if str(_value(item, "storage_root") or "").rstrip("/") != expected:
+            raise GcpSetupError(f"Unity Catalog storage root differs for {name}")
+        # A catalog delete cascades. Even before a round sealed, a foreign child is an
+        # explicit refusal. A failed child listing cannot turn a successful GET into absence.
+        try:
+            schemas = list(self.workspace.schemas.list(catalog_name=name))
+        except Exception as error:
+            raise GcpSetupError(f"Could not verify schemas in catalog {name}") from error
+        token = self.guard.run_id.replace("-", "_")
+        allowed = {f"anti_demo_{prefix}{token}" for prefix in ("", "sync_", "online_", "r6_")}
+        for schema in schemas:
+            short = _value(schema, "name")
+            if (_value(schema, "catalog_name") not in (None, name)
+                    or _value(schema, "full_name") not in (None, f"{name}.{short}")):
+                raise GcpSetupError(f"Unexpected schema identity in catalog {name}")
+            if short in ("information_schema", "default"):
+                continue
+            properties = _value(schema, "properties") or {}
+            if (not isinstance(short, str) or short not in allowed
+                    or any(_value(schema, key) not in (None, self.user)
+                           for key in ("owner", "created_by"))
+                    or not isinstance(properties, Mapping)
+                    or properties.get("anti_demo_run_id", self.guard.run_id) != self.guard.run_id):
+                raise GcpSetupError(f"Foreign schema in catalog {name}; not deleting")
+        return item
+
+    def location(self, key: str) -> Any:
+        name = self.names["external_locations"][key]
+        item = self.workspace.external_locations.get(name)
+        self._verify(item, name)
+        if (key not in _BUCKET_PATHS
+                or _value(item, "credential_name") != self.names["storage_credential"]
+                or str(_value(item, "url") or "").rstrip("/")
+                != f"gs://{self.guard.bucket}/{_BUCKET_PATHS[key]}"):
+            raise GcpSetupError(f"Unity Catalog external location differs for {name}")
+        return item
+
+    def scope(self, name: str) -> list[Any]:
+        from .gcp_deploy import MANIFEST_SECRET
+
+        # list_secrets can be lazy. An unconsumed iterator proves neither absence nor
+        # that a recursive scope deletion would remove just this installation's manifest.
+        items = list(self.workspace.secrets.list_secrets(name))
+        if any(_value(item, "key") != MANIFEST_SECRET for item in items):
+            raise GcpSetupError(f"Unexpected contents in secret scope {name}")
+        return items
+
+    def reads(
+        self, identity: Any, scope_name: str,
+    ) -> tuple[list[tuple[str, Callable[[], Any]]], list[tuple[str, Callable[[], Any]]]]:
+        names = self.names
+        credentials = [
+            (f"storage credential {names['storage_credential']}",
+             lambda: self.credential("storage-credential")),
+            (f"service credential {names['app_service_credential']}",
+             lambda: self.credential("app")),
+        ]
+        later = [
+            *((f"Lakebase project {project}",
+               lambda project=project: _project(self.workspace, identity, project))
+              for project in _project_ids(identity)),
+            (f"catalog {names['catalog']} and its schemas", self.catalog),
+            *((f"external location {location}", lambda key=key: self.location(key))
+              for key, location in names["external_locations"].items()),
+            (f"secret scope {scope_name}", lambda: self.scope(scope_name)),
+        ]
+        return credentials, later
+
+    def remove_uc(self, *, credentials_only: bool = False) -> list[str]:
+        ws, names = self.workspace, self.names
+        removed = []
+        if not credentials_only and _get_or_none(self.catalog) is not None:
+            print(f"DELETE catalog {names['catalog']}", flush=True)
+            ws.catalogs.delete(names["catalog"], force=True)
+        credential = names["app_service_credential"]
+        if _get_or_none(lambda: self.credential("app")) is not None:
+            print(f"DELETE service credential {credential}", flush=True)
+            ws.credentials.delete_credential(credential, force=True)
+            removed.append(f"service credential {credential}")
+        if not credentials_only:
+            for key, location in names["external_locations"].items():
+                if _get_or_none(lambda key=key: self.location(key)) is not None:
+                    ws.external_locations.delete(location, force=True)
+        storage = names["storage_credential"]
+        if _get_or_none(lambda: self.credential("storage-credential")) is not None:
+            print(f"DELETE storage credential {storage}", flush=True)
+            ws.storage_credentials.delete(storage, force=True)
+            removed.append(f"storage credential {storage}")
+        return removed
 
 
 class GcpUninstall:
     def __init__(self, inputs: GcpInputs, generation: Generation | None = None) -> None:
         self.inputs = inputs
         self.generation = generation or Generation()
+        self._guard: _StateGuard | None = None
 
     def _app(
         self, manifest: DemoManifest, record: Mapping[str, Any] | None = None,
@@ -1483,7 +2753,7 @@ class GcpUninstall:
         it before its first delete.
         """
 
-        if not self.generation.manifest.exists():
+        if not _generation_file(self.generation.manifest):
             # An install that stopped before its first apply finished, or none at all.
             return self._run_unsealed(yes=yes, force_round6=force_round6)
         from databricks.sdk import WorkspaceClient
@@ -1500,37 +2770,33 @@ class GcpUninstall:
             authorize_force_round6(manifest, token)
         record = read_app_record(manifest, self.generation)
         app_name = record.get("name")
-        clusters = run_clusters(manifest, variables=generation_variables(self.generation))
-        _check_states(self.generation, manifest.run_id, manifest.gcp.project_id,
-                      manifest.gcp.region, clusters)
+        self._guard = _generation_guard(
+            self.generation, manifest=manifest,
+            project_number=lambda: gcp_client(self.inputs, manifest).project_number())
+        _check_states(self.generation, self._guard, initial=True)
+        clusters = self._guard.clusters
+        if not manifest.databricks.user:
+            manifest.databricks.user = self._guard.user  # Older manifests: provision.json only.
+        source = app_source_path(manifest, app_name) if record.get("created") else None
         # Freeze the same scope for discovery, deletion and every final read before destroy
         # replaces the state and can rotate its backup.
         scope = scope_of(manifest, self.generation.state, clusters=clusters)
         profile = manifest.databricks.profile
+        if yes and (not manifest.databricks.user
+                    or lifecycle._verify_databricks_identity(profile) != manifest.databricks.user):
+            raise GcpSetupError("Cleanup requires the Databricks user who installed this run")
         workspace = WorkspaceClient(profile=profile)
         api = gcp_client(self.inputs, manifest)
         names = uc_object_names(manifest)
         report = Removal()
         scope_name = secret_scope_name(app_name or self.inputs.app_name, manifest.run_id)
-        # Only what is there: each one asked for by its own name.
-        present: list[tuple[str, Callable[[], Any]]] = [
-            *((f"Lakebase project {project}",
-               lambda project=project: lifecycle._get_lakebase_project_or_none(
-                   manifest, project_id=project)) for project in _project_ids(manifest)),
-            (f"catalog {names['catalog']} and its schemas",
-             lambda: workspace.catalogs.get(names["catalog"])),
-            *((f"external location {location}",
-               lambda location=location: workspace.external_locations.get(location))
-              for location in names["external_locations"].values()),
-            (f"storage credential {names['storage_credential']}",
-             lambda: workspace.storage_credentials.get(names["storage_credential"])),
-            (f"service credential {names['app_service_credential']}",
-             lambda: workspace.credentials.get_credential(names["app_service_credential"])),
-            (f"secret scope {scope_name}", lambda: workspace.secrets.list_secrets(scope_name)),
-        ]
+        targets = _WorkspaceTargets(workspace, names, self._guard, manifest.databricks.user)
+        credentials, later = targets.reads(manifest, scope_name)
+        present = [*later, *credentials]
         round4 = round4_objects(manifest)
         workspace_objects = _round4_standing(workspace, round4)
         standing = inventory(api, scope)
+        standing.extend(_direct_residue(api, self._guard, batches=False))
         listed = {(item.type, item.name) for item in standing}
         # The backups the run's clusters left that carry no label: the search can't find them,
         # and `--yes` deletes them with the rest (`run_backups`).
@@ -1547,6 +2813,8 @@ class GcpUninstall:
         app = self._app(manifest, record)
         if app is not None:
             report.found.insert(0, f"Databricks App {app[0]}")
+        if not yes and source and _source_present(workspace, source):
+            report.found.append(f"Databricks App source {source}")
         for line in report.found:
             print(f"FOUND {line}", flush=True)
         if not yes:
@@ -1561,9 +2829,19 @@ class GcpUninstall:
             return report
 
         _verify_round4_workspace(manifest, workspace, workspace_objects)
+        if manifest.round4 is not None:
+            _inspect_round4(manifest, workspace)
+        if not source and f"secret scope {scope_name}" in report.found:
+            raise GcpSetupError("Cannot remove a secret scope without a confirmed App record")
+        _check_states(self.generation, self._guard, initial=True)
         # 1. The App first: nothing may start a bout, or restore a copy, while the rest goes.
         if app is not None and self._remove_app(workspace, profile, *app, manifest=manifest):
             report.removed.append(f"Databricks App {app[0]}")
+        # The synced tree outlives its App. A previous attempt can have removed just the App.
+        if source and _remove_app_source(workspace, self.generation, manifest, record, source):
+            label = f"Databricks App source {source}"
+            report.found.append(label)
+            report.removed.append(label)
         # 2. The per-bout leftovers: a copy holds the peering, which holds the network.
         for copy in delete_copies(api, manifest):
             report.removed.append(f"AlloyDB copy {copy}")
@@ -1584,8 +2862,10 @@ class GcpUninstall:
             report.removed.append("Round 4's synced table, pipeline and schemas")
         # 4. Terraform, while the Databricks-generated accounts its bindings name still exist: those
         # are the accounts behind the two Unity Catalog credentials, which step 6 deletes.
+        _check_states(self.generation, self._guard)
         if self._destroy():
             report.removed.append("infra/gcp")
+        _check_states(self.generation, self._guard, destroyed=True)
         # 5. The backups, which outlive their clusters, go once no cluster stands to take another.
         for backup in delete_backups(api, manifest, clusters=clusters):
             report.removed.append(f"AlloyDB backup {backup}")
@@ -1595,21 +2875,22 @@ class GcpUninstall:
         for project in _project_ids(manifest):
             # Each asked for first, as the dry run does: a rerun finds some already gone, and
             # deleting a project that isn't there is refused ("Project ... not found").
-            if lifecycle._get_lakebase_project_or_none(manifest, project_id=project) is None:
+            if _get_or_none(lambda project=project: _project(workspace, manifest, project)) is None:
                 continue
             print(f"DELETE Lakebase project {project}", flush=True)
             lifecycle._delete_lakebase_project(manifest, profile, project)
         report.removed.append("the Lakebase projects")
-        self._remove_unity_catalog(workspace, names)
+        targets.remove_uc()
         report.removed.append("the Unity Catalog objects")
-        if _get_or_none(lambda: workspace.secrets.list_secrets(scope_name)) is not None:
+        if source and _get_or_none(lambda: targets.scope(scope_name)) is not None:
             workspace.secrets.delete_scope(scope_name)
         report.removed.append(f"secret scope {scope_name}")
         # 7. ALL GONE asks again, by name, for everything it removed, not only for what Google
         # labels: a Lakebase project left standing still bills, and so does a backup whose delete
         # failed, which only AlloyDB's own list finds when it carries no label (`run_backups`).
         standing = standing_after_destroy(
-            api, scope, backups=lambda: run_backups(api, manifest, clusters=clusters))
+            api, scope, backups=lambda: run_backups(api, manifest, clusters=clusters),
+            extra=lambda: _direct_residue(api, self._guard, batches=True))
         report.survivors = [
             *(f"GCP {item.type} {item.name}" for item in standing),
             *(label for label, read in present if _get_or_none(read) is not None),
@@ -1617,6 +2898,9 @@ class GcpUninstall:
         ]
         if app_name and _live_app(profile, app_name, final_check=True) is not None:
             report.survivors.append(f"Databricks App {app_name}")
+        if source and _source_present(workspace, source):
+            report.survivors.append(f"Databricks App source {source}")
+        _check_states(self.generation, self._guard, destroyed=True)
         if report.survivors or not all_gone(standing):
             for line in report.survivors:
                 print(f"SURVIVES {line}", flush=True)
@@ -1645,7 +2929,7 @@ class GcpUninstall:
         are later stages too, so `force_round6` has no seal to override and is refused.
         """
 
-        if not self.generation.provision_record.exists():
+        if not _generation_file(self.generation.provision_record):
             print(nothing_to_remove(self.generation), flush=True)
             return Removal()
         from databricks.sdk import WorkspaceClient
@@ -1657,20 +2941,30 @@ class GcpUninstall:
             raise GcpSetupError(
                 f"run {record.run_id} has no manifest, so it has no Round 6 seal for "
                 "--force-round6 to override: run this again without it. Nothing was removed.")
+        self._refuse_later_stages(record, [])
         clusters = self._check_unsealed(record)
+        assert self._guard is not None
         print(f"READ  run {record.run_id} from its provision record: its install stopped before "
               "the manifest was written", flush=True)
         workspace = WorkspaceClient(profile=self.inputs.databricks_profile)
         api = gcp_lifecycle.gcp_client(self.inputs)
-        names = uc_object_names(unsealed_identity(record))
-        credentials, later = self._unsealed_reads(record, workspace, names)
+        identity = unsealed_identity(record)
+        targets = _WorkspaceTargets(workspace, uc_object_names(identity), self._guard,
+                                    record.databricks_user)
+        scope_name = secret_scope_name(self.inputs.app_name, record.run_id)
+        credentials, later = targets.reads(identity, scope_name)
         # Read now, while Terraform's state still names what it made.
         scope = unsealed_scope(record, self.generation, self.inputs.project_id)
         standing = inventory(api, scope)
+        standing.extend(_direct_residue(api, self._guard, batches=False))
         listed = {(item.type, item.name) for item in standing}
+
+        def backups() -> list[dict[str, Any]]:
+            return backups_of(api, record.region, record.run_id, clusters,
+                              owner=scope.owner_label)
+
         # The backups the run's clusters left that carry no label, as the sealed path lists them.
-        unlabeled = [name for name in (_short(str(backup.get("name") or "")) for backup in
-                                       backups_of(api, record.region, record.run_id, clusters))
+        unlabeled = [name for name in (_short(backup["name"]) for backup in backups())
                      if (BACKUP_TYPE, name) not in listed]
         stood = {label for label, read in (*credentials, *later) if _get_or_none(read) is not None}
         resources = len(_state_instances(self.generation.state))
@@ -1689,22 +2983,32 @@ class GcpUninstall:
 
         # 1. Terraform, while the Databricks-generated accounts its bindings name still exist. A
         # destroy that fails stops here, with the generation and both credentials kept for a rerun.
+        if not self._guard.has_state and (standing or unlabeled):
+            raise GcpSetupError("GCP resources remain without terraform.tfstate; restore the "
+                                "original state before cleanup")
+        _check_states(self.generation, self._guard, initial=True)
         if self._destroy():
             report.removed.append("infra/gcp")
+        _check_states(self.generation, self._guard, destroyed=True)
         # 2. The backups, which outlive their clusters, once no cluster stands to take another.
-        for backup in delete_listed_backups(
-                api, record.region, backups_of(api, record.region, record.run_id, clusters)):
+        current = backups()
+        if current and not self._guard.has_state:
+            raise GcpSetupError("GCP backups remain without terraform.tfstate; not deleting")
+        for backup in delete_listed_backups(api, record.region, current):
             report.removed.append(f"AlloyDB backup {backup}")
         # 3. The two Unity Catalog credentials, made for the run before its apply.
-        report.removed.extend(self._remove_credentials(workspace, names))
+        report.removed.extend(targets.remove_uc(credentials_only=True))
         # 4. ALL GONE asks again for everything the run's names reach, in Google and Databricks,
         # the backups of its clusters among them, by the rule step 2 deleted them by.
-        standing = standing_after_destroy(api, scope, backups=lambda: backups_of(
-            api, record.region, record.run_id, clusters))
+        standing = standing_after_destroy(
+            api, scope, backups=backups, extra=lambda: _direct_residue(api, self._guard,
+                                                                       batches=False))
         report.survivors = [
             *(f"GCP {item.type} {item.name}" for item in standing),
             *(label for label, read in (*credentials, *later) if _get_or_none(read) is not None),
+            *(f"generation record {path.name}" for path in _later_records(self.generation)),
         ]
+        _check_states(self.generation, self._guard, destroyed=True)
         if report.survivors or not all_gone(standing):
             for line in report.survivors:
                 print(f"SURVIVES {line}", flush=True)
@@ -1722,66 +3026,28 @@ class GcpUninstall:
         that agree with the record, and the Databricks identity the record sealed. Returns the
         verified cluster IDs, never additional IDs supplied by the state."""
 
-        if self.generation.state.exists() and not self.generation.tfvars.exists():
-            raise GcpSetupError(
-                f"run {record.run_id}: Terraform's state is in {self.generation.root} but its "
-                f"variables ({self.generation.tfvars.name}) are not, and a destroy can't evaluate "
-                "infra/gcp without them. Put the file back, then run this again. Nothing was "
-                "removed.")
         project = self.inputs.project_id
         if ((record.project_id and project != record.project_id)
                 or (record.databricks_profile
                     and self.inputs.databricks_profile != record.databricks_profile)):
             raise GcpSetupError("Cleanup targets differ from provision.json; nothing was removed")
-        clusters = frozenset(_infra_clusters(
-            record.run_id, record.installation_id, project, record.region,
-            generation_variables(self.generation)).values())
-        _check_states(self.generation, record.run_id, project, record.region, clusters)
+        self._guard = _generation_guard(
+            self.generation, record=record, project=project,
+            project_number=lambda: gcp_lifecycle.gcp_client(self.inputs).project_number())
+        _check_states(self.generation, self._guard, initial=True)
         user = lifecycle._verify_databricks_identity(self.inputs.databricks_profile)
         if user != record.databricks_user:
             raise GcpSetupError(
                 f"run {record.run_id} was set up by {record.databricks_user}, not {user}: set "
                 "DATABRICKS_PROFILE to the profile that installed it (an env file's value wins "
                 "over an exported one, as it did for the install), then run this again")
-        return clusters
-
-    def _unsealed_reads(
-        self, record: ProvisionRecord, workspace: Any, names: Mapping[str, Any],
-    ) -> tuple[list[tuple[str, Callable[[], Any]]], list[tuple[str, Callable[[], Any]]]]:
-        """Each Databricks object the run's IDs name, as a read by that name: the two credentials
-        a stopped provision makes, and what only a later stage makes (`_run_unsealed`)."""
-
-        identity = unsealed_identity(record)
-        profile = self.inputs.databricks_profile
-        scope_name = secret_scope_name(self.inputs.app_name, record.run_id)
-        credentials: list[tuple[str, Callable[[], Any]]] = [
-            (f"storage credential {names['storage_credential']}",
-             lambda: workspace.storage_credentials.get(names["storage_credential"])),
-            (f"service credential {names['app_service_credential']}",
-             lambda: workspace.credentials.get_credential(names["app_service_credential"])),
-        ]
-        later: list[tuple[str, Callable[[], Any]]] = [
-            *((f"Lakebase project {project}",
-               lambda project=project: lifecycle._get_lakebase_project_or_none(
-                   identity, project_id=project, profile=profile))
-              for project in _project_ids(identity)),
-            (f"catalog {names['catalog']} and its schemas",
-             lambda: workspace.catalogs.get(names["catalog"])),
-            *((f"external location {location}",
-               lambda location=location: workspace.external_locations.get(location))
-              for location in names["external_locations"].values()),
-            (f"secret scope {scope_name}", lambda: workspace.secrets.list_secrets(scope_name)),
-        ]
-        return credentials, later
+        return self._guard.clusters
 
     def _refuse_later_stages(self, record: ProvisionRecord, standing: list[str]) -> None:
-        """Stop before anything is removed when a run with no manifest went past its first apply:
-        `standing` is what a later stage made that still stands, and two of the generation's files
-        are written only once a manifest exists."""
+        """Refuse a lost manifest, even when only a later stage's local record survives."""
 
-        files = [f"the {what} {path.name}" for what, path in (
-            ("App's record", self.generation.app_record),
-            ("restore proof's record", self.generation.restore_proof)) if path.exists()]
+        files = [f"the {what} {path.name}"
+                 for path, what in _later_records(self.generation).items()]
         beyond = [*standing, *files]
         if beyond:
             raise GcpSetupError(
@@ -1801,7 +3067,9 @@ class GcpUninstall:
         the installation's record. A dry run deletes nothing, with a token or without.
         """
 
-        if manifest.round6 is None or not _project_standing(manifest, 6):
+        if manifest.round6 is None or _get_or_none(
+                lambda: _project(workspace, manifest, manifest.round_lakebase(6).project_id)
+        ) is None:
             return False
         from .round6_lifecycle import cleanup_round6
 
@@ -1809,24 +3077,6 @@ class GcpUninstall:
                                    force_token=token, state_dir=self.generation.root):
             print(line, flush=True)
         return True
-
-    @staticmethod
-    def _remove_credentials(workspace: Any, names: Mapping[str, Any]) -> list[str]:
-        """The run's two Unity Catalog credentials, the App's service credential first, as
-        `_remove_unity_catalog` removes them. One already gone is skipped."""
-
-        removed: list[str] = []
-        credential = names["app_service_credential"]
-        if _get_or_none(lambda: workspace.credentials.get_credential(credential)) is not None:
-            print(f"DELETE service credential {credential}", flush=True)
-            workspace.credentials.delete_credential(credential, force=True)
-            removed.append(f"service credential {credential}")
-        storage = names["storage_credential"]
-        if _get_or_none(lambda: workspace.storage_credentials.get(storage)) is not None:
-            print(f"DELETE storage credential {storage}", flush=True)
-            workspace.storage_credentials.delete(storage, force=True)
-            removed.append(f"storage credential {storage}")
-        return removed
 
     @staticmethod
     def _remove_app(workspace: Any, profile: str, name: str, client_id: str, *,
@@ -1841,35 +3091,24 @@ class GcpUninstall:
         if live.get("service_principal_client_id") != client_id:
             raise GcpSetupError(f"the Databricks App {name} isn't the one this installation made: "
                                 "it is left alone")
+        for key in ("active_deployment", "pending_deployment"):
+            deployment = live.get(key)
+            if deployment and _value(deployment, "source_code_path") is not None:
+                if (_workspace_path(_value(deployment, "source_code_path"))
+                        != app_source_path(manifest, name)):
+                    raise GcpSetupError("Databricks App has a different deployment source")
         print(f"DELETE Databricks App {name}", flush=True)
         deleted = _databricks(profile, "apps", "delete", name)
         if deleted.returncode != 0:
-            raise GcpSetupError(f"could not delete the Databricks App {name}: {_tail(deleted, 3)}")
+            detail = lifecycle._redact_databricks_secrets(_tail(deleted, 3))
+            raise GcpSetupError(f"could not delete the Databricks App {name}: {detail}")
         if _live_app(profile, name, final_check=True) is not None:
             raise GcpSetupError(f"Databricks App {name} still exists after delete; leaving its "
                                 "dependencies in place. Retry once the App is gone.")
-        source = f"/Workspace/Users/{manifest.databricks.user}/{name}"
-        if _get_or_none(lambda: workspace.workspace.get_status(source)) is not None:
-            workspace.workspace.delete(source, recursive=True)
         return True
 
-    @staticmethod
-    def _remove_unity_catalog(workspace: Any, names: dict[str, Any]) -> None:
-        if _get_or_none(lambda: workspace.catalogs.get(names["catalog"])) is not None:
-            print(f"DELETE catalog {names['catalog']}", flush=True)
-            workspace.catalogs.delete(names["catalog"], force=True)
-        credential = names["app_service_credential"]
-        if _get_or_none(lambda: workspace.credentials.get_credential(credential)) is not None:
-            workspace.credentials.delete_credential(credential, force=True)
-        for location in names["external_locations"].values():
-            if _get_or_none(lambda name=location: workspace.external_locations.get(name)):
-                workspace.external_locations.delete(location, force=True)
-        storage = names["storage_credential"]
-        if _get_or_none(lambda: workspace.storage_credentials.get(storage)) is not None:
-            workspace.storage_credentials.delete(storage, force=True)
-
     def _destroy(self) -> bool:
-        return destroy_infra(self.generation)
+        return destroy_infra(self.generation, guard=self._guard)
 
 
 __all__ = [
@@ -1889,6 +3128,7 @@ __all__ = [
     "TERRAFORM_ROOT",
     "UNSEALED_SETTINGS",
     "app_client_id",
+    "app_source_path",
     "backups_of",
     "cancel_batches",
     "check_cluster_state",

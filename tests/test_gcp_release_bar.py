@@ -317,6 +317,11 @@ def test_the_lease_check_refuses_a_checkout_without_a_gcp_installation(tmp_path:
 
 
 BACKUP_ID = "release-bar-r2-20260101t000000"
+BACKUP_SOURCE = "projects/example-project/locations/us-west1/clusters/r2-src"
+BACKUP_SOURCE_READ = ("GET", "/clusters/r2-src", ok({
+    "name": BACKUP_SOURCE, "state": "READY", "uid": "source-uid",
+    "labels": {"anti-demo-run-id": RUN, "managed-by": "terraform"},
+}))
 
 
 class FakeRecorder:
@@ -339,25 +344,29 @@ def _request_id(url: str) -> str:
 
 
 def test_the_backup_is_asked_for_once_with_the_installations_labels() -> None:
-    api, transport, _ = client([("POST", "/backups?backupId=", ok({
+    api, transport, _ = client([BACKUP_SOURCE_READ, ("POST", "/backups?backupId=", ok({
         "name": "projects/example-project/locations/us-west1/operations/op-1", "done": False}))])
     backup = _backup(api)
 
     backup.take()
 
-    method, url, body = transport.calls[0]
-    assert (method, len(transport.calls)) == ("POST", 1)
+    assert [call[0] for call in transport.calls] == ["GET", "POST"]
+    _, url, body = transport.calls[1]
+    nonce = _request_id(url).replace("-", "")
+    assert re.fullmatch("[0-9a-f]{32}", nonce)
     assert url.startswith("https://alloydb.googleapis.com/v1/projects/example-project/locations/"
-                          f"us-west1/backups?backupId={BACKUP_ID}&requestId=")
-    assert body == {"clusterName": "projects/example-project/locations/us-west1/clusters/r2-src",
-                    "type": "ON_DEMAND", "labels": {"anti-demo-run-id": RUN}}
+                          f"us-west1/backups?backupId={BACKUP_ID}-{nonce}&requestId=")
+    assert body == {"clusterName": BACKUP_SOURCE, "type": "ON_DEMAND",
+                    "labels": {"anti-demo-run-id": RUN, "anti-demo-backup-nonce": nonce,
+                               "managed-by": "release-bar",
+                               "anti-demo-purpose": "release-bar-backup"}}
     assert backup.requested and backup.recorder.started
     assert backup.recorder.args[-1].endswith("/v1/projects/example-project/locations/us-west1/"
                                              "operations/op-1")
 
 
 def test_a_refused_backup_says_so_in_googles_words() -> None:
-    api, _, _ = client([("POST", "/backups?backupId=",
+    api, _, _ = client([BACKUP_SOURCE_READ, ("POST", "/backups?backupId=",
                          error(403, "PERMISSION_DENIED", "alloydb.backups.create denied"))])
     backup = _backup(api)
 
@@ -368,7 +377,9 @@ def test_a_refused_backup_says_so_in_googles_words() -> None:
 
 def test_a_backup_queued_behind_another_operation_is_asked_again_under_one_request_id() -> None:
     api, transport, _ = client([
+        BACKUP_SOURCE_READ,
         ("POST", "/backups?backupId=", error(409, "ABORTED", "unable to queue the operation")),
+        BACKUP_SOURCE_READ,
         ("POST", "/backups?backupId=", ok({"name": "projects/example-project/locations/us-west1/"
                                                    "operations/op-2", "done": False})),
     ])
@@ -376,14 +387,15 @@ def test_a_backup_queued_behind_another_operation_is_asked_again_under_one_reque
 
     _backup(api, sleep=slept.append, clock=lambda: 0.0).take()
 
-    first, second = (url for _method, url, _body in transport.calls)
+    assert [call[0] for call in transport.calls] == ["GET", "POST", "GET", "POST"]
+    first, second = (url for method, url, _body in transport.calls if method == "POST")
     assert _request_id(first) == _request_id(second)
     assert slept == [gcp_backup.QUEUE_RETRY_SECONDS]
 
 
 def test_a_backup_still_queued_at_the_bound_is_refused() -> None:
     queued = error(409, "ABORTED", "unable to queue the operation")
-    api, _, _ = client([("POST", "/backups?backupId=", queued)] * 3)
+    api, _, _ = client([BACKUP_SOURCE_READ, ("POST", "/backups?backupId=", queued)] * 3)
     ticks = iter([0.0, 60.0, 200.0])
 
     with pytest.raises(LookupError, match="ABORTED"):
@@ -399,20 +411,31 @@ def test_a_backup_never_asked_for_is_never_looked_for() -> None:
 
 def _asked(backup: Any) -> Any:
     backup.requested = True
-    backup.recorder = SimpleNamespace(is_alive=lambda: False, ended=SimpleNamespace(
-        is_set=lambda: True))
+    backup.source_uid = "source-uid"
+    backup.recorder = SimpleNamespace(backup_uid="backup-uid", is_alive=lambda: False,
+                                      ended=SimpleNamespace(is_set=lambda: True))
     return backup
 
 
+def _backup_read(backup: Any) -> tuple[str, str, Response]:
+    return ("GET", f"/backups/{backup.backup_id}", ok({
+        "name": backup.backup_path, "uid": "backup-uid", "clusterName": BACKUP_SOURCE,
+        "clusterUid": "source-uid", "type": "ON_DEMAND", "state": "READY",
+        "labels": backup.labels,
+    }))
+
+
 def test_the_backup_is_deleted_and_waited_out() -> None:
-    api, transport, _ = client([
-        ("GET", f"/backups/{BACKUP_ID}", ok({"state": "READY"})),
-        ("DELETE", f"/backups/{BACKUP_ID}", ok({"name": "projects/example-project/locations/"
-                                                        "us-west1/operations/op-3", "done": True})),
-        ("GET", f"/backups/{BACKUP_ID}", GONE),
+    api, transport, _ = client([])
+    backup = _asked(_backup(api, sleep=lambda _s: None))
+    transport.script.extend([
+        _backup_read(backup),
+        ("DELETE", f"/backups/{backup.backup_id}", ok({
+            "name": "projects/example-project/locations/us-west1/operations/op-3", "done": True})),
+        ("GET", f"/backups/{backup.backup_id}", GONE),
     ])
 
-    assert _asked(_backup(api, sleep=lambda _s: None)).delete() == "backup deleted"
+    assert backup.delete() == "backup deleted"
     assert [method for method, _url, _body in transport.calls] == ["GET", "DELETE", "GET"]
 
 
@@ -425,13 +448,14 @@ def test_one_404_right_after_the_request_is_not_taken_for_no_backup() -> None:
 
 
 def test_a_delete_google_keeps_refusing_is_left_for_a_person() -> None:
-    api, _, _ = client([("GET", f"/backups/{BACKUP_ID}", ok({"state": "READY"})),
-                        *[("DELETE", f"/backups/{BACKUP_ID}",
-                           error(400, "FAILED_PRECONDITION", "backup is in use"))] * 3])
+    api, transport, _ = client([])
     ticks = iter([0.0, 10.0, 2000.0, 4000.0])
+    backup = _asked(_backup(api, sleep=lambda _s: None, clock=lambda: next(ticks)))
+    transport.script.extend([_backup_read(backup), ("DELETE", f"/backups/{backup.backup_id}",
+                             error(400, "FAILED_PRECONDITION", "backup is in use"))] * 3)
 
     with pytest.raises(SystemExit, match="delete it by hand"):
-        _asked(_backup(api, sleep=lambda _s: None, clock=lambda: next(ticks))).delete()
+        backup.delete()
 
 
 def test_the_recorder_follows_the_operation_and_keeps_googles_error() -> None:
@@ -788,7 +812,9 @@ def _removed(tmp_path: Path, *, backup: str | None = None, record: dict[str, Any
 
 def _plan(tmp_path: Path, **overrides: Any) -> Any:
     root = _removed(tmp_path)
-    return gone.plan_from_manifest(gcp_manifest(), root, **overrides)
+    manifest = gcp_manifest()
+    manifest.databricks.user = "demo@example.com"
+    return gone.plan_from_manifest(manifest, root, **overrides)
 
 
 def test_the_plan_takes_its_names_from_the_manifest_the_states_and_the_apps_record(
@@ -804,9 +830,10 @@ def test_the_plan_takes_its_names_from_the_manifest_the_states_and_the_apps_reco
         ("network", "anti-demo-test-net"), ("subnetwork", "anti-demo-test-subnet"),
         ("bucket", "example-anti-demo-bucket"), ("firewall", "anti-demo-test-internal"),
         ("router", "anti-demo-test-router"), ("global_address", "anti-demo-test-psa")}
-    assert plan.roles == ("anti_demo_test_address_labels",)
+    assert plan.roles == ("anti_demo_test_address_labels", "anti_demo_test_secret_labels")
     assert plan.names.app == "lakebase-anti-demo-rc"
     assert plan.names.app_client_id == "client-one"
+    assert plan.names.app_source == "/Workspace/Users/demo@example.com/lakebase-anti-demo-rc"
     assert plan.names.secret_scope == f"lakebase-anti-demo-rc-{RUN}"
     assert plan.names.projects is not None and len(plan.names.projects) == 7
     assert "install-r1" in plan.names.projects and "install-coordination" in plan.names.projects
@@ -825,6 +852,7 @@ def test_given_values_win_over_the_manifests(tmp_path: Path) -> None:
     # The record names another App, so its service principal says nothing about this one.
     assert plan.names.app_client_id is None
     assert plan.profile == "another-profile" and plan.scope.region == "us-east4"
+    assert plan.problems  # a census of a different target can't clear the recorded generation
 
 
 def test_a_state_that_cannot_be_read_is_unknown_never_gone(tmp_path: Path) -> None:
@@ -832,13 +860,14 @@ def test_a_state_that_cannot_be_read_is_unknown_never_gone(tmp_path: Path) -> No
     plan = gone.plan_from_manifest(gcp_manifest(), root)
 
     assert plan.problems == ("the names in terraform.tfstate.backup (JSONDecodeError)",)
-    assert plan.roles == ()
+    assert plan.roles == ("anti_demo_test_address_labels", "anti_demo_test_secret_labels")
 
 
 def _all_gone() -> list[tuple[str, str, Any]]:
     return [
         ("GET", "/locations/us-west1/clusters", ok({"clusters": []})),
         ("GET", "/locations/us-west1/backups", ok({"backups": []})),
+        ("GET", "/locations/us-west1/batches?", ok({})),
         ("GET", ":searchAllResources", ok({"results": []})),
         ("GET", "/global/addresses?filter", ok({"items": []})),
         ("GET", "/global/networks/anti-demo-test-net", GONE),
@@ -846,11 +875,18 @@ def _all_gone() -> list[tuple[str, str, Any]]:
         ("GET", "/b/example-anti-demo-bucket", GONE),
         ("GET", "/serviceAccounts/anti-demo-runner@", GONE),
         ("GET", "/serviceAccounts/anti-demo-spark@", GONE),
+        ("GET", "/secrets/r2-src-admin-password", GONE),
+        ("GET", "/secrets/r3-src-admin-password", GONE),
+        # Also used with custom prefixes in test_gcp_teardown_safety. The exact paths
+        # for a default install are asserted below, not just the common suffix.
+        *(("GET", f"-r5-runner-{number}{suffix}", GONE)
+          for number in (0, 1) for suffix in ("-pull", "-control", "", "")),
         ("GET", "/global/firewalls/anti-demo-test-internal", GONE),
         ("GET", "/routers/anti-demo-test-router", GONE),
         ("GET", "/global/addresses/anti-demo-test-psa", GONE),
         ("POST", ":getIamPolicy", ok({"bindings": []})),
         ("GET", "/roles/anti_demo_test_address_labels", GONE),
+        ("GET", "/roles/anti_demo_test_secret_labels", GONE),
     ]
 
 
@@ -882,6 +918,8 @@ def _replace(script: list[tuple[str, str, Any]], fragment: str, answer: Any) -> 
 
 
 def test_an_installation_that_is_all_gone_says_exactly_that(tmp_path: Path) -> None:
+    from test_gcp_uninstall import TERRAFORM_CLUSTERS
+
     api, transport, _ = client(_all_gone())
     run, commands = _cli()
 
@@ -891,8 +929,16 @@ def test_an_installation_that_is_all_gone_says_exactly_that(tmp_path: Path) -> N
     assert (code, lines[-1]) == (0, "ALL GONE")
     assert not transport.script  # every Google read was made, and no other
     assert {method for method, _url, _body in transport.calls} == {"GET", "POST"}
+    urls = [url for _method, url, _body in transport.calls]
+    for number in (0, 1):
+        runner = f"{TERRAFORM_CLUSTERS['r5']}-runner-{number}"
+        for path in (f"/topics/{runner}", f"/subscriptions/{runner}-pull",
+                     f"/secrets/{runner}-control", f"/zones/us-west1-b/instances/{runner}"):
+            assert sum(url.endswith(path) for url in urls) == 1
     asked = [" ".join(command) for command in commands]
     assert any("apps get lakebase-anti-demo-rc -p anti-demo-gcp-test" in item for item in asked)
+    assert any("workspace get-status /Workspace/Users/demo@example.com/lakebase-anti-demo-rc"
+               in item for item in asked)
     assert sum("postgres get-project projects/" in item for item in asked) == 7
     assert any(f"secrets list-secrets lakebase-anti-demo-rc-{RUN}" in item for item in asked)
     assert any("/unity-catalog/credentials/anti_demo_gcp_20261109_test_app" in item
@@ -920,20 +966,25 @@ def test_what_is_left_is_counted_once_each_by_kind_and_named(tmp_path: Path) -> 
         {"name": f"//alloydb.googleapis.com/{backups}/automated-1",
          "assetType": "alloydb.googleapis.com/Backup", "labels": {"anti-demo-run-id": RUN}},
     ]}))
-    script = _replace(script, "/global/networks/anti-demo-test-net", ok({"name": "net"}))
-    script = _replace(script, "/b/example-anti-demo-bucket", ok({"name": "bucket"}))
+    script = _replace(script, "/global/networks/anti-demo-test-net",
+                      ok({"name": "anti-demo-test-net"}))
+    script = _replace(script, "/b/example-anti-demo-bucket",
+                      ok({"name": "example-anti-demo-bucket"}))
     script = _replace(script, ":getIamPolicy", ok({"bindings": [
         {"role": "roles/alloydb.client", "members": [f"serviceAccount:anti-demo-app@{ACCOUNTS}"]},
         {"role": "roles/viewer", "members": ["user:someone@example.com"]}]}))
     # A deleted custom role reads `deleted` until Google purges it, and grants nothing.
     script = _replace(script, "/roles/anti_demo_test_address_labels",
-                      ok({"name": "role", "deleted": True}))
+                      ok({"name": "projects/example-project/roles/anti_demo_test_address_labels",
+                          "deleted": True}))
     script.append(("GET", "servicenetworking.googleapis.com/connections",
                    ok({"connections": [{"peering": "servicenetworking-googleapis-com"}]})))
     # What the search lists is read again by its full name: the runner, and the bucket, which its
     # sealed name reads a second time. The backup the backup list counted is not asked again.
-    script += [("GET", "/zones/us-west1-b/instances/r5-runner-0", ok({"status": "RUNNING"})),
-               ("GET", "/b/example-anti-demo-bucket", ok({"name": "bucket"}))]
+    script += [("GET", "/zones/us-west1-b/instances/r5-runner-0",
+                ok({"name": "r5-runner-0", "status": "RUNNING",
+                    "labels": {"anti-demo-run-id": RUN}})),
+               ("GET", "/b/example-anti-demo-bucket", ok({"name": "example-anti-demo-bucket"}))]
     api, transport, _ = client(script)
     run, _ = _cli()
 
@@ -1014,6 +1065,234 @@ def test_a_direct_read_that_fails_keeps_its_resource_counted_and_the_check_unkno
     assert "UNKNOWN the direct read of vms r5-runner-0 (PERMISSION_DENIED)" in lines
 
 
+@pytest.mark.parametrize(("collection", "suffix"), [("topics", ""), ("subscriptions", "-pull")])
+def test_unlabeled_first_apply_controls_and_a_backup_only_nat_address_block_the_bar(
+    tmp_path, collection, suffix,
+):
+    from test_gcp_uninstall import TERRAFORM_CLUSTERS
+
+    address = "anti-demo-test-nat-4"
+    backup = {"resources": [*STATE_BEFORE_DESTROY["resources"], {
+        "mode": "managed", "type": "google_compute_address", "name": "nat_extra",
+        "instances": [{"index_key": 2, "attributes": {"name": address, "region": "us-west1"}}],
+    }]}
+    root = _removed(tmp_path, backup=json.dumps(backup))
+    plan = gone.plan_from_manifest(gcp_manifest(), root)
+    name = f"{TERRAFORM_CLUSTERS['r5']}-runner-1{suffix}"
+    path = f"projects/example-project/{collection}/{name}"
+    script = _all_gone()
+    script.remove(("GET", f"-r5-runner-1{suffix}", GONE))
+    api, transport, _ = client([
+        ("GET", path, ok({"name": path})),
+        ("GET", f"/regions/us-west1/addresses/{address}", ok({"name": address})),
+        *script,
+    ])
+    census = gone.count(api, plan, run=_cli()[0])
+    assert not census.unknown and not transport.script
+    assert set(census.left) == {(collection, name), ("addresses", address)}
+    assert gone.report(census)[0] == 1
+
+
+@pytest.mark.parametrize(("live", "code"), [
+    ({"labels": {"anti-demo-run-id": "new-run"}}, 0),
+    ({"labels": {"anti-demo-run-id": RUN}}, 1),
+    ({"labels": {"anti-demo-run-id": RUN, "managed-by": "other"}}, 2),
+    ({"labels": {"anti-demo-run-id": RUN, "owner": "someone_else"}}, 2),
+    ({"name": "projects/other-project/zones/us-west1-b/instances/r5-runner-0",
+      "labels": {"anti-demo-run-id": "other-run"}}, 2),
+    ({"labels": {}}, 2), ({"labels": []}, 2), ({"name": "wrong"}, 2),
+])
+def test_a_search_hit_needs_current_ownership_evidence(tmp_path, live, code):
+    script = _searched({"name": RUNNER_ASSET, "assetType": "compute.googleapis.com/Instance",
+                        "labels": {"anti-demo-run-id": RUN}})
+    script.append(("GET", "/instances/r5-runner-0", ok({"name": "r5-runner-0", **live})))
+    api, transport, _ = client(script)
+    census = gone.count(api, _plan(tmp_path), run=_cli()[0])
+    assert gone.report(census)[0] == code and not transport.script
+    if code == 0:
+        assert census.gone  # the replacement is not the old index entry
+    assert all(method == "GET" or url.endswith(":getIamPolicy")
+               for method, url, _ in transport.calls)
+
+
+def test_same_short_name_in_two_zones_is_confirmed_before_deduplication(tmp_path):
+    other = RUNNER_ASSET.replace("us-west1-b", "us-east4-a")
+    labels = {"anti-demo-run-id": RUN}
+    script = _searched(*({"name": name, "assetType": "compute.googleapis.com/Instance",
+                          "labels": labels} for name in (other, RUNNER_ASSET, RUNNER_ASSET)))
+    api, transport, _ = client([
+        *script, ("GET", "/zones/us-east4-a/instances/r5-runner-0", GONE),
+        ("GET", "/zones/us-west1-b/instances/r5-runner-0",
+         ok({"name": "r5-runner-0", "labels": labels})),
+    ])
+    census = gone.count(api, _plan(tmp_path), run=_cli()[0])
+    assert not census.unknown and not transport.script
+    assert set(census.left) == {("vms", "r5-runner-0")}
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_a_numeric_project_in_an_index_hit_must_resolve_to_this_project(tmp_path, matching):
+    name = "projects/123456789012/secrets/old-control"
+    labels = {"anti-demo-run-id": RUN}
+    script = _searched({"name": f"//secretmanager.googleapis.com/{name}",
+                        "assetType": "secretmanager.googleapis.com/Secret", "labels": labels})
+    script.append(("GET", "cloudresourcemanager.googleapis.com/v1/projects/example-project",
+                   ok({"projectNumber": "123456789012" if matching else "999"})))
+    if matching:
+        script.append(("GET", name, ok({"name": name, "labels": labels})))
+    api, transport, _ = client(script)
+    census = gone.count(api, _plan(tmp_path), run=_cli()[0])
+    assert gone.report(census)[0] == (1 if matching else 2)
+    assert not transport.script
+    assert any(url.endswith(name) for _, url, _ in transport.calls) is matching
+
+
+def test_a_numeric_project_in_valid_secret_state_is_not_a_different_project(tmp_path):
+    name = "anti-demo-test-alloydb-password"
+    path = f"projects/123456789012/secrets/{name}"
+    backup = {"resources": [*STATE_BEFORE_DESTROY["resources"], {
+        "mode": "managed", "type": "google_secret_manager_secret", "name": "alloydb_password",
+        "instances": [{"attributes": {"secret_id": name, "name": path, "id": path,
+                                      "project": "example-project"}}],
+    }]}
+    root = _removed(tmp_path, backup=json.dumps(backup))
+    plan = gone.plan_from_manifest(gcp_manifest(), root, project_number=lambda: "123456789012")
+    assert not plan.problems
+    api, transport, _ = client([
+        *_all_gone(), ("GET", f"/secrets/{name}", ok({"name": path})),
+        ("GET", "cloudresourcemanager.googleapis.com/v1/projects/example-project",
+         ok({"projectNumber": "123456789012"})),
+    ])
+    census = gone.count(api, plan, run=_cli()[0])
+    assert not census.unknown and not transport.script
+    assert set(census.left) == {("secrets", name)}
+
+
+@pytest.mark.parametrize("different", [None, "state", "backup"])
+def test_both_states_and_live_backup_aliases_use_one_verified_project_number(
+    tmp_path, monkeypatch, capsys, different,
+):
+    number = "123456789012"
+    other = "111122223333"
+    current = other if different == "state" else number
+    old = other if different == "backup" else number
+    bucket = "example-anti-demo-bucket"
+    state = {"version": 4, "resources": [{
+        "mode": "managed", "type": "google_storage_bucket", "name": "installation",
+        "instances": [{"attributes": {
+            "name": bucket, "id": bucket, "location": "US-WEST1",
+            "project": "example-project", "project_number": int(current),
+        }}],
+    }]}
+    backup = json.dumps(STATE_BEFORE_DESTROY).replace(
+        "projects/example-project/", f"projects/{old}/")
+    root = _removed(tmp_path, backup=backup)
+    (root / "terraform.tfstate").write_text(json.dumps(state))
+    listing = _alloydb_backup("old-continuous", "r2-src", kind="CONTINUOUS")
+    for key in ("name", "clusterName"):
+        listing[key] = listing[key].replace("example-project", number)
+    script = _replace(_all_gone(), "/locations/us-west1/backups", ok({"backups": [listing]}))
+    role = "anti_demo_test_secret_labels"
+    script = _replace(script, f"/roles/{role}",
+                      ok({"name": f"projects/{number}/roles/{role}", "deleted": True}))
+    api, transport, _ = client([
+        ("GET", "cloudresourcemanager.googleapis.com/v1/projects/example-project",
+         ok({"projectId": "example-project", "projectNumber": number})),
+        *(script if not different else []),
+    ])
+    run, commands = _cli()
+    count = gone.count
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(gone, "gcp_client", lambda _project: api)
+    monkeypatch.setattr(gone, "count", lambda api, plan: count(api, plan, run=run))
+    code = gone.main([str(root), "--wait", "0"])
+    out = capsys.readouterr().out
+    assert "ALL GONE" not in out
+    if different:
+        assert code == 2 and "UNKNOWN the names in terraform.tfstate" in out
+        assert not commands and len(transport.calls) == 1
+    else:
+        assert code == 1 and "LEFT  alloydb_backups old-continuous" in out
+    assert not transport.script
+    assert sum(url.endswith("/projects/example-project") for _, url, _ in transport.calls) == 1
+
+
+def test_two_valid_terraform_states_must_still_have_the_same_lineage(tmp_path):
+    root = _removed(tmp_path, backup=json.dumps({**STATE_BEFORE_DESTROY, "lineage": "original"}))
+    state = root / "terraform.tfstate"
+    state.write_text('{"lineage":"original","resources":[]}')
+    assert not gone.plan_from_manifest(gcp_manifest(), root).problems
+    state.write_text('{"lineage":"different","resources":[]}')
+    plan = gone.plan_from_manifest(gcp_manifest(), root)
+    assert any("terraform.tfstate.backup" in problem for problem in plan.problems)
+
+
+@pytest.mark.parametrize(("key", "body", "refusal"), [
+    ("/locations/us-west1/clusters", {"clusters": [None]}, "INCOMPLETE_LIST"),
+    ("/locations/us-west1/backups", {"backups": [], "unreachable": ["us-west1"]},
+     "INCOMPLETE_LIST"),
+    (":searchAllResources", {"error": {"status": "PERMISSION_DENIED"}}, "PERMISSION_DENIED"),
+    ("/global/addresses?filter", {"items": {}}, "INCOMPLETE_LIST"),
+    ("/locations/us-west1/batches?", {"batches": [{"name": "adr4-proof"}]},
+     "UNKNOWN_BATCH_STATE"),
+    ("/locations/us-west1/batches?", {"batches": [{"name": "adr4-proof", "state": "UNKNOWN"}]},
+     "UNKNOWN_BATCH_STATE"),
+])
+def test_incomplete_google_evidence_is_unknown_in_the_independent_census(
+    tmp_path, key, body, refusal,
+):
+    api, transport, _ = client(_replace(_all_gone(), key, ok(body)))
+    census = gone.count(api, _plan(tmp_path), run=_cli()[0])
+    code, lines = gone.report(census)
+    assert code == 2 and lines[-1] != "ALL GONE" and not transport.script
+    assert len(census.unknown) == 1 and refusal in census.unknown[0]
+
+
+@pytest.mark.parametrize("state", ["FAILED", "SUCCEEDED", "CANCELLED", "PENDING", "RUNNING"])
+def test_unsealed_proof_batches_count_even_when_the_search_index_is_empty(tmp_path, state):
+    plan = _plan(tmp_path)
+    assert not plan.scope.lanes
+    batch = {"name": "projects/example-project/locations/us-west1/batches/adr4-proof",
+             "state": state, "labels": {"anti-demo-run-id": RUN, "anti-demo-round": "r4"}}
+    script = _replace(_all_gone(), "/locations/us-west1/batches?", ok({"batches": [batch]}))
+    api, transport, _ = client(script)
+    census = gone.count(api, plan, run=_cli()[0])
+    assert gone.report(census)[0] == 1 and set(census.left) == {("spark_batches", "adr4-proof")}
+    assert not transport.script
+    assert any(f"filter=labels.anti-demo-run-id+%3D+{RUN}" in url for _, url, _ in transport.calls)
+
+
+def test_a_wrong_role_tombstone_or_backup_owner_cannot_clear_the_run(tmp_path):
+    backup = _alloydb_backup("automated", "r2-src", run=RUN)
+    backup["labels"]["owner"] = "other"
+    script = _replace(_all_gone(), "/locations/us-west1/backups", ok({"backups": [backup]}))
+    script = _replace(script, "/roles/anti_demo_test_secret_labels",
+                      ok({"name": "projects/example-project/roles/different", "deleted": True}))
+    api, transport, _ = client(script)
+    census = gone.count(api, _plan(tmp_path), run=_cli()[0])
+    assert gone.report(census)[0] == 2 and not transport.script
+    assert any("backup list" in line for line in census.unknown)
+    assert any("custom role anti_demo_test_secret_labels" in line for line in census.unknown)
+
+
+def test_a_conflicting_filtered_range_is_unverified_not_gone(tmp_path):
+    address = {"name": "remaining-psa",
+               "labels": {"anti-demo-run-id": RUN, "managed-by": "other"}}
+    script = _replace(_all_gone(), "/global/addresses?filter", ok({"items": [address]}))
+    api, _, _ = client(script)
+    census = gone.count(api, _plan(tmp_path), run=_cli()[0])
+    assert gone.report(census)[0] == 2
+    assert any("global addresses (OWNERSHIP_CONFLICT)" in line for line in census.unknown)
+
+
+@pytest.mark.parametrize("policy", [{"error": "refused"}, {"bindings": {}}, {"bindings": [{}]}])
+def test_unreadable_project_bindings_are_not_an_empty_policy(tmp_path, policy):
+    api, _, _ = client(_replace(_all_gone(), ":getIamPolicy", ok(policy)))
+    census = gone.count(api, _plan(tmp_path), run=_cli()[0])
+    assert gone.report(census)[0] == 2
+    assert any("IAM policy (INVALID_POLICY)" in line for line in census.unknown)
+
+
 def _alloydb_backup(name: str, cluster: str, *, kind: str = "AUTOMATED",
                     run: str | None = None) -> dict[str, Any]:
     """One entry of AlloyDB's backup list: a continuous backup carries no labels at all."""
@@ -1089,6 +1368,40 @@ def test_this_installations_app_still_standing_is_left(tmp_path: Path) -> None:
     assert code == 1 and "LEFT  databricks_app lakebase-anti-demo-rc (present)" in lines
 
 
+@pytest.mark.parametrize(("answer", "code"), [
+    ((0, '{"path":"/Users/demo@example.com/lakebase-anti-demo-rc",'
+         '"object_type":"DIRECTORY"}', ""), 1),
+    ((1, "", "Error: Path (/Users/demo@example.com/lakebase-anti-demo-rc) doesn't exist."), 0),
+    ((1, "", "Error: Path (/Users/example@example.com/wrong) doesn't exist."), 2),
+    ((1, "", "Error: RESOURCE_DOES_NOT_EXIST or not authorized"), 2),
+    ((1, "", "Error: profile not found"), 2),
+    ((0, "not JSON", ""), 2), ((0, '{"path":"/Users/example/wrong"}', ""), 2),
+])
+def test_a_missing_app_does_not_clear_its_workspace_source(tmp_path, answer, code):
+    run, commands = _cli({"workspace get-status": answer})
+    api, _, _ = client(_all_gone())
+    plan = _plan(tmp_path)
+    census = gone.count(api, plan, run=run)
+    assert gone.report(census)[0] == code
+    if code == 1:
+        assert set(census.left) == {("databricks_app_source", plan.names.app_source)}
+    assert [command[1:4] for command in commands if command[1] == "workspace"] == [
+        ["workspace", "get-status", plan.names.app_source]]
+    assert not any("delete" in command for command in commands)
+
+
+def test_a_deployable_app_without_a_source_principal_is_unverified(tmp_path):
+    from test_gcp_uninstall import sealed_rounds_manifest
+
+    root = _removed(tmp_path, record={"name": "demo", "created": True, "client_id": "app-client"})
+    manifest = sealed_rounds_manifest()
+    manifest.databricks.user = ""
+    plan = gone.plan_from_manifest(manifest, root)
+    assert not plan.names.app_source and any("workspace user" in s for s in plan.problems)
+    api, _, _ = client(_all_gone())
+    assert gone.report(gone.count(api, plan, run=_cli()[0]))[0] == 2
+
+
 @pytest.mark.parametrize("answer", [
     (0, "{}", ""), (0, "null", ""), (0, "[]", ""), (0, "not-json", ""),
     (0, '{"service_principal_client_id":42}', ""),
@@ -1126,7 +1439,29 @@ def test_a_pre_app_archive_can_still_prove_absence(tmp_path):
     (root / "app.json").unlink()
     plan = gone.plan_from_manifest(gcp_manifest(), root)
     api, _, _ = client(_all_gone())
-    assert gone.count(api, plan, run=_cli()[0]).gone
+    run, commands = _cli()
+    assert gone.count(api, plan, run=run).gone
+    assert not any(cmd[1] in ("apps", "workspace") for cmd in commands)
+
+
+def test_workspace_source_uses_the_original_setup_identity_and_rejects_a_mixed_record(tmp_path):
+    from dataclasses import replace
+
+    from test_gcp_uninstall import _stopped_record
+
+    manifest = gcp_manifest()
+    manifest.databricks.user = "demo@example.com"
+    root = _removed(tmp_path)
+    save_manifest(manifest, root / "manifest.json")
+    record = replace(_stopped_record(), run_id=manifest.run_id, zone=manifest.gcp.zone,
+                     databricks_user=manifest.databricks.user)
+    record.write(root / "provision.json")
+    plan = gone.plan_from_manifest(manifest, root)
+    assert not plan.problems and "provision.json" in plan.sources
+    assert plan.names.app_source == "/Workspace/Users/demo@example.com/lakebase-anti-demo-rc"
+    replace(record, databricks_user="other@example.com").write(root / "provision.json")
+    mixed = gone.plan_from_manifest(manifest, root)
+    assert any("provision.json" in problem for problem in mixed.problems)
 
 
 @pytest.mark.parametrize(("message", "code"), [
@@ -1139,6 +1474,7 @@ def test_the_job_absence_must_be_unambiguous_and_for_the_sealed_id(tmp_path, mes
 
     root = _removed(tmp_path, record={"name": "demo", "created": True, "client_id": "app-client"})
     manifest = sealed_rounds_manifest()
+    manifest.databricks.user = "demo@example.com"
     manifest.round4.source_repair_job_id = "123"
     api, _, _ = client(_all_gone())
     run, _ = _cli({"jobs/get?job_id=123": (1, "", message)})
@@ -1152,7 +1488,7 @@ def test_a_corrupt_state_makes_the_whole_check_unknown(tmp_path: Path) -> None:
     root = _removed(tmp_path, backup="{ not json")
     plan = gone.plan_from_manifest(gcp_manifest(), root)
     script = [entry for entry in _all_gone()
-              if not any(name in entry[1] for name in ("internal", "router", "psa", "/roles/"))]
+              if not any(name in entry[1] for name in ("internal", "router", "psa"))]
     api, _, _ = client(script)
     run, _ = _cli()
 
@@ -1244,6 +1580,35 @@ def test_a_checkout_is_read_from_its_live_generation_or_else_its_newest_archive(
     empty.mkdir()
     with pytest.raises(LookupError, match="holds no GCP generation"):
         gone.locate(str(empty))
+
+
+@pytest.mark.parametrize("name", [".anti-demo-gcp", ".anti-demo-gcp.removed-20260102-000000"])
+def test_an_incomplete_generation_does_not_silently_select_a_previous_archive(
+    tmp_path, monkeypatch, name,
+):
+    _removed(tmp_path)
+    newest = tmp_path / name
+    newest.mkdir()
+    (newest / "provision.json").write_text("{}")
+    monkeypatch.setattr(gone, "gcp_client", lambda *_: pytest.fail("asked for the wrong run"))
+    assert gone.main([str(tmp_path)]) == 2
+
+
+def test_missing_terraform_state_and_backup_cannot_clear_a_manifest(tmp_path):
+    root = _install(tmp_path, gcp_manifest())
+    plan = gone.plan_from_manifest(gcp_manifest(), root)
+    assert any("neither Terraform state nor backup" in problem for problem in plan.problems)
+    api, _, _ = client(_all_gone())
+    assert gone.report(gone.count(api, plan, run=_cli()[0]))[0] == 2
+
+
+def test_cli_refuses_to_clear_a_different_region_before_live_reads(tmp_path, monkeypatch, capsys):
+    root = _removed(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(gone, "gcp_client", lambda *_: pytest.fail("redirected the inventory"))
+    assert gone.main([str(root), "--region", "us-east4"]) == 2
+    out = capsys.readouterr().out
+    assert "UNKNOWN" in out and "region" in out and "ALL GONE" not in out
 
 
 def test_a_bare_run_id_without_its_project_is_refused(tmp_path: Path, capsys) -> None:

@@ -85,11 +85,13 @@ from .manifest import (
     PROJECT_ROOT,
     DatabricksManifest,
     DemoManifest,
+    Round4Resources,
     RoundEnvironmentSeal,
     apply_manifest_environment,
     load_manifest,
     save_manifest,
 )
+from .model_score import ModelScoreContract
 from .models import RoundId
 from .reconcile import GCP_LOSS_GUIDANCE, GCP_RESUME_COMMAND, PRESENCE_MISSING, PRESENCE_PRESENT
 from .targets import ConnectionMaterial
@@ -356,7 +358,7 @@ def inputs_from_manifest(manifest: DemoManifest, generation: Generation) -> GcpI
 # --- The Google side's identity and client --------------------------------------------------------
 
 
-def gcp_client(inputs: GcpInputs) -> GcpClient:
+def gcp_client(inputs: GcpInputs, *, before_write: Callable[[], None] | None = None) -> GcpClient:
     """The operator's Google client: `gcloud auth login`, no service account key.
 
     It waits a throttle out for minutes, a WAIT line for each pause (`THROTTLE_WAIT_SECONDS`),
@@ -366,6 +368,7 @@ def gcp_client(inputs: GcpInputs) -> GcpClient:
 
     return GcpClient(inputs.project_id, token_source=gcloud_token_source(),
                      throttle_waits=THROTTLE_WAIT_SECONDS,
+                     before_write=before_write,
                      report=lambda line: print(line, flush=True))
 
 
@@ -884,24 +887,32 @@ def gs(bucket: str, prefix: str, path: str = "") -> str:
 
 
 def _absent(error: BaseException) -> bool:
-    # Any of the SDK's NotFound family is absent, whatever it says (the Azure installer's rule).
+    """Only an unambiguous SDK NotFound. A denial can say 'does not exist', and a 404
+    can deliberately conceal a resource the user cannot see."""
+
     from databricks.sdk.errors import NotFound
 
-    if isinstance(error, NotFound):
-        return True
-    text = f"{type(error).__name__} {error}".lower()
-    return any(marker in text for marker in ("notfound", "not found", "does not exist",
-                                              "doesn't exist", "resourcedoesnotexist",
-                                              "resource_does_not_exist"))
+    if not isinstance(error, NotFound):
+        return False
+    code = str(error.error_code or "").upper()
+    if code and not code.endswith(("NOT_FOUND", "DOES_NOT_EXIST")):
+        return False
+    text = " ".join(str(error).casefold().split())
+    return not (re.search(r"\bor\b(?! is deleted\b)", text) or any(word in text for word in (
+        "permission", "denied", "access", "privilege", "forbidden", "unauthoriz", "not authoriz",
+        "unauthenticated", "not allowed", "profile ", "default auth", "no api found")))
 
 
 def _get_or_none(read: Callable[[], Any]) -> Any:
     try:
-        return read()
-    except Exception as error:  # the SDK's NotFound, or a gateway's 404 in its words
+        resource = read()
+    except Exception as error:
         if _absent(error):
             return None
         raise
+    if resource is None:
+        raise GcpSetupError("Databricks returned an empty lookup; cannot verify absence")
+    return resource
 
 
 def _validated(create: Callable[[], Any], what: str, *, sleep: Callable[[float], None] = time.sleep,
@@ -1000,13 +1011,19 @@ def ensure_unity_catalog(
         catalog=names["catalog"], app_service_credential=names["app_service_credential"])})
 
 
-#: What every App this installer makes says about itself (`databricks apps create --description`).
+#: Older Apps have just this description. It is not proof of which installation made them.
 APP_DESCRIPTION = "Lakebase: The Anti-Demo (GCP edition)"
 
 
+def _app_description(manifest: DemoManifest) -> str:
+    # Send the identity *with* create. Setting it afterwards would also mark the winner of a
+    # concurrent create, or lose the only proof when the CLI times out waiting for compute.
+    return f"{APP_DESCRIPTION} [installation={manifest.installation_id}; run={manifest.run_id}]"
+
+
 def app_made_by_installation(live: Mapping[str, Any], manifest: DemoManifest) -> bool:
-    """Whether a live App is the one this installation asked for, though its create never said so
-    (the Azure installer's rule: this user, this description, after this installation began)."""
+    """Proof for an unconfirmed create, shared with uninstall. Two installations by the same
+    user can race for the same name within seconds. Never infer ownership from time alone."""
 
     try:
         created = datetime.fromisoformat(str(live.get("create_time") or ""))
@@ -1017,8 +1034,9 @@ def app_made_by_installation(live: Mapping[str, Any], manifest: DemoManifest) ->
     user = manifest.databricks.user.strip().casefold()
     return (
         bool(user)
+        and bool(manifest.installation_id and manifest.run_id and live.get("name"))
         and str(live.get("creator") or "").strip().casefold() == user
-        and live.get("description") == APP_DESCRIPTION
+        and live.get("description") == _app_description(manifest)
         and created >= manifest.created_at - timedelta(minutes=1)
     )
 
@@ -1103,7 +1121,11 @@ def ensure_app(generation: Generation, profile: str, app_name: str, manifest: De
         detail = lifecycle._redact_databricks_secrets(_tail(found, 3))
         raise GcpSetupError(f"could not read the Databricks App {app_name}: {detail}")
 
-    def adopt(app: Mapping[str, Any]) -> str:
+    def confirm(app: Mapping[str, Any]) -> str:
+        if not app_made_by_installation(app, manifest):
+            raise GcpSetupError(f"cannot verify the pending create of Databricks App {app_name}; "
+                                "this installation didn't make it or its ownership marker is "
+                                "missing. Verify the original app.json before retrying.")
         client_id = app["service_principal_client_id"]
         _private(record_path, json.dumps({"name": app_name, "created": True,
                                           "client_id": client_id}) + "\n")
@@ -1111,12 +1133,11 @@ def ensure_app(generation: Generation, profile: str, app_name: str, manifest: De
 
     existing = live_app()
     if existing is not None:
+        # A confirmed client ID outlives edits to the description and predates the marker.
         if record.get("client_id"):
             return existing["service_principal_client_id"]
-        if record.get("creation_pending") and app_made_by_installation(existing, manifest):
-            print(f"ADOPT Databricks App {app_name}: this installation made it, though its "
-                  "create didn't confirm", flush=True)
-            return adopt(existing)
+        if record.get("creation_pending"):
+            return confirm(existing)
         remedy = ("verify the installation's app.json before retrying" if record or expected
                   else "set DATABRICKS_APP_NAME to another")
         raise GcpSetupError(f"a Databricks App named {app_name} already exists and this "
@@ -1124,20 +1145,27 @@ def ensure_app(generation: Generation, profile: str, app_name: str, manifest: De
     if expected:
         raise GcpSetupError(f"the recorded Databricks App {app_name} is missing; a replacement "
                             "would have a different client ID")
+    if not manifest.installation_id or not manifest.run_id or not manifest.databricks.user.strip():
+        raise GcpSetupError("cannot create a Databricks App without the installation identity")
     if not record:
         _private(record_path, json.dumps({"name": app_name, "creation_pending": True}) + "\n")
     print(f"CREATE Databricks App {app_name} (its compute starts now)", flush=True)
-    created = run(["databricks", "apps", "create", app_name, "--description", APP_DESCRIPTION,
-                   "-p", profile, "-o", "json"],
+    created = run(["databricks", "apps", "create", app_name, "--description",
+                   _app_description(manifest), "-p", profile, "-o", "json"],
                   capture_output=True, text=True, timeout=1800, check=False)
-    if created.returncode != 0:
-        made = live_app()
-        if made is not None and app_made_by_installation(made, manifest):
-            print(f"ADOPT Databricks App {app_name}: `apps create` failed after making it "
-                  f"({_tail(created, 8).replace(chr(10), ' | ')})", flush=True)
-            return adopt(made)
-        raise GcpSetupError(f"could not create the Databricks App {app_name}: {_tail(created, 8)}")
-    return adopt(checked_app(created))
+    if created.returncode == 0:
+        made = checked_app(created)
+        if all(made.get(key) for key in ("name", "description", "creator", "create_time")):
+            return confirm(made)
+        # A partial create response can identify the principal without echoing the description.
+        # Read the marker back, but never accept a different principal from that second read.
+        expected.add(made["service_principal_client_id"])
+    made = live_app()
+    if made is None:
+        detail = ("missing after create" if created.returncode == 0
+                  else lifecycle._redact_databricks_secrets(_tail(created, 8)))
+        raise GcpSetupError(f"could not create the Databricks App {app_name}: {detail}")
+    return confirm(made)
 
 
 #: Round 4's Delta source as the Spark lane's open-source reader (delta-spark 3.3.2 on Serverless
@@ -1196,6 +1224,7 @@ class _FeatureDropRefused(GcpSetupError):
 def make_source_readable(
     profile: str, warehouse_id: str, table: str, *,
     echo: Callable[[str], None] = lambda line: print(line, flush=True),
+    before_alter: Callable[[], None] | None = None,
 ) -> tuple[str, ...]:
     """Drop each reader feature the Spark lane's open-source Delta reader can't read from Round 4's
     source, Azure's `azure_lanes_setup.make_source_readable` for this lane's reader.
@@ -1206,6 +1235,8 @@ def make_source_readable(
 
     dropped = unreadable_features(profile, warehouse_id, table)
     for feature in dropped:
+        if before_alter is not None:
+            before_alter()
         echo(f"ALTER Round 4's source: drop {feature}, which the Spark lane's open-source Delta "
              "reader can't read")
         try:
@@ -1221,8 +1252,90 @@ def make_source_readable(
     return dropped
 
 
+def _verify_round4_identity(
+    manifest: DemoManifest, names: Mapping[str, str], warehouse_id: str,
+) -> None:
+    """Check the run-derived targets even when the source itself is already gone."""
+
+    principal = manifest.databricks.user
+    catalog = _gcp(manifest).unity_catalog
+    if (not principal.strip() or catalog is None or names["catalog"] != catalog.catalog
+            or catalog.catalog != uc_names(manifest.run_id)["catalog"]):
+        raise GcpSetupError("cannot verify Round 4's setup principal and run-owned catalog")
+    sealed = manifest.round4
+    if sealed is None:
+        return
+    lakebase = manifest.round_lakebase(4)
+    expected = {
+        "setup_principal": principal, "warehouse_id": warehouse_id,
+        "source_table_full_name": names["source_table"], "storage_schema": names["storage_schema"],
+        "synced_table_id": names["synced_table_id"],
+        "synced_table_resource_name": names["resource_name"],
+        "branch": names["branch"], "endpoint_name": names["endpoint_name"],
+        "project_uid": lakebase.project_uid, "branch_uid": lakebase.branch_uid,
+        "physical_database": lifecycle.ROUND4_DATABASE, "physical_schema": names["online_schema"],
+        "physical_table": lifecycle.ROUND4_SYNCED_TABLE,
+    }
+    for key, value in expected.items():
+        if getattr(sealed, key) != value:
+            raise GcpSetupError(f"Round 4 {key} differs from its seal; not repairing")
+    contract = ModelScoreContract(
+        pipeline_id=sealed.pipeline_id, source_table=sealed.source_table_full_name,
+        synced_table=f"{sealed.physical_database}.{sealed.physical_schema}.{sealed.physical_table}")
+    if (contract.sha256 != sealed.contract_sha256 or not sealed.synced_table_uid.strip()
+            or not re.fullmatch(r"[A-Za-z0-9-]+", sealed.pipeline_id)):
+        raise GcpSetupError("Round 4's sealed pipeline or sync contract changed; not repairing")
+
+
+def _verify_source_schema(manifest: DemoManifest, workspace: Any, names: Mapping[str, str]) -> None:
+    name = f"{names['catalog']}.{names['source_schema']}"
+    lifecycle._validate_round4_uc_object(
+        workspace.schemas.get(name).as_dict(), full_name=name,
+        setup_principal=manifest.databricks.user, label="source schema")
+
+
+@dataclass(frozen=True)
+class _Round4Source:
+    kind: str
+    table_id: str
+    location: str
+
+
+def _round4_source(
+    manifest: DemoManifest, workspace: Any, names: Mapping[str, str], outputs: Mapping[str, Any],
+) -> _Round4Source | None:
+    """Only the installer's external table or its original managed predecessor. Snapshot the
+    UC ID too: a table at this name after the Managed Sync wait may be a replacement."""
+
+    name = names["source_table"]
+    table = _get_or_none(lambda: workspace.tables.get(name))
+    if table is None:
+        return None
+    item = table.as_dict()
+    kind = item.get("table_type")
+    if kind not in ("EXTERNAL", "MANAGED"):
+        raise GcpSetupError(f"Round 4's source {name} has unknown type {kind!r}; not repairing")
+    lifecycle._validate_round4_uc_object(
+        item, full_name=name, setup_principal=manifest.databricks.user, label="source table")
+    location = str(item.get("storage_location") or "").rstrip("/")
+    if kind == "EXTERNAL":
+        owned = location == round4_source_location(manifest, outputs)
+    else:
+        prefix = str(_output(outputs, "bucket_prefixes")["r4_source"])
+        root = gs(_gcp(manifest).bucket, prefix, names["source_schema"])
+        owned = re.fullmatch(
+            re.escape(root) + r"__unitystorage/schemas/[\w-]+/tables/[\w-]+", location) is not None
+    if (not owned or item.get("data_source_format") != "DELTA" or not item.get("table_id")
+            or item.get("catalog_name", names["catalog"]) != names["catalog"]
+            or item.get("schema_name", names["source_schema"]) != names["source_schema"]
+            or item.get("name", lifecycle.ROUND4_SOURCE_TABLE) != lifecycle.ROUND4_SOURCE_TABLE):
+        raise GcpSetupError(f"Round 4's source {name} has an unexpected identity or location")
+    return _Round4Source(kind, item["table_id"], location)
+
+
 def prepare_round4_source(
-    manifest: DemoManifest, warehouse_id: str, outputs: Mapping[str, Any]
+    manifest: DemoManifest, warehouse_id: str, outputs: Mapping[str, Any], *,
+    workspace: Any | None = None,
 ) -> None:
     """Round 4's Delta source, made under the bucket's `r4_source` prefix before Round 4's setup.
 
@@ -1240,14 +1353,23 @@ def prepare_round4_source(
     is off for the schema, as on Azure.
     """
 
+    from databricks.sdk import WorkspaceClient
+
     names = lifecycle._round4_names(manifest)
+    _verify_round4_identity(manifest, names, warehouse_id)
     gcp = _gcp(manifest)
     catalog, schema = names["catalog"], names["source_schema"]
     schema_location = gs(gcp.bucket, str(_output(outputs, "bucket_prefixes")["r4_source"]), schema)
     table_location = round4_source_location(manifest, outputs)
     profile = manifest.databricks.profile
+    if workspace is None:
+        workspace = WorkspaceClient(profile=profile)
+    # IF NOT EXISTS can also succeed on somebody else's object. Verify before either ALTER.
+    lifecycle._sql_statement(
+        profile, warehouse_id,
+        f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.`{schema}` MANAGED LOCATION '{schema_location}'")
+    _verify_source_schema(manifest, workspace, names)
     for statement in (
-        f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.`{schema}` MANAGED LOCATION '{schema_location}'",
         f"ALTER SCHEMA `{catalog}`.`{schema}` DISABLE PREDICTIVE OPTIMIZATION",
         f"""CREATE TABLE IF NOT EXISTS `{catalog}`.`{schema}`.`{lifecycle.ROUND4_SOURCE_TABLE}` (
   entity_id STRING NOT NULL,
@@ -1260,18 +1382,88 @@ LOCATION '{table_location}'
 TBLPROPERTIES ({ROUND4_SOURCE_PROPERTIES})""",
     ):
         lifecycle._sql_statement(profile, warehouse_id, statement)
-    make_source_readable(profile, warehouse_id, names["source_table"])
+    source = _round4_source(manifest, workspace, names, outputs)
+    if source is None or source.kind != "EXTERNAL":
+        raise GcpSetupError("Round 4's external Delta source could not be verified after CREATE")
 
+    def check_source() -> None:
+        if _round4_source(manifest, workspace, names, outputs) != source:
+            raise GcpSetupError("Round 4's source changed during setup; not altering it")
 
-def _table_type(table: Any) -> str:
-    kind = getattr(table, "table_type", None)
-    return str(getattr(kind, "value", kind) or "")
+    make_source_readable(profile, warehouse_id, names["source_table"], before_alter=check_source)
 
 
 def _drop_refused(message: str) -> bool:
     """Only a known Delta retention refusal, not a mention of SQL or a failed submission."""
 
-    return "[DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD]" in message
+    return ("[DELTA_FEATURE_DROP_WAIT_FOR_RETENTION_PERIOD]" in message
+            and not re.search("permission|denied|forbidden|not authorized", message, re.I))
+
+
+def _owned_round4_pipeline(
+    workspace: Any, names: dict[str, str], sealed: Round4Resources,
+) -> bool:
+    """False only if gone. The SDK's typed pipeline drops the Managed Sync sink, so read
+    the full definition through its API client. The creator alone is not the current owner."""
+
+    pipeline = sealed.pipeline_id
+    live = _get_or_none(lambda: workspace.api_client.do("GET", f"/api/2.0/pipelines/{pipeline}"))
+    if live is None:
+        return False
+    principal = sealed.setup_principal
+    if (not isinstance(live, dict) or "error" in live or "error_code" in live
+            or not isinstance(live.get("spec"), dict)
+            or live["spec"].get("id", pipeline) != pipeline
+            or live.get("run_as_user_name", principal) != principal):
+        raise GcpSetupError(f"cannot verify Round 4 pipeline {pipeline}")
+    lifecycle._validate_round4_pipeline(
+        live, pipeline_id=pipeline, synced_table_uid=sealed.synced_table_uid,
+        setup_principal=principal, names=names)
+    acl = workspace.pipelines.get_permissions(pipeline).as_dict()
+    owners = [(entry, grant) for entry in acl.get("access_control_list", [])
+              for grant in entry.get("all_permissions", [])
+              if grant.get("permission_level") == "IS_OWNER"]
+    identity = "user_name" if "@" in principal else "service_principal_name"
+    owner, grant = owners[0] if len(owners) == 1 else ({}, {})
+    identities = {key: owner[key] for key in ("user_name", "service_principal_name", "group_name")
+                  if owner.get(key) is not None}
+    if (acl.get("object_id", pipeline) not in (pipeline, f"/pipelines/{pipeline}")
+            or identities != {identity: principal}
+            or grant.get("inherited", False) is not False or grant.get("inherited_from_object")):
+        raise GcpSetupError(f"cannot verify Round 4 pipeline {pipeline}'s current owner")
+    return True
+
+
+def _verify_round4_reset(
+    manifest: DemoManifest, workspace: Any, names: dict[str, str], sealed: Round4Resources,
+) -> bool:
+    """Validate the entire delete chain before touching it. Return whether the sync still stands.
+    Deleting the synced table can implicitly delete its pipeline as well as its UC sink."""
+
+    _verify_source_schema(manifest, workspace, names)
+    lifecycle._validate_round4_project_and_branch(
+        manifest, names, workspace.postgres.get_project(names["project"]).as_dict(),
+        workspace.postgres.get_branch(names["branch"]).as_dict(), sealed=sealed)
+    # SyncedTable has no owner. Its immutable ID and status identify the sealed sync even
+    # when GCP omits spec; the UC table and the pipeline supply independent owner evidence.
+    sink = _get_or_none(lambda: workspace.tables.get(names["synced_table_id"]))
+    pipeline = _owned_round4_pipeline(workspace, names, sealed)
+    sync = _get_or_none(lambda: workspace.postgres.get_synced_table(names["resource_name"]))
+    if sync is None and sink is None:
+        return False
+    if sync is None or sink is None or not pipeline:
+        raise GcpSetupError("Round 4's synced table, UC sink and pipeline disagree; not resetting")
+    payload = sync.as_dict()
+    lifecycle._validate_round4_synced_table(manifest, payload, names, sealed=sealed)
+    existing_pipeline = (payload.get("spec") or {}).get("existing_pipeline_id")
+    if existing_pipeline not in (None, "", sealed.pipeline_id):
+        raise GcpSetupError("Round 4's synced table refers to another pipeline")
+    item = lifecycle._validate_round4_uc_object(
+        sink.as_dict(), full_name=names["synced_table_id"],
+        setup_principal=sealed.setup_principal, label="synced table")
+    if item.get("pipeline_id") != sealed.pipeline_id:
+        raise GcpSetupError("Round 4's UC sink belongs to another pipeline")
+    return True
 
 
 def repair_round4_source(
@@ -1306,38 +1498,40 @@ def repair_round4_source(
     database API.
     """
 
-    from databricks.sdk.errors import NotFound
-
     names = lifecycle._round4_names(manifest)
+    _verify_round4_identity(manifest, names, warehouse_id)
     source = names["source_table"]
     sealed = manifest.round4
-    if sealed is not None and (sealed.source_table_full_name != source
-                               or sealed.synced_table_resource_name != names["resource_name"]):
-        raise GcpSetupError("Round 4's source or synced table differs from its seal; not repairing")
-    try:
-        table = workspace.tables.get(source)
-    except NotFound:  # A failed lookup mentioning e.g. a missing profile is not a missing table.
+    table = _round4_source(manifest, workspace, names, outputs)
+    if table is None:
         if sealed is None:
             return manifest
         echo(f"REPAIR Round 4's source {source} is gone, though Round 4 is sealed on it: a reset "
              "stopped part way; finishing it")
-        return _reset_round4(manifest, workspace, names, warehouse_id=warehouse_id,
+        return _reset_round4(manifest, workspace, names, table, outputs,
                              generation=generation, echo=echo, sleep=sleep, clock=clock)
-    kind = _table_type(table)
-    if kind not in {"MANAGED", "EXTERNAL"}:
-        raise GcpSetupError(f"Round 4's source {source} has unknown type {kind!r}; not repairing")
+    if table.kind == "MANAGED" and sealed is None:
+        raise GcpSetupError("Round 4's managed source is unsealed; cannot verify a safe reset")
+
+    def check_source() -> None:
+        if table.kind == "MANAGED" and sealed is not None:
+            _verify_round4_reset(manifest, workspace, names, sealed)
+        if _round4_source(manifest, workspace, names, outputs) != table:
+            raise GcpSetupError("Round 4's source changed during repair; not altering it")
+
     refusal = ""
     try:
-        make_source_readable(manifest.databricks.profile, warehouse_id, source, echo=echo)
+        make_source_readable(manifest.databricks.profile, warehouse_id, source, echo=echo,
+                             before_alter=check_source)
     except _FeatureDropRefused as error:
-        if kind == "EXTERNAL":
+        if table.kind == "EXTERNAL":
             raise GcpSetupError(
                 f"Delta history still requires an unreadable feature on {source}. "
                 "Keep the source and its files. Wait for the retention period to pass and "
                 "retry setup; recreating the table at the same location would not fix it."
             ) from error
         refusal = str(error).strip()
-    if kind != "MANAGED":
+    if table.kind != "MANAGED":
         return manifest
     target = round4_source_location(manifest, outputs)
     why = (f"is a MANAGED table, which this metastore makes catalog-managed and the Spark "
@@ -1346,16 +1540,17 @@ def repair_round4_source(
     if refusal:
         why += f" (the drop of its unreadable features failed too: {refusal.splitlines()[0][:300]})"
     echo(f"REPAIR Round 4's source {source} {why}: resetting Round 4")
-    return _reset_round4(manifest, workspace, names, warehouse_id=warehouse_id,
+    return _reset_round4(manifest, workspace, names, table, outputs,
                          generation=generation, echo=echo, sleep=sleep, clock=clock)
 
 
 def _reset_round4(
     manifest: DemoManifest,
     workspace: Any,
-    names: Mapping[str, str],
+    names: dict[str, str],
+    source: _Round4Source | None,
+    outputs: Mapping[str, Any],
     *,
-    warehouse_id: str,
     generation: Generation,
     echo: Callable[[str], None],
     sleep: Callable[[float], None],
@@ -1366,14 +1561,42 @@ def _reset_round4(
     and saved. In that order, so a run that stops part way leaves the seal naming whatever is
     left, and the next run's repair finishes the reset."""
 
-    _delete_round4_synced_table(workspace, names["resource_name"], echo=echo, sleep=sleep,
-                                clock=clock)
-    # The pipeline is supposed to go with its synced table, and the seal is the only record of
-    # its ID, so it's checked (and deleted if it outlived the table) before the seal is cleared.
-    lifecycle._delete_round4_pipeline(manifest)
-    echo(f"DROP  Round 4's source {names['source_table']}")
-    lifecycle._sql_statement(manifest.databricks.profile, warehouse_id,
-                             f"DROP TABLE IF EXISTS {_quoted(names['source_table'])}")
+    sealed = manifest.round4
+    if sealed is None or (source is not None and source.kind != "MANAGED"):
+        raise GcpSetupError("cannot reset an unsealed Round 4 or its external source")
+
+    def check_source() -> None:
+        if _round4_source(manifest, workspace, names, outputs) != source:
+            raise GcpSetupError("Round 4's source changed during reset; not dropping it")
+
+    sync = _verify_round4_reset(manifest, workspace, names, sealed)
+    check_source()
+    if sync:
+        _delete_round4_synced_table(workspace, sealed, echo=echo, sleep=sleep, clock=clock)
+        check_source()
+    # Recheck an orphan at the actual delete: the table wait can take ten minutes. Do not use
+    # the CLI's optional GET here: it treats some permissions failures as "does not exist".
+    if _owned_round4_pipeline(workspace, names, sealed):
+        echo(f"DELETE Round 4 pipeline {sealed.pipeline_id}; it outlived its synced table")
+        try:
+            workspace.pipelines.delete(sealed.pipeline_id)
+        except Exception as error:
+            if not _absent(error):
+                raise
+        if _owned_round4_pipeline(workspace, names, sealed):
+            raise GcpSetupError(f"Round 4 pipeline {sealed.pipeline_id} still exists after delete")
+    remaining = _get_or_none(lambda: workspace.postgres.get_synced_table(names["resource_name"]))
+    sink = _get_or_none(lambda: workspace.tables.get(names["synced_table_id"]))
+    if remaining is not None or sink is not None:
+        raise GcpSetupError("Round 4's synced table or UC sink still exists; keeping its seal")
+    # Never issue a name-based DROP for a source already missing at the start of the reset.
+    check_source()
+    if source is not None:
+        echo(f"DROP  Round 4's source {names['source_table']}")
+        lifecycle._sql_statement(manifest.databricks.profile, sealed.warehouse_id,
+                                 f"DROP TABLE IF EXISTS {_quoted(names['source_table'])}")
+        if _round4_source(manifest, workspace, names, outputs) is not None:
+            raise GcpSetupError("Round 4's source still exists after DROP; keeping its seal")
     manifest.round4 = None
     save_manifest(manifest, generation.manifest)
     echo("RESET Round 4's seal is cleared: this run makes its source again and reseals it")
@@ -1381,22 +1604,23 @@ def _reset_round4(
 
 
 def _delete_round4_synced_table(
-    workspace: Any, name: str, *, echo: Callable[[str], None],
+    workspace: Any, sealed: Round4Resources, *, echo: Callable[[str], None],
     sleep: Callable[[float], None], clock: Callable[[], float],
 ) -> None:
     """Round 4's synced table deleted and waited out, within the bound. One already gone is no
     error. The SDK returns a long-running operation; its end is read as the table's absence."""
 
+    name = sealed.synced_table_resource_name
     try:
         workspace.postgres.delete_synced_table(name)
     except Exception as error:  # the SDK's NotFound: an earlier run's delete got there first
         if not _absent(error):
             raise
-        echo(f"OK    Round 4's synced table {name} is already gone")
-        return
     echo(f"DELETE Round 4's synced table {name}; waiting for it to be gone")
     deadline = clock() + SYNCED_TABLE_DELETE_BOUND_SECONDS
-    while _get_or_none(lambda: workspace.postgres.get_synced_table(name)) is not None:
+    while (live := _get_or_none(lambda: workspace.postgres.get_synced_table(name))) is not None:
+        if live.uid not in (None, sealed.synced_table_uid):
+            raise GcpSetupError(f"Round 4's synced table {name} was replaced during deletion")
         if clock() + SYNCED_TABLE_DELETE_POLL_SECONDS > deadline:
             raise GcpSetupError(
                 f"Round 4's synced table {name} was still there "
@@ -1422,6 +1646,30 @@ def grant_app_service_credential(
 # --- The restore proof ---------------------------------------------------------------------------
 
 
+def _proof_labels(manifest: DemoManifest) -> dict[str, str]:
+    labels = _gcp(manifest).labels(manifest.run_id, manifest.owner, manifest.expires_at)
+    return {**labels, "anti-demo-purpose": "restore-proof"}
+
+
+def verify_restore_proof(manifest: DemoManifest, proof: str, cluster: Mapping[str, Any]) -> None:
+    """A deterministic name locates a candidate. The live cluster must also carry the identity
+    sent with restore, not necessarily the same lease (it can be extended)."""
+
+    gcp = _gcp(manifest)
+    key = next((key for key, seal in gcp.clusters.items() if f"{seal.cluster}-proof" == proof),
+               None)
+    name = f"projects/{gcp.project_id}/locations/{gcp.region}/clusters/{proof}"
+    labels = cluster.get("labels") if isinstance(cluster, Mapping) else None
+    expected = _proof_labels(manifest)
+    if (key is None or not isinstance(labels, Mapping) or "error" in cluster
+            or cluster.get("name") != name
+            or labels.get("anti-demo-round", key) != key
+            or any(labels.get(field) != expected[field] for field in (
+                "anti-demo-run-id", "owner", "managed-by", "anti-demo-purpose"))):
+        raise GcpSetupError(f"cannot verify ownership of restore proof cluster {proof}; "
+                            "its resource name or ownership labels do not match this installation")
+
+
 def prove_restore(
     client: GcpClient,
     manifest: DemoManifest,
@@ -1443,17 +1691,16 @@ def prove_restore(
     """
 
     gcp = _gcp(manifest)
+    if client.project != gcp.project_id:
+        raise GcpSetupError("the restore proof client is for a different project")
     seal = gcp.clusters[key]
     proof = f"{seal.cluster}-proof"
-    labels = {**gcp.labels(manifest.run_id, manifest.owner, manifest.expires_at),
-              "anti-demo-purpose": "restore-proof"}
     network = f"projects/{gcp.project_id}/global/networks/{gcp.network}"
-    body = {"networkConfig": {"network": network}, "labels": labels}
+    body = {"networkConfig": {"network": network}, "labels": _proof_labels(manifest)}
     started = clock()
     last = ""
     while True:
-        if client.get_cluster(gcp.region, proof) is not None:
-            _delete_proof(client, gcp.region, proof)
+        _delete_proof(client, manifest, proof)
         attempt_started = clock()
         try:
             operation = client.restore_cluster(gcp.region, proof, source_cluster=seal.cluster,
@@ -1472,7 +1719,8 @@ def prove_restore(
             state, detail = "Failed", {"message": str(error)}
         if state == "Succeeded":
             took = clock() - attempt_started
-            _delete_proof(client, gcp.region, proof)
+            uid = detail.get("uid") if isinstance(detail, Mapping) else None
+            _delete_proof(client, manifest, proof, restored_uid=uid)
             echo(f"OK    a point-in-time restore of {seal.cluster} works ({took:.0f}s); the "
                  "proof cluster is deleted")
             return took
@@ -1497,10 +1745,20 @@ def _malformed_request(message: str) -> bool:
     return "Invalid JSON payload" in message or "Cannot find field" in message
 
 
-def _delete_proof(client: GcpClient, region: str, proof: str) -> None:
-    """A 404 proves absence, including after an operation that failed or timed out."""
+def _delete_proof(
+    client: GcpClient, manifest: DemoManifest, proof: str, *, restored_uid: str | None = None,
+) -> None:
+    """Check both a leftover and the just-restored cluster at deletion. Never cascade to
+    instances: this proof creates none. A 404 proves absence, even after a failed operation."""
 
-    operation = client.delete_cluster(region, proof, force=True)
+    region = _gcp(manifest).region
+    cluster = client.get_cluster(region, proof)
+    if cluster is None:
+        return
+    verify_restore_proof(manifest, proof, cluster)
+    if restored_uid and cluster.get("uid") != restored_uid:
+        raise GcpSetupError(f"the restore proof cluster {proof} changed identity; not deleting")
+    operation = client.delete_cluster(region, proof, force=False)
     if operation is None:  # DELETE itself answered 404.
         return
     state, detail = client.wait_operation(ALLOYDB, operation,
@@ -1519,6 +1777,7 @@ def verify_readyz(
     url: str,
     profile: str,
     *,
+    require_runners: bool = False,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     fetch: Callable[[str, str], tuple[int, Any]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -1554,6 +1813,7 @@ def verify_readyz(
                 f"The App reports missing GCP resources on /readyz. {GCP_LOSS_GUIDANCE}"
             )
         if (status == 200 and isinstance(payload, Mapping) and payload.get("ring_ready") is True
+                and (not require_runners or payload.get("round5_ring_ready") is True)
                 and payload.get("installation_state") == PRESENCE_PRESENT):
             print("OK    the App reports its ring ready and its GCP resources present", flush=True)
             return dict(payload)
@@ -1761,6 +2021,12 @@ class GcpSetup:
         if expected_user is not None and expected_user != databricks_user:
             raise GcpSetupError(f"this installation was set up by {expected_user},"
                                 f" not {databricks_user}")
+        # A proof may have started Datastream without reaching its seal. Park it before
+        # another step can fail, but never pause a sealed lane owned by a running App.
+        if manifest and _gcp(manifest).round6 is None and "r6" in _gcp(manifest).clusters:
+            from .gcp_lanes_setup import park_inherited_round6
+
+            park_inherited_round6(gcp_client(self.inputs), manifest)
         password = self._ensure_secrets()
         if manifest is not None:
             print(f"RESUME run {manifest.run_id} from {manifest.status}", flush=True)
@@ -1794,6 +2060,7 @@ class GcpSetup:
 
         from databricks.sdk import WorkspaceClient
 
+        from . import gcp_runner_refresh
         from .gcp_deploy import deploy
 
         if not self.inputs.warehouse_id:
@@ -1815,12 +2082,41 @@ class GcpSetup:
                            "DATABRICKS_APP_CLIENT_ID": app_client_id,
                            lifecycle.ROUND4_CATALOG_ENV: sealed_uc.catalog,
                            "DATABRICKS_CDF_CATALOG": sealed_uc.catalog})
+        if gcp_runner_refresh.needs_refresh(manifest, self.generation):
+            # Refuse changed VMs and stale Google access before taking a working
+            # App down. Recheck the actual targets immediately before reinstall.
+            from .gcp_round5_setup import plain_outputs, verify_refresh_targets
+
+            verify_refresh_targets(gcp_client(self.inputs), manifest, plain_outputs(outputs))
+            manifest, url = gcp_runner_refresh.refresh_and_deploy(
+                workspace, manifest, self.generation, app_name, app_client_id,
+                lambda check: self._prepare_lanes(
+                    manifest, workspace, outputs, app_client_id, check=check))
+            # The replacement needs both the startup and warm leases. Never wait
+            # for its readiness while the installer itself still holds them.
+            verify_readyz(url, profile, require_runners=True)
+        else:
+            # Fresh installs have no old warmer. A current-seal redeploy must still
+            # work during live bouts, including the release bar's restart step.
+            manifest = self._prepare_lanes(manifest, workspace, outputs, app_client_id)
+            url = deploy(workspace, profile=profile, app_name=app_name, manifest=manifest,
+                         principal=manifest.databricks.user, generation=self.generation,
+                         client_id=app_client_id)
+            verify_readyz(url, profile)
+        print(f"DEPLOYED {app_name}: {url}", flush=True)
+        return manifest
+
+    def _prepare_lanes(
+        self, manifest: DemoManifest, workspace: Any, outputs: Mapping[str, Any],
+        app_client_id: str, *, check: Callable[[], None] | None = None,
+    ) -> DemoManifest:
         # Before Round 4 is prepared, because an installation sealed on a source the Spark lane
         # can't read (the first install's, run 7) would otherwise never be prepared again.
         manifest = repair_round4_source(manifest, workspace, warehouse_id=self.inputs.warehouse_id,
                                         outputs=outputs, generation=self.generation)
         if manifest.round4 is None:
-            prepare_round4_source(manifest, self.inputs.warehouse_id, outputs)
+            prepare_round4_source(
+                manifest, self.inputs.warehouse_id, outputs, workspace=workspace)
             manifest = lifecycle._prepare_and_reseal_round4(manifest, timeout=1800)
         grant_app_service_credential(manifest, workspace, app_client_id)
         if manifest.round6 is None:
@@ -1838,6 +2134,8 @@ class GcpSetup:
         # below before their apply runs: one that failed or was cut off leaves them merged, so
         # the merge changes nothing on the next run, and this applies them instead.
         if not infra_applied(self.generation):
+            if check:
+                check()
             print("APPLY infra/gcp: its files or its variables changed since the last apply that "
                   "finished", flush=True)
             terraform = Terraform(self.generation, self.inputs)
@@ -1861,10 +2159,11 @@ class GcpSetup:
                 record_infra_applied(self.generation)
         if _gcp(manifest).round4 is None or _gcp(manifest).round6 is None:
             manifest = gcp_lanes_setup.install_lanes(self, manifest, outputs)
-        if outputs.get("round5_runners"):
+        if outputs.get("round5_runners") or manifest.round5_gcp is not None:
             # Idempotent: reinstalls the runners only when their files changed (runner refresh),
             # and always republishes the resident logins through ensure_coordination.
-            manifest = gcp_round5_setup.install_round5(self, manifest, outputs, echo=print)
+            manifest = gcp_round5_setup.install_round5(self, manifest, outputs,
+                                                      echo=print, check=check)
         if not self.generation.restore_proof.exists():
             print("CHECK a point-in-time restore works (the first automated backup must have "
                   "run; this can take up to about an hour)", flush=True)
@@ -1872,10 +2171,6 @@ class GcpSetup:
             _private(self.generation.restore_proof, json.dumps(
                 {"proven_at": _rfc3339(datetime.now(UTC)), "restore_seconds": round(took, 1)})
                 + "\n")
-        url = deploy(workspace, profile=profile, app_name=app_name,
-                     manifest=manifest, principal=manifest.databricks.user)
-        verify_readyz(url, profile)
-        print(f"DEPLOYED {app_name}: {url}", flush=True)
         return manifest
 
 
@@ -1926,4 +2221,5 @@ __all__ = [
     "uc_names",
     "unreadable_features",
     "verify_readyz",
+    "verify_restore_proof",
 ]

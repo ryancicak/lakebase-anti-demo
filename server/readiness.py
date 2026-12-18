@@ -221,7 +221,7 @@ class StartupReadinessStore:
         return await self._run(select)
 
     async def all_ready(self, keys: tuple[str, ...], manifest_seal: str) -> bool:
-        """Check the startup stamps against their actual leases in one database snapshot."""
+        """Require matching stamps and idle rings in one database snapshot."""
 
         async def select(cursor: Any) -> bool:
             await cursor.execute(
@@ -233,6 +233,7 @@ class StartupReadinessStore:
                   AND readiness.manifest_seal = %s
                   AND readiness.state = 'ready'
                   AND readiness.fencing_token = ring.fencing_token
+                  AND (ring.lease_id IS NULL OR ring.expires_at <= clock_timestamp())
                 """,
                 (list(keys), manifest_seal),
             )
@@ -1272,10 +1273,17 @@ class ShowtimeReadinessGate:
         """
         isolated, installation_id = round_isolation_config(self._manifest)
         if not isolated:
-            await self._settle_ring(
-                self._lease_store, self._store, self._safe_change_factory, self._recovery_factory
-            )
-            return
+            # A bout can claim while the stamp read or our release is returning.
+            # Recheck before caching READY, as all_ready does for scoped rings.
+            while True:
+                generation = await self._settle_ring(
+                    self._lease_store,
+                    self._store,
+                    self._safe_change_factory,
+                    self._recovery_factory,
+                )
+                if await self._store.ring_generation() == generation:
+                    return
 
         rings = {
             round_ring_key(installation_id, round_id.value): factory
@@ -1301,18 +1309,22 @@ class ShowtimeReadinessGate:
         leases: BoutLeaseStore,
         state: StartupReadinessStore,
         *factories: Callable[[DemoManifest], Any],
-    ) -> None:
+    ) -> int:
+        """Return the generation whose READY stamp we observed or wrote."""
         while True:
-            durable = await state.read()
+            # Pin the claim token first. Its owner can still stamp READY and
+            # release without advancing it, so read the stamp only after seeing
+            # the ring idle. Any later claim must advance the pinned token.
             generation = await state.ring_generation()
-            if (
-                durable is not None
-                and durable.manifest_seal == self._seal
-                and durable.fencing_token == generation
-                and durable.state == "ready"
-            ):
-                return
             if await leases.current() is None:
+                durable = await state.read()
+                if (
+                    durable is not None
+                    and durable.manifest_seal == self._seal
+                    and durable.fencing_token == generation
+                    and durable.state == "ready"
+                ):
+                    return generation
                 try:
                     lease = await self._claim(
                         f"startup-cleanup-{self._manifest.run_id}",
@@ -1369,6 +1381,7 @@ class ShowtimeReadinessGate:
                     "Startup cleanup stopped with a mutation unsettled; "
                     "leaving the %s ring fence to expire", leases.ring_key
                 )
+        return lease.fencing_token
 
     async def _lead_round5_cleanup(
         self,

@@ -7,12 +7,13 @@ import subprocess
 from unittest.mock import Mock
 
 import pytest
+from databricks.sdk.service.apps import App
 from test_gcp_lane_apply_retry import OPERATOR, installed
-from test_gcp_lifecycle import inputs, record, sealed_round4
+from test_gcp_lifecycle import inputs, proof_cluster, record, sealed_round4
 from test_manifest import _v7_round6
 from test_manifest_v9 import gcp_manifest
 
-from server import gcp_deploy, gcp_lifecycle, lifecycle
+from server import gcp_deploy, gcp_lifecycle, gcp_uninstall, lifecycle
 from server.gcp_api import GcpError
 from server.gcp_lifecycle import (
     APP_DESCRIPTION,
@@ -33,8 +34,9 @@ MISSING = subprocess.CompletedProcess(
 
 
 def live(manifest, **overrides):
-    app = {"name": APP, "service_principal_client_id": CLIENT, "creator": OPERATOR,
-           "description": APP_DESCRIPTION, "create_time": manifest.created_at.isoformat()}
+    app = App(name=APP, service_principal_client_id=CLIENT, creator=OPERATOR,
+              description=gcp_lifecycle._app_description(manifest),
+              create_time=manifest.created_at.isoformat()).as_dict()
     return subprocess.CompletedProcess([], 0, json.dumps({**app, **overrides}), "")
 
 
@@ -52,6 +54,8 @@ def test_a_new_app_is_recorded_and_reused_even_if_create_lost_its_answer(tmp_pat
             return MISSING
         if args[2] == "create":
             assert json.loads(generation.app_record.read_text()) == PENDING
+            assert args[args.index("--description") + 1] == json.loads(
+                live(manifest).stdout)["description"]
             if not create_confirms:
                 return subprocess.CompletedProcess(args, 1, "", "compute is still starting")
         return live(manifest)
@@ -60,6 +64,77 @@ def test_a_new_app_is_recorded_and_reused_even_if_create_lost_its_answer(tmp_pat
         assert ensure_app(generation, manifest.databricks.profile, APP, manifest, run=run) == CLIENT
         assert json.loads(generation.app_record.read_text()) == CREATED
     assert verbs == ["get", "create", "get"] + ([] if create_confirms else ["get"])
+
+
+@pytest.mark.parametrize("client_id", [CLIENT, "replacement"])
+def test_a_partial_create_must_read_the_marker_back_on_the_same_principal(tmp_path, client_id):
+    generation = Generation(tmp_path)
+    manifest = gcp_manifest()
+    manifest.databricks.user = OPERATOR
+    partial = App(name=APP, service_principal_client_id=CLIENT)
+    reply = subprocess.CompletedProcess([], 0, json.dumps(partial.as_dict()), "")
+    run = Mock(side_effect=[MISSING, reply, live(manifest, service_principal_client_id=client_id)])
+    if client_id == CLIENT:
+        assert ensure_app(generation, manifest.databricks.profile, APP, manifest, run=run) == CLIENT
+        assert json.loads(generation.app_record.read_text()) == CREATED
+    else:
+        with pytest.raises(GcpSetupError, match="client ID"):
+            ensure_app(generation, manifest.databricks.profile, APP, manifest, run=run)
+        assert json.loads(generation.app_record.read_text()) == PENDING
+
+
+@pytest.mark.parametrize("other", [
+    {"installation_id": "018f6f50-7d3a-7cc1-9d5d-4d9ac8d107a2"},
+    {"run_id": "gcp-20261109-other"},
+])
+def test_a_losing_concurrent_create_cannot_adopt_or_uninstall_the_winner(
+    tmp_path, monkeypatch, other,
+):
+    first, second = gcp_manifest(), gcp_manifest(**other)
+    first.databricks.user = second.databricks.user = OPERATOR
+    profile = first.databricks.profile
+    winner, loser = Generation(tmp_path / "first"), Generation(tmp_path / "second")
+    winner.ensure()
+    loser.ensure()
+    winning_app = None
+
+    def create(args, **_):
+        nonlocal winning_app
+        if args[2] == "get":
+            return MISSING
+        winning_app = live(first, description=args[args.index("--description") + 1])
+        return winning_app
+
+    assert ensure_app(winner, profile, APP, first, run=create) == CLIENT
+    # Both initial reads saw the name free. Same name, creator, and exact creation time.
+    conflict = subprocess.CompletedProcess([], 1, "", "Error: RESOURCE_ALREADY_EXISTS")
+    run = Mock(side_effect=[MISSING, conflict, winning_app, winning_app])
+    for _ in range(2):  # the failed create and the next resume
+        with pytest.raises(GcpSetupError, match="cannot verify"):
+            ensure_app(loser, profile, APP, second, run=run)
+        assert json.loads(loser.app_record.read_text()) == PENDING
+    assert [call.args[0][2] for call in run.call_args_list] == ["get", "create", "get", "get"]
+    monkeypatch.setattr(gcp_uninstall, "_databricks", Mock(return_value=winning_app))
+    with pytest.raises(GcpSetupError, match="pending create"):
+        gcp_uninstall.GcpUninstall(inputs(), loser)._app(second)
+    assert json.loads(winner.app_record.read_text()) == CREATED
+
+
+def test_a_legacy_description_is_usable_only_with_a_confirmed_client_id(tmp_path):
+    generation = Generation(tmp_path)
+    manifest = gcp_manifest()
+    manifest.databricks.user = OPERATOR
+    legacy = live(manifest, description=APP_DESCRIPTION)
+    # Even a successful CLI wait by name must not confirm an unmarked App.
+    run = Mock(side_effect=[MISSING, legacy, legacy, legacy])
+    for _ in range(2):
+        with pytest.raises(GcpSetupError, match="cannot verify"):
+            ensure_app(generation, manifest.databricks.profile, APP, manifest, run=run)
+        assert json.loads(generation.app_record.read_text()) == PENDING
+    assert not gcp_lifecycle.app_made_by_installation(json.loads(legacy.stdout), manifest)
+    generation.app_record.write_text(json.dumps(CREATED))
+    assert ensure_app(generation, manifest.databricks.profile, APP, manifest, run=run) == CLIENT
+    assert generation.app_record.read_text() == json.dumps(CREATED)
 
 
 def test_only_a_pending_create_with_ownership_evidence_can_adopt_a_live_app(tmp_path):
@@ -89,6 +164,7 @@ def test_a_pending_create_can_retry_only_the_same_missing_app(tmp_path):
     generation = Generation(tmp_path)
     generation.app_record.write_text(json.dumps(PENDING))
     manifest = gcp_manifest()
+    manifest.databricks.user = OPERATOR
     profile = manifest.databricks.profile
     absent = subprocess.CompletedProcess([], 1, "", "Error: RESOURCE_DOES_NOT_EXIST")
     run = Mock(side_effect=[absent, subprocess.CompletedProcess([], 1, "", "failed"), MISSING])
@@ -121,6 +197,7 @@ def test_a_damaged_app_record_is_preserved(tmp_path, invalid):
 
 @pytest.mark.parametrize("response", [
     subprocess.CompletedProcess([], 1, "", "Error: PERMISSION_DENIED"),
+    subprocess.CompletedProcess([], 1, "", f"App {APP} does not exist or you have no permission"),
     subprocess.CompletedProcess([], 1, "", "Error: i/o timeout"),
     subprocess.CompletedProcess([], 1, "", "Error: profile not found"),
     subprocess.CompletedProcess([], 1, "", "Error: App with name another-app does not exist"),
@@ -262,13 +339,13 @@ def test_an_unconfirmed_delete_never_records_or_announces_a_proof(
 ):
     setup, _, _ = installed(tmp_path, monkeypatch, [])
     setup.generation.restore_proof.unlink()
-    api = Mock()
-    api.get_cluster.side_effect = [None, readback]
+    api = Mock(project=setup.inputs.project_id)
+    api.get_cluster.side_effect = [None, proof_cluster(), readback]
     api.wait_operation.side_effect = [("Succeeded", {}), (state, {})]
     monkeypatch.setattr(gcp_lifecycle, "gcp_client", lambda _: api)
     with pytest.raises((GcpSetupError, GcpError), match="r2-src-proof"):
         setup._run_once()
-    api.delete_cluster.assert_called_once_with("us-west1", "r2-src-proof", force=True)
+    api.delete_cluster.assert_called_once_with("us-west1", "r2-src-proof", force=False)
     assert not setup.generation.restore_proof.exists()
     assert "proof cluster is deleted" not in capsys.readouterr().out
 
