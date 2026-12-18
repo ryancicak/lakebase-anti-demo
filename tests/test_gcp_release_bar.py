@@ -24,7 +24,7 @@ from test_gcp_api import client, error, ok
 from test_gcp_manifest import cluster, round5
 from test_gcp_manifest import manifest as gcp_section
 from test_manifest_v9 import NOW, gcp_manifest
-from test_release_bar_scripts import FakeApp
+from test_release_bar_scripts import FakeApp, FakeClock
 
 from server.gcp_api import GcpError, Response
 from server.gcp_lease import GcpLeaseInventory, GcpLeaseScope
@@ -59,23 +59,6 @@ def _install(checkout: Path, manifest: Any, *, generation: str = ".anti-demo-gcp
     root = checkout / generation
     save_manifest(manifest, root / "manifest.json")
     return root
-
-
-class InstantApp(FakeApp):
-    """The FakeApp, but a rung bout reads verified at once, so no test waits on a clock; and every
-    body the harness sends is kept."""
-
-    def __init__(self, common: Any) -> None:
-        super().__init__(common)
-        self.bodies: list[tuple[str, Any]] = []
-
-    def call(self, method: str, path: str, body=None, timeout: float = 120):
-        if body is not None:
-            self.bodies.append((path, body))
-        session = self.sessions.get(path.removeprefix("/api/sessions/"))
-        if method == "GET" and session is not None and session["state"] == "running":
-            session["state"] = "verified"
-        return super().call(method, path, body, timeout)
 
 
 # --- gcp_lease_check.py ----------------------------------------------------------------------
@@ -487,19 +470,25 @@ def test_overlap_requires_a_fresh_sample_after_the_bell() -> None:
 
     assert recorder.operation_at(NOW) == "InProgress"
     assert recorder.operation_at(NOW + timedelta(seconds=3)) == "InProgress"
+    assert recorder.operation_at(NOW + timedelta(seconds=4)) == "Succeeded"
     assert recorder.operation_at(NOW + timedelta(seconds=5)) == "Succeeded"
     assert recorder.operation_at(NOW - timedelta(seconds=10)) is None
     assert recorder.operation_at(NOW + timedelta(seconds=30)) is None
     assert recorder.operation_at(None) is None
 
 
-def _harness(monkeypatch, tmp_path: Path, take: Any) -> tuple[Any, InstantApp]:
+def _harness(monkeypatch, tmp_path: Path, take: Any,
+             round_id: str = "make_schema_change_safely") -> tuple[Any, FakeApp]:
     chaos = gcp_backup.chaos
-    app = InstantApp(chaos)
+    clock = FakeClock()
+    app = FakeApp(chaos)
+    app.clock = clock.monotonic
+    monkeypatch.setattr(chaos, "time", clock)
+    monkeypatch.setattr(gcp_backup, "datetime",
+                        SimpleNamespace(now=lambda _zone: NOW + timedelta(seconds=clock.seconds)))
     monkeypatch.setattr(chaos, "AppClient", lambda: app)
-    monkeypatch.setattr(chaos, "ROUNDS", ("make_schema_change_safely",))
+    monkeypatch.setattr(chaos, "ROUNDS", (round_id,))
     monkeypatch.setattr(chaos, "SCENARIOS", ("full-proof",))
-    monkeypatch.setattr(chaos.time, "sleep", lambda _seconds: None)
     monkeypatch.setenv("CHAOS_QUIET", "1")
     monkeypatch.setenv("CHAOS_COMPETITOR", "alloydb_postgres")
     return gcp_backup.BackupHarness(tmp_path / "chaos", take), app
@@ -547,7 +536,58 @@ def _recorder(*samples: tuple[datetime, str], error_text: str | None = None) -> 
 
 def _bout(passed: bool = True, **fields: Any) -> dict[str, Any]:
     return {"round": "make_schema_change_safely", "passed": passed,
-            "started_at": NOW.isoformat(), **fields}
+            "started_at": NOW.isoformat(),
+            "terminal": {"state": "verified" if passed else "failed"}, **fields}
+
+
+@pytest.mark.parametrize("round_id", ["make_schema_change_safely", "recover_deleted_order"])
+def test_backup_overlap_starts_at_the_first_physical_lane_clock(monkeypatch, tmp_path, round_id):
+    harness, app = _harness(monkeypatch, tmp_path, lambda: None, round_id)
+    app.revalidation = 6
+    assert harness.run() == 0
+    bell = NOW + timedelta(seconds=6)
+    assert harness.bell_at == bell  # first observed elapsed is 0, not the terminal reading
+    row, report = harness.results[0], {}
+    # The backup was still live after /run, while both lanes were sealed.
+    before = (NOW + timedelta(seconds=2), "InProgress")
+    after = bell + timedelta(seconds=1)
+    for samples in [(before,), (before, (after, "Succeeded"))]:
+        failures, inconclusive = gcp_backup.judge(harness, _recorder(*samples), row, report)
+        assert not failures and inconclusive
+        assert report["bout"]["backup_at_bell"] != "InProgress"
+    live = _recorder(before, (after, "InProgress"))
+    assert gcp_backup.judge(harness, live, row, report) == ([], [])
+    assert report["bout"]["bell_at"] == bell.isoformat()
+    towelled = {**row, "terminal": {"state": "towelled"}}
+    assert gcp_backup.judge(harness, live, towelled, report)[0]
+
+
+@pytest.mark.parametrize("elapsed", [None, False, -1, "0", float("nan"), float("inf")])
+def test_a_verified_session_without_a_real_clock_cannot_prove_overlap(
+    monkeypatch, tmp_path, elapsed,
+):
+    harness, app = _harness(monkeypatch, tmp_path, lambda: None)
+
+    def no_timer(session):
+        session.update(state="verified",
+                       lanes={"competitor": {"state": "verified", "elapsed_ms": elapsed}})
+
+    monkeypatch.setattr(app, "_tick", no_timer)
+    assert harness.run() == 0  # a verified chaos bout, not evidence that it raced a backup
+    assert harness.bell_at is None
+    recorder = _recorder((NOW + timedelta(seconds=1), "InProgress"))
+    failures, inconclusive = gcp_backup.judge(harness, recorder, harness.results[0], {})
+    assert not failures and "no physical bell" in inconclusive[0]
+
+
+def test_round_five_already_has_a_bell_relative_clock_in_the_run_answer(monkeypatch, tmp_path):
+    round_id = "survive_connection_spike"
+    harness, _ = _harness(monkeypatch, tmp_path, lambda: None, round_id)
+    session_id = harness.create(round_id)
+    harness.post(session_id, "arm")
+    answer = harness.post(session_id, "run")
+    assert answer["round5_runtime"]["lanes"]["competitor"]["elapsed_at_snapshot_ms"] == 0
+    assert harness.bell_at == NOW
 
 
 @pytest.mark.parametrize(("harness", "recorder", "row", "expected"), [
@@ -573,9 +613,9 @@ def _bout(passed: bool = True, **fields: Any) -> dict[str, Any]:
                  ([], ["Google accepted the backup, then failed it: 9: busy"]), id="google-failed"),
     pytest.param(SimpleNamespace(refusal=None, arm_sent_at=NOW, bell_at=NOW,
                                  isolation_failures=[]),
-                 _recorder((NOW, "Succeeded")), _bout(),
-                 ([], ["the backup had ended before the bell, so the bout did not race inside "
-                       "it"]), id="missed"),
+                 _recorder((NOW + timedelta(seconds=1), "Succeeded")), _bout(),
+                 ([], ["backup ended by the first sample after the bell; overlap is unverified"]),
+                 id="missed"),
     pytest.param(SimpleNamespace(refusal=None, arm_sent_at=NOW,
                                  bell_at=NOW + timedelta(seconds=3), isolation_failures=[]),
                  _recorder((NOW, "InProgress"), (NOW + timedelta(seconds=4), "InProgress")),
@@ -1656,7 +1696,8 @@ def test_an_incompatible_checkout_exits_unknown_before_any_live_reads(
 
 def test_chaos_races_alloydb_when_told_to(monkeypatch, tmp_path: Path) -> None:
     chaos = _load("chaos")
-    app = InstantApp(chaos)
+    app = FakeApp(chaos)
+    app.duration = 0
     monkeypatch.setattr(chaos, "AppClient", lambda: app)
     monkeypatch.setattr(chaos, "ROUNDS", ("recover_deleted_order",))
     monkeypatch.setattr(chaos, "SCENARIOS", ("full-proof",))
@@ -1672,9 +1713,11 @@ def test_chaos_races_alloydb_when_told_to(monkeypatch, tmp_path: Path) -> None:
 
 def test_restart_races_alloydb_when_told_to(monkeypatch, tmp_path: Path) -> None:
     restart = _load("restart")
-    app = InstantApp(_load("_common"))
+    app = FakeApp(_load("_common"))
+    clock = FakeClock()
+    app.clock = clock.monotonic
     monkeypatch.setattr(restart, "AppClient", lambda: app)
-    monkeypatch.setattr(restart.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(restart, "time", clock)
     arguments = [str(tmp_path / "crash"), "--after-bell", "0", "--stop-start", "--competitor",
                  "alloydb_postgres", "put_model_score_in_app"]
     monkeypatch.setattr(sys, "argv", ["restart.py", *arguments])

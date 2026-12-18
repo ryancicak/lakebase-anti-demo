@@ -13,10 +13,9 @@ usual way could miss it. chaos.py's own `full-proof` bout runs in this process (
 and the backup is asked for at the moment that bout is armed: the fight card is made, the backup
 requested (`POST .../backups?backupId=...`, sent once, under one request ID, so it is never taken
 twice), and the card armed and rung straight after, as `azure_backup.py` starts its bout the moment
-Azure accepts its backup. A GCP card has armed in a second or two in every bout driven so far, so
-both the arm's check of the source and the bell fall inside the backup. The bell is the moment that
-counts, as on Azure: it is when the round asks the source cluster for its restore (Rounds 2 and 3)
-or its primary for the pool's switch (Round 5). Everything else about the bout is the harness's:
+Azure accepts its backup. The bell is the moment that counts: the first observation of a timed
+lane after source revalidation (Rounds 2 and 3) or Round 5's bell-relative clock. The answer to
+`run` alone is not that observation. Everything else about the bout is the harness's:
 lost answers settled from the session, the isolation poller, the cooldown, the wait for READY,
 `results.json`.
 
@@ -54,6 +53,7 @@ from urllib.parse import urlencode
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chaos  # noqa: E402
 from _common import gcp_client, gcp_generation  # noqa: E402
+from restart import bell_elapsed_ms, matches_card  # noqa: E402
 
 #: Each round this step backs up, and the cluster key of its source.
 ROUND_SOURCES = {
@@ -194,12 +194,12 @@ class Recorder(threading.Thread):
             self.stopped.wait(POLL_SECONDS)
 
     def operation_at(self, moment: datetime | None) -> str | None:
-        """The first fresh observation at or after the event; never carry a sample forward."""
+        """The first fresh sample begun strictly after the event; never carry one forward."""
 
         if moment is None:
             return None
         for at, _, operation in self.samples:
-            if 0 <= (at - moment).total_seconds() <= BELL_TOLERANCE_SECONDS:
+            if 0 < (at - moment).total_seconds() <= BELL_TOLERANCE_SECONDS:
                 return operation
         return None
 
@@ -402,6 +402,7 @@ class BackupHarness(chaos.Harness):
         self.refusal: str | None = None
         self.arm_sent_at: datetime | None = None
         self.bell_at: datetime | None = None
+        self._run_session: str | None = None
 
     def post(self, session_id: str, control: str, timeout: float = 300) -> dict[str, Any]:
         if control == "arm" and self.arm_sent_at is None:
@@ -413,10 +414,31 @@ class BackupHarness(chaos.Harness):
                 raise
             self.arm_sent_at = datetime.now(UTC)
         answer = super().post(session_id, control, timeout)
-        if control == "run" and self.bell_at is None:
-            # Taken once the bell's answer is back: by then it has certainly rung.
-            self.bell_at = datetime.now(UTC)
+        if control == "run":
+            self._run_session = session_id
+            self._observe_bell(session_id, answer)
         return answer
+
+    def get_session(self, session_id: str) -> dict[str, Any]:
+        # Use the harness's bounded verdict polls, including the read after a lost POST.
+        snapshot = super().get_session(session_id)
+        self._observe_bell(session_id, snapshot)
+        return snapshot
+
+    def _observe_bell(self, session_id: str, snapshot: dict[str, Any]) -> None:
+        if session_id != self._run_session:
+            return
+        (round_id,) = chaos.ROUNDS
+        if not matches_card(snapshot, round_id, COMPETITOR) or snapshot.get("id") != session_id:
+            raise RuntimeError("the bell observation did not identify this bout")
+        if self.bell_at is not None:
+            return
+        elapsed = bell_elapsed_ms(round_id, snapshot)
+        if elapsed is not None:
+            # Do not backdate to the server's wall clock or subtract the lane time: the
+            # recorder must start a new read after we know the physical clock is running.
+            self.bell_at = datetime.now(UTC)
+            self.log("bell_observed", session_id=session_id, elapsed_ms=elapsed)
 
 
 def source_cluster(manifest: Any, round_id: str) -> str:
@@ -486,13 +508,18 @@ def judge(
         return [], [harness.refusal]
     if row is None:
         return ["the bout left no result"], []
+    # chaos also accepts a towel in its other scenarios. Only a full proof counts here.
+    terminal = row.get("terminal")
     bout = {
-        "passed": bool(row.get("passed")),
+        "passed": (row.get("passed") is True and isinstance(terminal, Mapping)
+                   and terminal.get("state") == "verified"),
         "started_at": row.get("started_at"),
         "arm_sent_at": harness.arm_sent_at.isoformat() if harness.arm_sent_at else None,
         "bell_at": harness.bell_at.isoformat() if harness.bell_at else None,
         "backup_at_arm": recorder.operation_at(harness.arm_sent_at) if recorder else None,
-        "backup_at_bell": recorder.operation_at(harness.bell_at) if recorder else None,
+        "backup_at_bell": (
+            recorder.operation_at(harness.bell_at) if recorder and harness.bell_at else None
+        ),
         "isolation_failures": len(harness.isolation_failures),
         "detail": str(row.get("detail") or "")[:300],
     }
@@ -504,10 +531,12 @@ def judge(
                 "isolation failures)"], []
     if recorder is not None and recorder.error:
         return [], [f"Google accepted the backup, then failed it: {recorder.error}"]
+    if harness.bell_at is None:
+        return [], ["no physical bell observed; overlap is unverified"]
     if bout["backup_at_bell"] is None:
         return [], ["no fresh backup observation after the bell; overlap is unverified"]
     if bout["backup_at_bell"] != IN_PROGRESS:
-        return [], ["the backup had ended before the bell, so the bout did not race inside it"]
+        return [], ["backup ended by the first sample after the bell; overlap is unverified"]
     return [], []
 
 

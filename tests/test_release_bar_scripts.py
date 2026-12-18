@@ -363,6 +363,17 @@ def test_the_backup_step_covers_every_source_check_that_was_strict():
     assert 'if want backup && [[ "$stopped" == 0 ]]; then backup || stopped=1; fi' in source
 
 
+class FakeClock:
+    def __init__(self):
+        self.seconds = 0.0
+
+    def monotonic(self):
+        return self.seconds
+
+    def sleep(self, seconds):
+        self.seconds += seconds
+
+
 class FakeApp:
     """Just enough of the app's session API for the drivers to run a bout against.
 
@@ -373,9 +384,15 @@ class FakeApp:
     """
 
     def __init__(self, common) -> None:
+        import time
+
         self.rounds = common.ALL_ROUNDS
         self.sessions: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
+        self.bodies: list[tuple[str, dict]] = []
+        self.clock = time.monotonic
+        self.revalidation = 0.0
+        self.duration = 1.0
         self.restarted = False
         self.stop_start_error: Exception | None = None
 
@@ -388,30 +405,74 @@ class FakeApp:
         self.restarted = True
         return "lakebase-anti-demo-rc"
 
-    def call(self, method: str, path: str, body=None, timeout: float = 120):
-        import time
+    def _tick(self, session: dict):
+        elapsed = self.clock() - session["bell"]
+        if elapsed < 0:
+            return
+        if elapsed >= self.duration:
+            session["state"] = "verified"
+        finished = session["state"] == "verified"
+        if session["round"]["id"] == "survive_connection_spike":
+            session["round5_runtime"] = {
+                "state": session["state"],
+                "bell_id": "test-bell",
+                "lanes": {
+                    "competitor": {
+                        "elapsed_at_snapshot_ms": elapsed * 1000,
+                        "phase": "verified" if finished else "dispatching",
+                    }
+                },
+            }
+        else:
+            session["lanes"] = {
+                "competitor": {
+                    "state": "verified" if finished else "connecting",
+                    "elapsed_ms" if finished else "elapsed_at_snapshot_ms": elapsed * 1000,
+                }
+            }
 
+    def call(self, method: str, path: str, body=None, timeout: float = 120):
         self.calls.append((method, path))
         if path == "/api/bout/all":
             return 200, {"rounds": {r: {"state": "ready", "can_start": True} for r in self.rounds}}
         if method == "POST" and path == "/api/sessions":
+            self.bodies.append((path, body))
             session_id = f"s{len(self.sessions) + 1}"
-            self.sessions[session_id] = {"id": session_id, "state": "created", "lanes": {}}
-            return 201, {"id": session_id}
+            self.sessions[session_id] = {
+                "id": session_id,
+                "state": "draft",
+                "lanes": {},
+                "round": {"id": body["round_id"]},
+                "competitor": {"id": body["competitor"]},
+            }
+            return 201, dict(self.sessions[session_id])
         session_id, _, control = path.removeprefix("/api/sessions/").partition("/")
         session = self.sessions.get(session_id)
         if session is None or self.restarted:
             return 404, {"detail": "Session not found"}
         if method == "GET":
-            if session["state"] == "running" and time.monotonic() - session["bell"] > 1:
-                session["state"] = "verified"
+            if session["state"] == "running":
+                self._tick(session)
             return 200, dict(session)
         if control == "arm":
             session["state"] = "armed"
         elif control == "cancel-arm":
             session.update(state="failed", failure="Fight-card check cancelled by the owner.")
         elif control == "run":
-            session.update(state="running", bell=time.monotonic())
+            # The accepted /run snapshot already has a wall clock. Only Round 5
+            # publishes a physical clock in the same answer.
+            session.update(state="running", run_started_at="2026-01-01T00:00:00Z")
+            round_id = session["round"]["id"]
+            session["bell"] = self.clock()
+            if round_id == "survive_connection_spike":
+                self._tick(session)
+            else:
+                session["bell"] += self.revalidation
+                phase = {
+                    "make_schema_change_safely": "preflight",
+                    "recover_deleted_order": "preparing_incident",
+                }.get(round_id, "armed")
+                session["lanes"] = {"competitor": {"state": "sealed", "activity": {"phase": phase}}}
         elif control == "towel":
             if session["state"] != "running":
                 return 409, {"detail": "The bout must be running"}
@@ -694,54 +755,73 @@ def test_the_apps_own_503_still_fails_the_scenario(tmp_path: Path, monkeypatch):
     assert [item["passed"] for item in results] == [False]
 
 
-def test_restart_settles_an_arm_whose_answer_was_lost(tmp_path: Path, monkeypatch):
-    common = _load("_common")
+def _restart(tmp_path, monkeypatch, *args, make_app=FakeApp):
     restart = _load("restart")
-    app = LosesOneAnswer(common, restart.ResponseLost, "arm", acted=True)
+    evidence = tmp_path / "restart"
+    clock = FakeClock()
+    app = make_app(restart)
+    app.clock = clock.monotonic
     monkeypatch.setattr(restart, "AppClient", lambda: app)
-    monkeypatch.setattr(restart.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(restart, "time", clock)
+    monkeypatch.setattr(restart, "ARM_TIMEOUT_SECONDS", 3)
+    monkeypatch.setattr(restart, "BELL_TIMEOUT_SECONDS", 3)
+    monkeypatch.setattr(restart, "RESTART_TIMEOUT_SECONDS", 10)
+    monkeypatch.setattr(restart, "HEAL_TIMEOUT_SECONDS", 20)
+    monkeypatch.setattr(sys, "argv", ["restart.py", str(evidence), *args])
+    return restart, evidence, app, clock
+
+
+@pytest.mark.parametrize(("control", "acted"), [("arm", True), ("run", True), ("run", False)])
+def test_restart_settles_a_lost_answer_before_proceeding(tmp_path, monkeypatch, control, acted):
+    restart, evidence, app, _ = _restart(
+        tmp_path,
+        monkeypatch,
+        "--stop-start",
+        "--after-bell",
+        "0",
+        "put_model_score_in_app",
+        make_app=lambda m: LosesOneAnswer(m, m.ResponseLost, control, acted=acted),
+    )
     app.stop_start_error = RuntimeError("stop here: the bouts are already rung")
-    argv = ["restart.py", str(tmp_path / "restart"), "put_model_score_in_app", "--stop-start"]
-    monkeypatch.setattr(sys, "argv", argv)
 
     assert restart.main() == 2
-    events = [
-        json.loads(line)
-        for line in (tmp_path / "restart" / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
+    assert app.calls.count(("POST", f"/api/sessions/s1/{control}")) == (1 if acted else 2)
+    events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
     kinds = [event["kind"] for event in events]
     assert "response_lost" in kinds
     assert {"kind": "armed", "state": "armed"}.items() <= next(
         event for event in events if event["kind"] == "armed"
     ).items()
     assert kinds.index("bell") > kinds.index("armed")
+    assert "stop_start_failed" in kinds
+    assert ("POST", "/api/sessions/s1/towel") in app.calls
 
 
-def test_restart_waits_for_the_redeploy_and_then_for_every_round(tmp_path: Path, monkeypatch):
-    import threading
-    import time
-
-    common = _load("_common")
-    restart = _load("restart")
-    app = FakeApp(common)
-    monkeypatch.setattr(restart, "AppClient", lambda: app)
-    evidence = tmp_path / "restart"
-    monkeypatch.setattr(
-        sys, "argv", ["restart.py", str(evidence), "--after-bell", "0", "recover_deleted_order"]
+@pytest.mark.parametrize(
+    "competitor", ["aurora_serverless_v2", "rds_postgres", "azure_postgres", "alloydb_postgres"]
+)
+def test_restart_waits_for_every_bell_and_accepts_a_fast_finish(tmp_path, monkeypatch, competitor):
+    rounds = ["recover_deleted_order", "survive_connection_spike"]
+    restart, evidence, app, clock = _restart(
+        tmp_path, monkeypatch, "--competitor", competitor, *rounds
     )
+    app.revalidation = 2
+    advance = clock.sleep
 
-    def redeploy() -> None:
+    def redeploy(seconds):
         # run.sh's part: redeploy once the driver says the bouts are in the air.
-        while not (evidence / "READY_FOR_RESTART").exists():
-            time.sleep(0.05)
-        app.restarted = True
+        if (evidence / "READY_FOR_RESTART").exists():
+            assert clock.seconds == 92  # two seconds of revalidation, then the full delay
+            assert app.sessions["s2"]["state"] == "verified"
+            app.restarted = True
+        advance(seconds)
 
-    deployer = threading.Thread(target=redeploy, daemon=True)
-    deployer.start()
+    monkeypatch.setattr(clock, "sleep", redeploy)
     assert restart.main() == 0
     summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
     assert summary["healed"] is True
-    assert summary["rounds_in_play"] == ["recover_deleted_order"]
+    assert summary["rounds_in_play"] == rounds
+    assert [body["competitor"] for _, body in app.bodies] == [competitor] * 2
     events = [
         json.loads(line)["kind"]
         for line in (evidence / "events.jsonl").read_text(encoding="utf-8").splitlines()
@@ -749,18 +829,193 @@ def test_restart_waits_for_the_redeploy_and_then_for_every_round(tmp_path: Path,
     assert events.index("restart_begin") < events.index("restart_done") < events.index("all_ready")
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (409, {"detail": "refused"}),
+        (503, {"id": "s2", "state": "running"}),
+        (200, None),
+        (200, {"id": "s2", "state": "armed"}),
+        (200, {"id": "s2", "state": "failed"}),
+        (200, {"id": "s2", "state": "towelled"}),
+        (200, {"id": "another", "state": "running"}),
+    ],
+)
+def test_restart_rejected_bell_releases_running_and_armed_cards(tmp_path, monkeypatch, answer):
+    status, payload = answer
+    if payload:
+        card = {"round": {"id": "put_model_score_in_app"}, "competitor": {"id": "rds_postgres"}}
+        answer = status, {**card, **payload}
+    restart, evidence, app, _ = _restart(
+        tmp_path,
+        monkeypatch,
+        "--stop-start",
+        "--competitor",
+        "rds_postgres",
+        "recover_deleted_order",
+        "put_model_score_in_app",
+        "survive_connection_spike",
+        make_app=lambda m: PlatformAnswersOnce(m, "POST", "/s2/run", answer=answer),
+    )
+    assert restart.main() == 2
+    assert not app.restarted and not (evidence / "READY_FOR_RESTART").exists()
+    assert ("POST", "/api/sessions/s1/towel") in app.calls
+    assert ("POST", "/api/sessions/s2/cancel-arm") in app.calls
+    assert ("POST", "/api/sessions/s3/cancel-arm") in app.calls
+    assert ("POST", "/api/sessions/s3/run") not in app.calls
+
+
+def test_failed_arm_and_failed_release_are_both_recorded_and_other_cards_released(
+    tmp_path,
+    monkeypatch,
+):
+    restart, evidence, app, _ = _restart(
+        tmp_path,
+        monkeypatch,
+        "make_schema_change_safely",
+        "recover_deleted_order",
+        make_app=lambda m: PlatformAnswersOnce(m, "POST", "/s2/arm", reached=True),
+    )
+    call = app.call
+
+    def lose_one_cancel(method, path, body=None, timeout=120):
+        if path.endswith("/s1/cancel-arm"):
+            raise TimeoutError("cancel timed out")
+        return call(method, path, body, timeout)
+
+    monkeypatch.setattr(app, "call", lose_one_cancel)
+    assert restart.main() == 2
+    events = (evidence / "events.jsonl").read_text()
+    assert "HTTP 503" in events and "cancel timed out" in events
+    assert ("POST", "/api/sessions/s2/cancel-arm") in app.calls
+    assert not any(path.endswith("/run") for _, path in app.calls)
+    assert not (evidence / "READY_FOR_RESTART").exists()
+
+
+def test_restart_does_not_replay_a_lost_bell_after_an_unreadable_get(tmp_path, monkeypatch):
+    restart, evidence, app, _ = _restart(
+        tmp_path,
+        monkeypatch,
+        "--stop-start",
+        "make_schema_change_safely",
+        make_app=lambda m: LosesOneAnswer(m, m.ResponseLost, "run", acted=False),
+    )
+    call = app.call
+
+    def unreadable(method, path, body=None, timeout=120):
+        if app.answered and method == "GET":
+            app.answered = False
+            return 503, app.sessions["s1"]
+        return call(method, path, body, timeout)
+
+    monkeypatch.setattr(app, "call", unreadable)
+    assert restart.main() == 2
+    assert not app.restarted and not (evidence / "READY_FOR_RESTART").exists()
+    assert app.calls.count(("POST", "/api/sessions/s1/run")) == 1
+    assert ("POST", "/api/sessions/s1/cancel-arm") in app.calls
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "checking",
+        "revalidating",
+        "failed",
+        "finished",
+        "lost",
+        "lane-failed",
+        "wrong-round",
+    ],
+)
+def test_restart_must_interrupt_a_live_timed_bout(tmp_path, monkeypatch, stage):
+    restart, evidence, app, clock = _restart(
+        tmp_path, monkeypatch, "--stop-start", "--after-bell", "20", "put_model_score_in_app"
+    )
+    app.revalidation = 10 if stage == "revalidating" else 0
+    app.duration = 1 if stage == "finished" else 100
+    call = app.call
+    checks = []
+
+    def staged(method, path, body=None, timeout=120):
+        status, snapshot = call(method, path, body, timeout)
+        if stage == "checking" and path.endswith("/arm"):
+            app.sessions["s1"]["state"] = snapshot["state"] = "checking"
+        if method == "GET" and path.endswith("/s1") and clock.seconds == 20:
+            checks.append(snapshot["state"])
+            if stage == "failed":
+                return 200, {**snapshot, "state": "failed", "failure": "engine failed"}
+            if stage == "lane-failed":
+                return 200, {
+                    **snapshot,
+                    "lanes": {**snapshot["lanes"], "lakebase": {"state": "failed"}},
+                }
+            if stage == "wrong-round":
+                return 200, {**snapshot, "round": {"id": "recover_deleted_order"}}
+            if stage == "lost" and len(checks) == 1:
+                raise TimeoutError("poll lost")
+        return status, snapshot
+
+    monkeypatch.setattr(app, "call", staged)
+    assert restart.main() == 2
+    assert not app.restarted and not (evidence / "READY_FOR_RESTART").exists()
+    assert clock.seconds == (3 if stage in ("checking", "revalidating") else 20)
+    if stage == "revalidating":
+        assert ("POST", "/api/sessions/s1/towel") in app.calls
+    if stage == "lost":
+        assert "poll lost" in (evidence / "events.jsonl").read_text()
+        assert ("POST", "/api/sessions/s1/towel") in app.calls
+    if stage == "wrong-round":
+        assert ("POST", "/api/sessions/s1/towel") not in app.calls
+
+
+@pytest.mark.parametrize("fault", ["survivor", "proxy", "reappeared", "unready"])
+def test_no_healing_until_every_old_session_is_gone_and_the_board_is_ready(
+    tmp_path,
+    monkeypatch,
+    fault,
+):
+    restart, evidence, app, clock = _restart(
+        tmp_path,
+        monkeypatch,
+        "--stop-start",
+        "--after-bell",
+        "0",
+        "put_model_score_in_app",
+        "analyze_live_orders_without_slowing_checkout",
+    )
+    call = app.call
+    probes = []
+
+    def partial(method, path, body=None, timeout=120):
+        status, payload = call(method, path, body, timeout)
+        if app.restarted and path == "/api/sessions/s2":
+            probes.append(clock.seconds)
+            if fault == "survivor" or (fault == "reappeared" and len(probes) > 1):
+                return 200, app.sessions["s2"]
+            if fault == "proxy":
+                return 404, {"text": "app temporarily down"}
+        if app.restarted and path == "/api/bout/all" and fault == "unready":
+            del payload["rounds"]["wake_idle_app"]
+        return status, payload
+
+    monkeypatch.setattr(app, "call", partial)
+    assert restart.main() == 1
+    assert probes and clock.seconds == (10 if fault in ("survivor", "proxy") else 20)
+    assert '"kind": "all_ready"' not in (evidence / "events.jsonl").read_text()
+    if (evidence / "summary.json").exists():
+        assert not json.loads((evidence / "summary.json").read_text())["healed"]
+
+
 def test_restart_can_stop_and_start_the_app_itself(tmp_path: Path, monkeypatch):
     """The crash step: seconds, not a redeploy's minutes, so it lands inside a Round 4 bout."""
 
-    common = _load("_common")
-    restart = _load("restart")
-    app = FakeApp(common)
-    monkeypatch.setattr(restart, "AppClient", lambda: app)
-    evidence = tmp_path / "crash"
-    arguments = [str(evidence), "--after-bell", "0", "--stop-start", "put_model_score_in_app"]
-    monkeypatch.setattr(sys, "argv", ["restart.py", *arguments])
+    restart, evidence, app, clock = _restart(
+        tmp_path, monkeypatch, "--after-bell", "20", "--stop-start", "put_model_score_in_app"
+    )
+    app.revalidation, app.duration = 2, 30
 
     assert restart.main() == 0
+    assert clock.seconds == 22
     events = [
         json.loads(line)
         for line in (evidence / "events.jsonl").read_text(encoding="utf-8").splitlines()
@@ -772,13 +1027,15 @@ def test_restart_can_stop_and_start_the_app_itself(tmp_path: Path, monkeypatch):
         "lakebase-anti-demo-rc"
     )
 
-    failed = FakeApp(common)
+    failed = FakeApp(restart)
+    failed.clock = clock.monotonic
     failed.stop_start_error = RuntimeError("no app in this workspace serves the URL")
     monkeypatch.setattr(restart, "AppClient", lambda: failed)
     monkeypatch.setattr(
         sys, "argv", ["restart.py", str(tmp_path / "crash-2"), "--after-bell", "0", "--stop-start"]
     )
     assert restart.main() == 2
+    assert {card["state"] for card in failed.sessions.values()} == {"towelled"}
 
 
 def test_stop_start_stops_only_the_app_at_the_url(monkeypatch):
